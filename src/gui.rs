@@ -127,6 +127,22 @@ impl Backend {
         self.spawn_refs("categories", async move { Ok(serde_json::to_string(&c.expand_category(&domain, id.parse()?).await?)?) });
     }
 
+    // ---- favourites and notification settings ----
+    #[qslot]
+    fn toggle_favorite(&mut self, keys_json: String) {
+        let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
+        let r = keys.iter().try_for_each(|k| match k.rsplit_once(':').and_then(|(d, i)| Some((d, i.parse::<i64>().ok()?))) {
+            Some((d, i)) => self.core.store.fav_toggle(d, i).map(|_| ()),
+            None => Ok(()),
+        });
+        self.sync_op("favorite", r);
+    }
+    #[qslot]
+    fn save_notify_settings(&mut self, json: String) {
+        let r = serde_json::from_str::<crate::notify::NotifySettings>(&json).map_err(anyhow::Error::from).and_then(|s| s.save(&self.core.store));
+        self.sync_op("notify_settings", r);
+    }
+
     // ---- AI ----
     #[qslot]
     fn save_ai_settings(&mut self, json: String) {

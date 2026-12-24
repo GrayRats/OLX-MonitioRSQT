@@ -9,9 +9,10 @@ use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::filters::{self, Filters};
+use crate::notify::NotifySettings;
 use crate::olx::{valid_domain, Listing, OlxClient};
 use crate::store::{Pending, Search, Store};
-use crate::telegram::{bot_id_from_token, escape_html, SendError, Telegram};
+use crate::telegram::{bot_id_from_token, SendError, Telegram};
 
 pub const SEED_MAX: u32 = 100;
 
@@ -23,6 +24,8 @@ pub struct Core {
     changed: broadcast::Sender<()>,
     pollers: Mutex<HashMap<i64, (String, JoinHandle<()>)>>,
     running: Mutex<()>,
+    /// One Telegram export per chat per minute.
+    last_export: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
 }
 
 /// Search as edited in the GUI (also used by the bot's /add).
@@ -66,7 +69,7 @@ impl Core {
                 let _ = tx.send(());
             }),
         );
-        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()) })
+        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()) })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
@@ -80,7 +83,15 @@ impl Core {
     pub fn start(self: &Arc<Self>) {
         // The analysis engine only talks to the user's own AI provider, so it runs in offline mode too.
         let ai = self.ai.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ai.set_events(tx);
         tokio::spawn(async move { ai.run().await });
+        let me = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                me.on_ai_event(ev).await;
+            }
+        });
         // Offline mode (tests, GUI scenarios, demos): never touch OLX or Telegram on our own.
         if std::env::var_os("OLX_RADAR_OFFLINE").is_some() {
             tracing::warn!("OLX_RADAR_OFFLINE is set: scheduler and bot pollers are disabled");
@@ -175,10 +186,21 @@ impl Core {
             bail!("chat {} is not approved yet", t.chat_id);
         }
         let Some(token) = self.store.bot_token(t.bot_id)? else { bail!("bot was removed") };
+        let notify = NotifySettings::load(&self.store);
+        let ai_cfg = crate::ai::AiSettings::load(&self.store);
+        let ai_available = ai_cfg.enabled && ai_cfg.is_ready();
         let mut sent = 0;
         // oldest first so the chat reads chronologically
         for p in pending.into_iter().rev() {
-            match self.tg.send(&token, t.chat_id, &format_message(s, &p)).await {
+            if !notify.allows(&p) {
+                // switched off in the settings: remember it as handled so it is not re-evaluated forever
+                self.store.mark_delivered(s.id, &p)?;
+                continue;
+            }
+            let row = self.store.listing_row(&s.domain, p.listing.id)?;
+            let ai = row.as_ref().and_then(|r| r.ai.clone());
+            let kb = crate::notify::keyboard(&s.domain, p.listing.id, row.as_ref().is_some_and(|r| r.favorite), ai.is_some(), ai_available);
+            match self.tg.send_with(&token, t.chat_id, &crate::notify::listing_message(s, &p, ai.as_ref()), Some(kb)).await {
                 Ok(()) => {
                     self.store.mark_delivered(s.id, &p)?;
                     sent += 1;
@@ -188,6 +210,65 @@ impl Core {
             }
         }
         Ok(sent)
+    }
+
+    // ---------------- Telegram output ----------------
+    pub(crate) async fn send_out(&self, token: &str, chat_id: i64, out: crate::bot::Out) -> std::result::Result<(), SendError> {
+        use crate::bot::Out;
+        match out {
+            Out::Text(t) => self.tg.send(token, chat_id, &t).await,
+            Out::Keyboard(t, k) => self.tg.send_with(token, chat_id, &t, Some(k)).await,
+            Out::Document { name, bytes, caption } => self.tg.send_document(token, chat_id, &name, bytes, &caption).await,
+            Out::Toast { id, text } => self.tg.answer_callback(token, &id, &text).await,
+        }
+    }
+
+    /// Message to an approved chat; `None` when the chat is gone or not approved.
+    async fn send_to_target(&self, target_id: i64, out: crate::bot::Out) {
+        let Ok(Some(t)) = self.store.target_by_id(target_id) else { return };
+        if !t.approved {
+            return;
+        }
+        let Ok(Some(token)) = self.store.bot_token(t.bot_id) else { return };
+        if let Err(e) = self.send_out(&token, t.chat_id, out).await {
+            tracing::warn!("telegram: {e}");
+        }
+    }
+
+    /// Rate limit for Telegram exports: one per chat per minute.
+    pub fn export_allowed(&self, target_id: i64) -> bool {
+        let mut m = self.last_export.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if m.get(&target_id).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60)) {
+            return false;
+        }
+        m.insert(target_id, now);
+        true
+    }
+
+    /// Searches that belong to a chat (the only data that chat may read through the bot).
+    pub fn own_search_ids(&self, target_id: i64) -> Vec<i64> {
+        self.store.searches().unwrap_or_default().into_iter().filter(|s| s.target_id == Some(target_id)).map(|s| s.id).collect()
+    }
+
+    /// An analysis finished: answer whoever asked, or send an automatic follow-up for good/risky finds.
+    async fn on_ai_event(&self, ev: crate::ai::analyzer::AiEvent) {
+        use crate::ai::analyzer::Outcome;
+        let Ok(Some(row)) = self.store.listing_row(&ev.job.domain, ev.job.listing_id) else { return };
+        let Some(ai) = row.ai.clone() else { return };
+        let ai_cfg = crate::ai::AiSettings::load(&self.store);
+        let kb = crate::notify::keyboard(&row.domain, row.listing_id, row.favorite, true, ai_cfg.enabled && ai_cfg.is_ready());
+        if let Some(tid) = ev.job.notify_target {
+            let text = crate::notify::ai_report(&row, "🤖 <b>AI-анализ по вашему запросу</b>");
+            return self.send_to_target(tid, crate::bot::Out::Keyboard(text, kb)).await;
+        }
+        if !matches!(ev.outcome, Outcome::Analyzed(_)) || !matches!(ev.job.reason.as_str(), "new" | "price_drop") {
+            return;
+        }
+        let Some(headline) = NotifySettings::load(&self.store).ai_followup(&ai) else { return };
+        let Ok(Some(search)) = self.store.search(row.search_id) else { return };
+        let Some(tid) = search.target_id else { return };
+        self.send_to_target(tid, crate::bot::Out::Keyboard(crate::notify::ai_report(&row, &format!("<b>{headline}</b>")), kb)).await;
     }
 
     // ---------------- bot pollers ----------------
@@ -231,10 +312,10 @@ impl Core {
                         if u.chat_id == 0 {
                             continue;
                         }
-                        if let Some(reply) = crate::bot::handle(&self, bot_id, &u).await
-                            && let Err(e) = self.tg.send(&token, u.chat_id, &reply).await
-                        {
-                            tracing::warn!("bot {bot_id}: reply failed: {e}");
+                        for out in crate::bot::handle(&self, bot_id, &u).await {
+                            if let Err(e) = self.send_out(&token, u.chat_id, out).await {
+                                tracing::warn!("bot {bot_id}: reply failed: {e}");
+                            }
                         }
                     }
                 }
@@ -431,6 +512,7 @@ impl Core {
             "searches": self.store.searches().unwrap_or_default(),
             "domains": crate::olx::domains(),
             "ai": self.ai_state(),
+            "notify": NotifySettings::load(&self.store),
         })
     }
 }
@@ -466,26 +548,8 @@ pub fn filter_excluded(items: Vec<Listing>, exclude: &str) -> Vec<Listing> {
     }).collect()
 }
 
-fn price_str(p: Option<f64>, cur: Option<&str>) -> String {
-    match p {
-        Some(p) => format!("{} {}", if p.fract() == 0.0 { format!("{p:.0}") } else { format!("{p:.2}") }, cur.unwrap_or("")).trim().to_string(),
-        None => "—".into(),
-    }
-}
-
 pub fn format_message(s: &Search, p: &Pending) -> String {
-    let l = &p.listing;
-    let head = match p.old_price {
-        Some(old) => format!("📉 <b>Цена снижена</b>: {} → <b>{}</b>", escape_html(&price_str(Some(old), l.currency.as_deref())), escape_html(&price_str(l.price, l.currency.as_deref()))),
-        None => format!("🆕 <b>{}</b>", escape_html(&price_str(l.price, l.currency.as_deref()))),
-    };
-    let city = l.city.as_deref().map(|c| format!("\n📍 {}", escape_html(c))).unwrap_or_default();
-    format!(
-        "{head}\n<a href=\"{}\">{}</a>{city}\n<i>{}</i>",
-        escape_html(&l.url).replace('"', "&quot;"),
-        escape_html(&l.title),
-        escape_html(&s.name)
-    )
+    crate::notify::listing_message(s, p, None)
 }
 
 #[cfg(test)]
@@ -515,7 +579,7 @@ mod tests {
     #[test]
     fn message_is_html_safe() {
         let s = Search { name: "n<>".into(), ..Default::default() };
-        let m = format_message(&s, &Pending { listing: listing(1, "<b>x</b>"), old_price: None });
+        let m = format_message(&s, &Pending { listing: listing(1, "<b>x</b>"), old_price: None, reappeared: false });
         assert!(m.contains("&lt;b&gt;x&lt;/b&gt;") && m.contains("a=1&amp;b=2") && m.contains("A&lt;B"), "{m}");
     }
 
@@ -569,5 +633,100 @@ mod tests {
         assert!(core.save_search(mk("olx.pl")).await.is_ok());
         let e = core.save_search(mk("olx.kz")).await.unwrap_err().to_string();
         assert!(e.contains("unknown for olx.kz"), "{e}");
+    }
+
+    // ---------------------------------------------------------------- Telegram delivery
+    use crate::store::Search as S;
+    use serde_json::Value;
+    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+
+    struct Env {
+        core: Arc<Core>,
+        tg: MockServer,
+        search: S,
+    }
+    async fn env() -> Env {
+        let tg = MockServer::start().await;
+        Mock::given(path("/bot1:T/sendMessage")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {}}))).mount(&tg).await;
+        let store = Store::memory().unwrap();
+        store.upsert_bot(1, "b", None, "1:T").unwrap();
+        let tid = store.add_target(1, 42, "chat", true).unwrap();
+        let sid = store.add_search(&S { name: "rower".into(), domain: "olx.pl".into(), query: "q".into(), sort: "newest".into(), interval_s: 300, notify_drops: true, active: true, target_id: Some(tid), ..Default::default() }).unwrap();
+        for id in [1, 2] {
+            store
+                .c()
+                .execute("INSERT INTO listings(search_id,listing_id,title,url,price,currency,price_local,first_seen,notified,domain) VALUES(?1,?2,'t','https://x/1',10,'PLN',10,'2026-12-01T00:00:00Z',0,'olx.pl')", rusqlite::params![sid, id])
+                .unwrap();
+        }
+        let search = store.search(sid).unwrap().unwrap();
+        let core = Core::new(store, OlxClient::new(None, None).unwrap(), Telegram::new(Some(tg.uri())).unwrap());
+        Env { core, tg, search }
+    }
+    fn pending(id: i64, old: Option<f64>, re: bool) -> Pending {
+        Pending { listing: Listing { id, title: format!("Rower {id}"), url: "https://x/1".into(), price: Some(10.0), currency: Some("PLN".into()), ..Default::default() }, old_price: old, reappeared: re }
+    }
+    async fn bodies(e: &Env) -> Vec<Value> {
+        e.tg.received_requests().await.unwrap().iter().filter(|r| r.url.path().ends_with("sendMessage")).map(|r| serde_json::from_slice(&r.body).unwrap()).collect()
+    }
+    fn ai_row(core: &Core, id: i64, score: i64, cost: &str) {
+        core.store
+            .c()
+            .execute(
+                "INSERT OR REPLACE INTO ai_analysis(domain,listing_id,score,verdict,summary,pros,risks,hidden_costs,cost_level,confidence,analyzed_at,model) VALUES('olx.pl',?1,?2,'x','Кратко','[\"Цена\"]','[\"Риск\"]','[]',?3,0.8,'2026-12-05T00:00:00Z','m')",
+                rusqlite::params![id, score, cost],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn notification_carries_buttons_and_the_ai_block_when_an_analysis_exists() {
+        let e = env().await;
+        ai_row(&e.core, 1, 92, "low");
+        e.core.deliver(&e.search, vec![pending(1, None, false), pending(2, Some(20.0), false)]).await.unwrap();
+        let b = bodies(&e).await;
+        assert_eq!(b.len(), 2);
+        // oldest first: listing 2 (a price drop, no analysis), then listing 1 (new, analysed)
+        assert!(b[0]["text"].as_str().unwrap().contains("📉") && !b[0]["text"].as_str().unwrap().contains("🤖"));
+        let t = b[1]["text"].as_str().unwrap();
+        assert!(t.contains("<b>92/100</b>") && t.contains("pl:1"), "{t}");
+        assert_eq!(b[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "fav:olx.pl:1");
+        assert_eq!(b[1]["reply_markup"]["inline_keyboard"][0].as_array().unwrap().len(), 1, "no AI button while AI is off");
+    }
+
+    #[tokio::test]
+    async fn disabled_event_types_are_skipped_but_remembered() {
+        let e = env().await;
+        crate::notify::NotifySettings { new_listing: false, price_drop: true, ..Default::default() }.save(&e.core.store).unwrap();
+        e.core.deliver(&e.search, vec![pending(1, None, false), pending(2, None, true)]).await.unwrap();
+        let t: Vec<String> = bodies(&e).await.iter().map(|b| b["text"].as_str().unwrap().to_string()).collect();
+        assert_eq!(t.len(), 1, "only the comeback goes out: {t:?}");
+        assert!(t[0].contains("Снова в выдаче"));
+        let n: i64 = e.core.store.c().query_row("SELECT COUNT(*) FROM listings WHERE notified=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "the muted one is marked handled, not retried forever");
+    }
+
+    #[tokio::test]
+    async fn ai_followups_go_to_the_searchs_chat_only_for_good_or_risky_finds() {
+        use crate::ai::{analyzer::{AiEvent, Outcome}, queue::Job};
+        let e = env().await;
+        let job = |id, reason: &str, notify| Job { id: 0, domain: "olx.pl".into(), listing_id: id, status: "running".into(), reason: reason.into(), attempts: 1, error: None, title: None, notify_target: notify };
+        ai_row(&e.core, 1, 90, "low");
+        ai_row(&e.core, 2, 55, "low");
+        e.core.on_ai_event(AiEvent { job: job(1, "new", None), outcome: Outcome::Analyzed(90) }).await;
+        e.core.on_ai_event(AiEvent { job: job(2, "new", None), outcome: Outcome::Analyzed(55) }).await;
+        e.core.on_ai_event(AiEvent { job: job(1, "new", None), outcome: Outcome::Cached }).await;
+        let b = bodies(&e).await;
+        assert_eq!(b.len(), 1, "only the good fresh analysis: {b:?}");
+        assert!(b[0]["text"].as_str().unwrap().contains("🔥"));
+        assert_eq!(b[0]["chat_id"], 42);
+        // risky: very low score
+        ai_row(&e.core, 2, 12, "low");
+        e.core.on_ai_event(AiEvent { job: job(2, "price_drop", None), outcome: Outcome::Analyzed(12) }).await;
+        assert!(bodies(&e).await[1]["text"].as_str().unwrap().contains("высокий риск"));
+        // an explicit request is always answered, to the asker
+        e.core.on_ai_event(AiEvent { job: job(2, "manual", Some(1)), outcome: Outcome::Analyzed(12) }).await;
+        let b = bodies(&e).await;
+        assert_eq!(b.len(), 3);
+        assert!(b[2]["text"].as_str().unwrap().contains("по вашему запросу"));
     }
 }

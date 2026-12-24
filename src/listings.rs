@@ -39,6 +39,11 @@ pub struct ListingFilter {
     pub min_price: Option<f64>,
     pub max_price: Option<f64>,
     pub search_id: Option<i64>,
+    /// Restrict to these searches (a chat sees only the searches assigned to it).
+    #[serde(default)]
+    pub search_ids: Vec<i64>,
+    #[serde(default)]
+    pub favorites_only: bool,
     #[serde(default)]
     pub sort: String,
     #[serde(default)]
@@ -80,6 +85,7 @@ pub struct Row {
     pub photo: Option<String>,
     pub first_price: Option<f64>,
     pub history_points: i64,
+    pub favorite: bool,
     pub ai: Option<Ai>,
 }
 
@@ -142,7 +148,8 @@ const SELECT: &str = "SELECT l.domain, l.listing_id, l.search_id, l.title, l.url
     l.seller, COALESCE(l.description,''), l.city, l.created, l.first_seen, l.photo,
     (SELECT ph.price FROM price_history ph WHERE ph.search_id=l.search_id AND ph.listing_id=l.listing_id AND ph.price IS NOT NULL ORDER BY ph.at ASC, ph.rowid ASC LIMIT 1) AS fp,
     (SELECT COUNT(*) FROM price_history ph WHERE ph.search_id=l.search_id AND ph.listing_id=l.listing_id AND ph.price IS NOT NULL) AS hn,
-    a.score, a.verdict, a.summary, a.pros, a.risks, a.hidden_costs, a.cost_level, a.confidence, a.analyzed_at, a.model
+    a.score, a.verdict, a.summary, a.pros, a.risks, a.hidden_costs, a.cost_level, a.confidence, a.analyzed_at, a.model,
+    EXISTS(SELECT 1 FROM favorites fv WHERE fv.domain IS l.domain AND fv.listing_id = l.listing_id) AS fav
   FROM listings l
   LEFT JOIN ai_analysis a ON a.domain IS l.domain AND a.listing_id = l.listing_id";
 
@@ -187,6 +194,7 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         photo: r.get(16)?,
         first_price: r.get(17)?,
         history_points: r.get(18)?,
+        favorite: r.get::<_, i64>(29)? != 0,
         ai,
     })
 }
@@ -211,7 +219,15 @@ impl Store {
                 w.bind("l.search_id = ?", Value::Integer(v));
                 w.raw("l.rowid = (SELECT MAX(x.rowid) FROM listings x WHERE x.domain IS l.domain AND x.listing_id = l.listing_id AND x.search_id = l.search_id)");
             }
+            None if !f.search_ids.is_empty() => {
+                let ids = f.search_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+                w.raw(&format!("l.search_id IN ({ids})"));
+                w.raw(&format!("l.rowid = (SELECT MAX(x.rowid) FROM listings x WHERE x.domain IS l.domain AND x.listing_id = l.listing_id AND x.search_id IN ({ids}))"));
+            }
             None => w.raw("l.rowid = (SELECT MAX(x.rowid) FROM listings x WHERE x.domain IS l.domain AND x.listing_id = l.listing_id)"),
+        }
+        if f.favorites_only {
+            w.raw("EXISTS(SELECT 1 FROM favorites fv WHERE fv.domain IS l.domain AND fv.listing_id = l.listing_id)");
         }
         if let Some(v) = f.min_ai {
             w.bind("a.score >= ?", Value::Integer(v));
@@ -280,6 +296,29 @@ impl Store {
         Ok(c.query_row(&format!("{SELECT} WHERE l.domain IS ?1 AND l.listing_id = ?2 ORDER BY l.rowid DESC LIMIT 1"), rusqlite::params![domain, listing_id], map_row).optional()?)
     }
 
+    /// A listing as seen by the given searches only (a chat must not read other chats' data).
+    pub fn listing_in_scope(&self, domain: &str, listing_id: i64, scope: &[i64]) -> Result<Option<Row>> {
+        use rusqlite::OptionalExtension;
+        if scope.is_empty() {
+            return Ok(None);
+        }
+        let ids = scope.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let c = self.c();
+        Ok(c.query_row(&format!("{SELECT} WHERE l.domain IS ?1 AND l.listing_id = ?2 AND l.search_id IN ({ids}) ORDER BY l.rowid DESC LIMIT 1"), rusqlite::params![domain, listing_id], map_row).optional()?)
+    }
+
+    /// Marketplaces on which a listing id exists within the given searches.
+    pub fn domains_of_listing(&self, listing_id: i64, scope: &[i64]) -> Result<Vec<String>> {
+        if scope.is_empty() {
+            return Ok(vec![]);
+        }
+        let ids = scope.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let c = self.c();
+        let mut st = c.prepare(&format!("SELECT DISTINCT COALESCE(domain,'') FROM listings WHERE listing_id=?1 AND search_id IN ({ids}) ORDER BY 1"))?;
+        let v = st.query_map([listing_id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
     pub fn price_history_of(&self, search_id: i64, listing_id: i64) -> Result<Vec<(String, Option<f64>)>> {
         let c = self.c();
         let mut st = c.prepare("SELECT at, price FROM price_history WHERE search_id=?1 AND listing_id=?2 ORDER BY at ASC, rowid ASC")?;
@@ -300,6 +339,17 @@ impl Store {
             photos.extend(row.photo.clone());
         }
         Ok(Some(Details { row, photos, history, description_text }))
+    }
+
+    /// Toggle a favourite; returns the new state.
+    pub fn fav_toggle(&self, domain: &str, listing_id: i64) -> Result<bool> {
+        let c = self.c();
+        let removed = c.execute("DELETE FROM favorites WHERE domain=?1 AND listing_id=?2", rusqlite::params![domain, listing_id])?;
+        if removed > 0 {
+            return Ok(false);
+        }
+        c.execute("INSERT INTO favorites(domain,listing_id,added_at) VALUES(?1,?2,?3)", rusqlite::params![domain, listing_id, chrono::Utc::now().to_rfc3339()])?;
+        Ok(true)
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -434,7 +484,7 @@ pub fn cell(r: &Row, col: &str) -> CellData {
     let mut c = CellData { key: r.key(), ..Default::default() };
     match col {
         "title" => {
-            c.display = r.title.clone();
+            c.display = if r.favorite { format!("⭐ {}", r.title) } else { r.title.clone() };
             c.tooltip = r.title.clone();
         }
         "price" => {

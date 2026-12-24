@@ -35,10 +35,12 @@ ApplicationWindow {
             if (ok && op === "save_search") searchDlg.close()
             if (ok && op === "add_bot") tokenField.text = ""
             if (ok && op === "ai_settings") Qt.callLater(root.aiLoaded)
+            if (ok && op === "notify_settings") { root.status = qsTr("Настройки уведомлений сохранены"); Qt.callLater(root.notifyLoaded) }
         }
     }
     // reference data answers (cities / categories) for the search dialog
     signal aiLoaded()
+    signal notifyLoaded()
     property var tableWidths: ({})
     property string savedWidths: ""
     function toneColor(t) { return t === "good" ? "#3fbf5a" : t === "info" ? "#5aa9ff" : t === "warn" ? "#e0a030" : t === "bad" ? "#ff6b6b" : palette.text }
@@ -199,13 +201,14 @@ ApplicationWindow {
                     state: [null, "new", "used"][stateBox.currentIndex],
                     exchange_only: exchOnlyBox.checked,
                     high_cost_risk: riskBox.checked,
+                    favorites_only: favBox.checked,
                     min_price: num(minP.text), max_price: num(maxP.text)
                 }))
             }
             function resetFilters() {
                 textF.text = ""; searchBox.currentIndex = 0; minAiBox.currentIndex = 0; verdictBox.currentIndex = 0
                 analyzedBox.checked = false; ratedBox.checked = false; stateBox.currentIndex = 0
-                exchOnlyBox.checked = false; riskBox.checked = false; minP.text = ""; maxP.text = ""
+                exchOnlyBox.checked = false; riskBox.checked = false; favBox.checked = false; minP.text = ""; maxP.text = ""
                 applyNow()
             }
             function selectedKeys() {
@@ -228,6 +231,7 @@ ApplicationWindow {
                 CheckBox { id: ratedBox; text: qsTr("Показывать только рейтинговые объявления (AI ≥ 80)"); onToggled: listingsTab.applyNow() }
                 CheckBox { id: exchOnlyBox; text: qsTr("Возможен обмен"); onToggled: listingsTab.applyNow() }
                 CheckBox { id: riskBox; text: qsTr("Высокий риск затрат"); onToggled: listingsTab.applyNow() }
+                CheckBox { id: favBox; text: qsTr("Только избранные"); onToggled: listingsTab.applyNow() }
                 TextField { id: minP; implicitWidth: 100; placeholderText: qsTr("цена от"); onTextChanged: debounce.restart() }
                 TextField { id: maxP; implicitWidth: 100; placeholderText: qsTr("цена до"); onTextChanged: debounce.restart() }
                 Button { text: qsTr("Сбросить"); onClicked: listingsTab.resetFilters() }
@@ -356,6 +360,7 @@ ApplicationWindow {
                 id: ctxMenu
                 function copyInfo() { const k = listingsTab.selectedKeys(); if (k.length) root.copyToClipboard(lm.copy_text(JSON.stringify(k))) }
                 MenuItem { text: qsTr("Открыть карточку"); onTriggered: { const k = listingsTab.selectedKeys(); if (k.length) card.openFor(k[0]) } }
+                MenuItem { text: qsTr("В избранное / убрать из избранного"); onTriggered: Backend.toggle_favorite(JSON.stringify(listingsTab.selectedKeys())) }
                 MenuItem { text: qsTr("Анализировать с помощью AI"); onTriggered: Backend.analyze_keys(JSON.stringify(listingsTab.selectedKeys())) }
                 MenuItem { text: qsTr("Открыть в браузере"); onTriggered: JSON.parse(lm.urls(JSON.stringify(listingsTab.selectedKeys().slice(0, 10)))).forEach(u => Qt.openUrlExternally(u)) }
                 MenuItem { text: qsTr("Копировать информацию"); onTriggered: ctxMenu.copyInfo() }
@@ -558,6 +563,98 @@ ApplicationWindow {
                                 }
                                 Button { text: qsTr("Удалить"); onClicked: Backend.delete_bot(String(modelData.id)) }
                             }
+                        }
+                    }
+                }
+
+                GroupBox {
+                    id: notifyBox
+                    title: qsTr("Какие уведомления слать в Telegram")
+                    Layout.fillWidth: true
+                    Layout.margins: 12
+
+                    function load() {
+                        var n = root.appState.notify || ({})
+                        newCb.checked = n.new_listing !== false
+                        notifyDropCb.checked = n.price_drop !== false
+                        reCb.checked = n.reappeared !== false
+                        goodCb.checked = n.ai_good !== false
+                        goodSb.value = n.good_min_score || 80
+                        riskCb.checked = n.ai_risk !== false
+                        riskSb.value = n.risk_below_score !== undefined ? n.risk_below_score : 20
+                    }
+
+                    Component.onCompleted: load()
+
+                    Connections {
+                        target: root
+                        function onNotifyLoaded() {
+                            notifyBox.load()
+                        }
+                    }
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 6
+
+                        CheckBox {
+                            id: newCb
+                            text: qsTr("Новые объявления")
+                        }
+
+                        CheckBox {
+                            id: notifyDropCb
+                            text: qsTr("Снижение цены")
+                        }
+
+                        CheckBox {
+                            id: reCb
+                            text: qsTr("Повторное появление объявления в выдаче")
+                        }
+
+                        RowLayout {
+                            CheckBox {
+                                id: goodCb
+                                text: qsTr("AI-оценка не ниже")
+                            }
+                            SpinBox {
+                                id: goodSb
+                                from: 1
+                                to: 100
+                                editable: true
+                                enabled: goodCb.checked
+                            }
+                        }
+
+                        RowLayout {
+                            CheckBox {
+                                id: riskCb
+                                text: qsTr("Высокий риск: AI-оценка ниже")
+                            }
+                            SpinBox {
+                                id: riskSb
+                                from: 0
+                                to: 99
+                                editable: true
+                                enabled: riskCb.checked
+                            }
+                            Label {
+                                text: qsTr("или высокие скрытые затраты")
+                                opacity: 0.7
+                            }
+                        }
+
+                        Button {
+                            text: qsTr("Сохранить")
+                            onClicked: Backend.save_notify_settings(JSON.stringify({
+                                new_listing: newCb.checked,
+                                price_drop: notifyDropCb.checked,
+                                reappeared: reCb.checked,
+                                ai_good: goodCb.checked,
+                                good_min_score: goodSb.value,
+                                ai_risk: riskCb.checked,
+                                risk_below_score: riskSb.value
+                            }))
                         }
                     }
                 }

@@ -25,22 +25,37 @@ pub struct Job {
     pub attempts: i64,
     pub error: Option<String>,
     pub title: Option<String>,
+    /// `targets.id` to answer when an on-demand analysis (e.g. from Telegram) is ready.
+    pub notify_target: Option<i64>,
 }
 
 fn row_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
-    Ok(Job { id: r.get(0)?, domain: r.get(1)?, listing_id: r.get(2)?, status: r.get(3)?, reason: r.get(4)?, attempts: r.get(5)?, error: r.get(6)?, title: r.get(7)? })
+    Ok(Job { id: r.get(0)?, domain: r.get(1)?, listing_id: r.get(2)?, status: r.get(3)?, reason: r.get(4)?, attempts: r.get(5)?, error: r.get(6)?, title: r.get(7)?, notify_target: r.get(8)? })
 }
 
 const JOB_COLS: &str = "q.id,q.domain,q.listing_id,q.status,q.reason,q.attempts,q.error,
-  (SELECT l.title FROM listings l WHERE l.domain IS q.domain AND l.listing_id=q.listing_id ORDER BY l.rowid DESC LIMIT 1)";
+  (SELECT l.title FROM listings l WHERE l.domain IS q.domain AND l.listing_id=q.listing_id ORDER BY l.rowid DESC LIMIT 1), q.notify_target";
 
 impl Store {
     /// Queue a listing. Returns false when it is already queued/running (no double analysis).
     pub fn ai_enqueue(&self, domain: &str, listing_id: i64, reason: &str) -> Result<bool> {
-        let n = self.c().execute(
-            "INSERT OR IGNORE INTO ai_queue(domain,listing_id,reason,enqueued_at) VALUES(?1,?2,?3,?4)",
-            params![domain, listing_id, reason, now()],
+        self.ai_enqueue_for(domain, listing_id, reason, None)
+    }
+
+    /// Like [`ai_enqueue`](Self::ai_enqueue); `notify` is the chat to answer. If the listing is already
+    /// queued, the chat is attached to the existing job (so a second asker still gets the result).
+    pub fn ai_enqueue_for(&self, domain: &str, listing_id: i64, reason: &str, notify: Option<i64>) -> Result<bool> {
+        let c = self.c();
+        let n = c.execute(
+            "INSERT OR IGNORE INTO ai_queue(domain,listing_id,reason,enqueued_at,notify_target) VALUES(?1,?2,?3,?4,?5)",
+            params![domain, listing_id, reason, now(), notify],
         )?;
+        if n == 0 && notify.is_some() {
+            c.execute(
+                "UPDATE ai_queue SET notify_target=?3 WHERE domain=?1 AND listing_id=?2 AND status IN ('queued','running') AND notify_target IS NULL",
+                params![domain, listing_id, notify],
+            )?;
+        }
         Ok(n > 0)
     }
 
@@ -162,6 +177,16 @@ mod tests {
         assert!(!st.ai_enqueue("olx.pl", 1, "manual").unwrap(), "still running → no concurrent analysis");
         st.ai_complete(j.id).unwrap();
         assert!(st.ai_enqueue("olx.pl", 1, "manual").unwrap(), "can be queued again once finished");
+    }
+
+    #[test]
+    fn answer_target_is_remembered_and_attached_to_an_existing_job() {
+        let st = Store::memory().unwrap();
+        assert!(st.ai_enqueue_for("olx.pl", 1, "manual", Some(7)).unwrap());
+        assert_eq!(st.ai_claim_next().unwrap().unwrap().notify_target, Some(7));
+        st.ai_enqueue("olx.pl", 2, "new").unwrap();
+        assert!(!st.ai_enqueue_for("olx.pl", 2, "manual", Some(9)).unwrap(), "no second job…");
+        assert_eq!(st.ai_claim_next().unwrap().unwrap().notify_target, Some(9), "…but the asker is attached to the existing one");
     }
 
     #[test]

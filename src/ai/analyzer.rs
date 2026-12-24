@@ -10,7 +10,7 @@ use tokio::sync::{Notify, Semaphore};
 
 pub type ProviderFactory = Arc<dyn Fn(&AiSettings) -> Result<Arc<dyn AiProvider>> + Send + Sync>;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// New analysis stored with this score.
     Analyzed(i64),
@@ -20,10 +20,18 @@ pub enum Outcome {
     Gone,
 }
 
+/// A finished job, for whoever wants to react (Telegram follow-ups, on-demand answers).
+#[derive(Debug, Clone)]
+pub struct AiEvent {
+    pub job: Job,
+    pub outcome: Outcome,
+}
+
 pub struct Engine {
     store: Arc<Store>,
     factory: ProviderFactory,
     changed: Arc<dyn Fn() + Send + Sync>,
+    events: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<AiEvent>>>,
     wake: Notify,
     /// How long the loop sleeps when there is nothing to do.
     pub idle: Duration,
@@ -31,7 +39,12 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(store: Arc<Store>, factory: ProviderFactory, changed: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
-        Arc::new(Self { store, factory, changed, wake: Notify::new(), idle: Duration::from_secs(2) })
+        Arc::new(Self { store, factory, changed, events: std::sync::Mutex::new(None), wake: Notify::new(), idle: Duration::from_secs(2) })
+    }
+
+    /// Receive an [`AiEvent`] after every successfully finished job.
+    pub fn set_events(&self, tx: tokio::sync::mpsc::UnboundedSender<AiEvent>) {
+        *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
     /// Tell the loop that new jobs were queued.
@@ -125,8 +138,11 @@ impl Engine {
                     Err(_) => Err(anyhow!("analysis timed out")),
                 };
                 match res {
-                    Ok(_) => {
+                    Ok(outcome) => {
                         let _ = me.store.ai_complete(job.id);
+                        if let Some(tx) = me.events.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                            let _ = tx.send(AiEvent { job: job.clone(), outcome });
+                        }
                     }
                     Err(e) => {
                         tracing::warn!("ai: job {} ({}:{}) failed: {e}", job.id, job.domain, job.listing_id);
@@ -207,7 +223,7 @@ mod tests {
         Engine::new(st.clone(), Arc::new(|_| Err(anyhow!("unused"))), Arc::new(|| {}))
     }
     fn job(id: i64, reason: &str) -> Job {
-        Job { id: 0, domain: "olx.pl".into(), listing_id: id, status: "running".into(), reason: reason.into(), attempts: 1, error: None, title: None }
+        Job { id: 0, domain: "olx.pl".into(), listing_id: id, status: "running".into(), reason: reason.into(), attempts: 1, error: None, title: None, notify_target: None }
     }
 
     #[tokio::test]
@@ -298,6 +314,24 @@ mod tests {
         assert_eq!((jobs[0].listing_id, jobs[0].status.as_str(), jobs[0].attempts), (5, "queued", 1));
         assert!(jobs[0].error.as_deref().unwrap().contains("exploded"));
         assert_eq!(mock.calls.load(Ordering::SeqCst), 5, "each listing analysed exactly once so far");
+    }
+
+    #[tokio::test]
+    async fn finished_jobs_are_announced_with_their_asker() {
+        let st = store_with(&["Rower"]);
+        AiSettings { enabled: true, provider: "openai".into(), endpoint: "http://x/v1".into(), model: "m".into(), requests_per_minute: 600, ..Default::default() }.save(&st).unwrap();
+        let mock = Mock::new(GOOD);
+        let m2 = mock.clone();
+        let factory: ProviderFactory = Arc::new(move |_| Ok(Arc::new(m2.clone()) as Arc<dyn AiProvider>));
+        let mut e = Arc::try_unwrap(Engine::new(st.clone(), factory, Arc::new(|| {}))).ok().unwrap();
+        e.idle = Duration::from_millis(20);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        e.set_events(tx);
+        st.ai_enqueue_for("olx.pl", 1, "manual", Some(42)).unwrap();
+        let handle = tokio::spawn(Arc::new(e).run());
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("event within 10 s").unwrap();
+        handle.abort();
+        assert_eq!((ev.job.listing_id, ev.job.notify_target, ev.outcome), (1, Some(42), Outcome::Analyzed(84)));
     }
 
     #[tokio::test]

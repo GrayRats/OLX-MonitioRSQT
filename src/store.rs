@@ -15,6 +15,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("003_city_municipality", include_str!("../migrations/003_city_municipality.sql")),
     ("004_listings_view", include_str!("../migrations/004_listings_view.sql")),
     ("005_ai_queue", include_str!("../migrations/005_ai_queue.sql")),
+    ("006_favorites_notify", include_str!("../migrations/006_favorites_notify.sql")),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,7 +64,12 @@ pub type RecentListing = (i64, String, Option<f64>, Option<String>, String);
 pub struct Pending {
     pub listing: Listing,
     pub old_price: Option<f64>, // Some => price drop
+    /// Known listing that came back to the first page after being absent for [`REAPPEAR_AFTER_HOURS`].
+    pub reappeared: bool,
 }
+
+/// A listing not seen on the first results page for this long and then seen again counts as "re-appeared".
+pub const REAPPEAR_AFTER_HOURS: i64 = 48;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -373,11 +379,11 @@ impl Store {
         let seeded = search.seeded_at.clone().unwrap_or_default();
         let mut pending = vec![];
         for l in items {
-            let existing: Option<(Option<f64>, i64)> = tx
+            let existing: Option<(Option<f64>, i64, Option<String>)> = tx
                 .query_row(
-                    "SELECT price,notified FROM listings WHERE search_id=?1 AND listing_id=?2",
+                    "SELECT price,notified,last_seen FROM listings WHERE search_id=?1 AND listing_id=?2",
                     params![search.id, l.id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
             match existing {
@@ -385,18 +391,28 @@ impl Store {
                     let fresh = l.created.as_deref().map(|c| is_after(c, &seeded)).unwrap_or(true);
                     insert_listing(&tx, search.id, l, !fresh)?;
                     if fresh {
-                        pending.push(Pending { listing: l.clone(), old_price: None });
+                        pending.push(Pending { listing: l.clone(), old_price: None, reappeared: false });
                     }
                 }
-                Some((old, notified)) => {
+                Some((old, notified, last_seen)) => {
+                    let away = last_seen
+                        .as_deref()
+                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                        .is_some_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() >= REAPPEAR_AFTER_HOURS);
                     tx.execute("UPDATE listings SET last_seen=?3 WHERE search_id=?1 AND listing_id=?2", params![search.id, l.id, now()])?;
+                    let dropped = matches!((old, l.price), (Some(o), Some(n)) if n < o) && search.notify_drops;
                     if notified == 0 {
-                        pending.push(Pending { listing: l.clone(), old_price: None });
-                    } else if let (Some(o), Some(n)) = (old, l.price) {
-                        if n < o && search.notify_drops {
-                            // persisted by mark_delivered() only after Telegram accepted it
-                            pending.push(Pending { listing: l.clone(), old_price: Some(o) });
-                        } else if n != o {
+                        pending.push(Pending { listing: l.clone(), old_price: None, reappeared: false });
+                    } else if dropped {
+                        // persisted by mark_delivered() only after Telegram accepted it
+                        pending.push(Pending { listing: l.clone(), old_price: old, reappeared: away });
+                    } else {
+                        if away {
+                            pending.push(Pending { listing: l.clone(), old_price: None, reappeared: true });
+                        }
+                        if let (Some(o), Some(n)) = (old, l.price)
+                            && n != o
+                        {
                             tx.execute("UPDATE listings SET price=?3 WHERE search_id=?1 AND listing_id=?2", params![search.id, l.id, n])?;
                             tx.execute("INSERT INTO price_history VALUES(?1,?2,?3,?4)", params![search.id, l.id, n, now()])?;
                         }
@@ -591,5 +607,28 @@ mod tests {
         assert!(st.category_known("olx.kz", 37).unwrap() && !st.category_known("olx.pl", 37).unwrap());
         assert!(st.categories_loaded("olx.kz").unwrap() && !st.categories_loaded("olx.pl").unwrap());
         assert_eq!(st.categories("olx.kz", Some("electr")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn listing_that_comes_back_after_two_days_is_flagged_once() {
+        let st = Store::memory().unwrap();
+        let s = mk(&st, "a");
+        st.seed(s.id, &[l(1, 100.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        let s = st.search(s.id).unwrap().unwrap();
+        let same = [l(1, 100.0, "2020-01-01T00:00:00+00:00")];
+        assert!(st.diff(&s, &same).unwrap().is_empty(), "seen a moment ago: nothing");
+        let ago = |h: i64| (chrono::Utc::now() - chrono::Duration::hours(h)).to_rfc3339();
+        st.c().execute("UPDATE listings SET last_seen=?1", [ago(REAPPEAR_AFTER_HOURS - 2)]).unwrap();
+        assert!(st.diff(&s, &same).unwrap().is_empty(), "47 h away is not enough");
+        st.c().execute("UPDATE listings SET last_seen=?1", [ago(REAPPEAR_AFTER_HOURS + 1)]).unwrap();
+        let p = st.diff(&s, &same).unwrap();
+        assert_eq!(p.len(), 1);
+        assert!(p[0].reappeared && p[0].old_price.is_none());
+        assert!(st.diff(&s, &same).unwrap().is_empty(), "last_seen was refreshed: no repeat");
+        // returning with a lower price: one alert that is both a drop and a comeback
+        st.c().execute("UPDATE listings SET last_seen=?1", [ago(REAPPEAR_AFTER_HOURS + 5)]).unwrap();
+        let p = st.diff(&s, &[l(1, 80.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        assert_eq!(p.len(), 1);
+        assert!(p[0].reappeared && p[0].old_price == Some(100.0));
     }
 }

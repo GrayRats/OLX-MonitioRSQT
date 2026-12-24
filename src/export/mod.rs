@@ -135,12 +135,17 @@ pub fn header(key: &str) -> &'static str {
     if key == "currency" { "Валюта" } else { label(key) }
 }
 
-/// Rows for a request. `current` is the filter the table currently shows (used by [`Mode::Filtered`]).
-pub fn select(store: &Store, req: &Request, current: &ListingFilter) -> Result<Vec<Row>> {
+/// Rows for a request. `current` is the filter the table currently shows (used by [`Mode::Filtered`]);
+/// `scope` limits every mode to these searches (empty = everything; a Telegram chat only gets its own).
+pub fn select(store: &Store, req: &Request, current: &ListingFilter, scope: &[i64]) -> Result<Vec<Row>> {
     let mut f = match req.mode {
         Mode::Filtered => current.clone(),
         _ => ListingFilter { sort: current.sort.clone(), desc: current.desc, ..Default::default() },
     };
+    if !scope.is_empty() {
+        f.search_ids = scope.to_vec();
+        f.search_id = None;
+    }
     match req.mode {
         Mode::Rated => f.only_rated = true,
         Mode::WithAi => f.only_analyzed = true,
@@ -165,8 +170,8 @@ pub fn render(store: &Store, req: &Request, rows: &[Row]) -> Result<Vec<u8>> {
 }
 
 /// Select, render and save. Returns the number of exported listings.
-pub fn export_to_file(store: &Store, req: &Request, current: &ListingFilter, path: &std::path::Path) -> Result<usize> {
-    let rows = select(store, req, current)?;
+pub fn export_to_file(store: &Store, req: &Request, current: &ListingFilter, scope: &[i64], path: &std::path::Path) -> Result<usize> {
+    let rows = select(store, req, current, scope)?;
     let bytes = render(store, req, &rows)?;
     std::fs::write(path, bytes).map_err(|e| anyhow::anyhow!("не удалось записать файл: {e}"))?;
     Ok(rows.len())
@@ -228,7 +233,7 @@ mod tests {
         let n = |mode, selected: Vec<String>| {
             let mut r = req(Format::Csv, mode, &["title"]);
             r.selected = selected;
-            select(&st, &r, &cur).unwrap().len()
+            select(&st, &r, &cur, &[]).unwrap().len()
         };
         assert_eq!(n(Mode::All, vec![]), 4, "'all' ignores the table filter");
         assert_eq!(n(Mode::Filtered, vec![]), 3, "'filtered' honours it (price ≥ 400)");
@@ -243,7 +248,7 @@ mod tests {
     fn xlsx_has_four_sheets_typed_cells_and_no_formulas() {
         let st = fixture();
         let r = req(Format::Xlsx, Mode::All, &["title", "price", "ai", "date", "city", "url"]);
-        let rows = select(&st, &r, &ListingFilter::default()).unwrap();
+        let rows = select(&st, &r, &ListingFilter::default(), &[]).unwrap();
         let bytes = render(&st, &r, &rows).unwrap();
         assert_eq!(&bytes[..2], b"PK", "a real zip container");
         let wb: Xlsx<_> = open_workbook_from_rs(Cursor::new(bytes.clone())).unwrap();
@@ -286,6 +291,17 @@ mod tests {
     }
 
     #[test]
+    fn scope_limits_every_mode_to_the_given_searches() {
+        let st = fixture();
+        let n = |mode, scope: &[i64]| select(&st, &req(Format::Csv, mode, &["title"]), &ListingFilter::default(), scope).unwrap().len();
+        assert_eq!(n(Mode::All, &[1]), 3, "search 1 (olx.pl) has three listings");
+        assert_eq!(n(Mode::All, &[2]), 1);
+        assert_eq!(n(Mode::All, &[]), 4);
+        assert_eq!(n(Mode::Rated, &[1]), 1, "scope also applies to the AI modes");
+        assert_eq!(n(Mode::WithoutAi, &[2]), 0);
+    }
+
+    #[test]
     fn column_validation() {
         assert!(resolve_columns(&["nope".to_string()]).is_err());
         assert!(resolve_columns(&[]).is_err());
@@ -307,7 +323,7 @@ mod tests {
         }
         assert_eq!(st.query_listings(&ListingFilter::default()).unwrap().0.len(), listings::MAX_ROWS, "the view is capped");
         let r = req(Format::Csv, Mode::All, &["title"]);
-        assert_eq!(select(&st, &r, &ListingFilter::default()).unwrap().len(), listings::MAX_ROWS + 200, "the export is not");
+        assert_eq!(select(&st, &r, &ListingFilter::default(), &[]).unwrap().len(), listings::MAX_ROWS + 200, "the export is not");
     }
 
     #[test]
@@ -315,12 +331,12 @@ mod tests {
         let st = fixture();
         let dir = tempfile::tempdir().unwrap();
         let (csv_p, xlsx_p) = (dir.path().join("a.csv"), dir.path().join("a.xlsx"));
-        assert_eq!(export_to_file(&st, &req(Format::Csv, Mode::All, &["title", "price"]), &ListingFilter::default(), &csv_p).unwrap(), 4);
-        assert_eq!(export_to_file(&st, &req(Format::Xlsx, Mode::Rated, &["title"]), &ListingFilter::default(), &xlsx_p).unwrap(), 2);
+        assert_eq!(export_to_file(&st, &req(Format::Csv, Mode::All, &["title", "price"]), &ListingFilter::default(), &[], &csv_p).unwrap(), 4);
+        assert_eq!(export_to_file(&st, &req(Format::Xlsx, Mode::Rated, &["title"]), &ListingFilter::default(), &[], &xlsx_p).unwrap(), 2);
         let csv = std::fs::read(&csv_p).unwrap();
         assert_eq!(&csv[..3], &[0xEF, 0xBB, 0xBF]);
         assert!(String::from_utf8_lossy(&csv).contains("'=HYPERLINK"), "CSV formula neutralised");
         assert_eq!(&std::fs::read(&xlsx_p).unwrap()[..2], b"PK");
-        assert!(export_to_file(&st, &req(Format::Csv, Mode::All, &["title"]), &ListingFilter::default(), &dir.path().join("no/such/dir/x.csv")).is_err());
+        assert!(export_to_file(&st, &req(Format::Csv, Mode::All, &["title"]), &ListingFilter::default(), &[], &dir.path().join("no/such/dir/x.csv")).is_err());
     }
 }

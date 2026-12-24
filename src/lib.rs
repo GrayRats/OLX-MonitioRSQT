@@ -5,6 +5,7 @@ pub mod core;
 pub mod export;
 pub mod filters;
 pub mod listings;
+pub mod notify;
 pub mod verdict;
 pub mod olx;
 pub mod store;

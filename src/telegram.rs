@@ -35,6 +35,8 @@ pub struct Incoming {
     pub chat_id: i64,
     pub chat_title: String,
     pub text: String,
+    /// Inline-button press: `(callback_query id, data)`. `text` is empty then.
+    pub callback: Option<(String, String)>,
 }
 
 pub fn escape_html(s: &str) -> String {
@@ -80,7 +82,15 @@ impl Telegram {
 
     /// Sends an HTML message; waits and retries once on 429.
     pub async fn send(&self, token: &str, chat_id: i64, html: &str) -> std::result::Result<(), SendError> {
-        let body = json!({"chat_id": chat_id, "text": html, "parse_mode": "HTML", "disable_web_page_preview": false});
+        self.send_with(token, chat_id, html, None).await
+    }
+
+    /// Like [`send`](Self::send) with an optional inline keyboard (`reply_markup` JSON).
+    pub async fn send_with(&self, token: &str, chat_id: i64, html: &str, markup: Option<Value>) -> std::result::Result<(), SendError> {
+        let mut body = json!({"chat_id": chat_id, "text": html, "parse_mode": "HTML", "disable_web_page_preview": false});
+        if let Some(m) = markup {
+            body["reply_markup"] = m;
+        }
         match self.call(token, "sendMessage", body.clone()).await {
             Err(SendError::RateLimited(s)) => {
                 tokio::time::sleep(Duration::from_secs(s.min(60) + 1)).await;
@@ -90,17 +100,49 @@ impl Telegram {
         }
     }
 
+    /// Acknowledge an inline-button press (stops the spinner on the button).
+    pub async fn answer_callback(&self, token: &str, callback_id: &str, text: &str) -> std::result::Result<(), SendError> {
+        self.call(token, "answerCallbackQuery", json!({"callback_query_id": callback_id, "text": text})).await.map(|_| ())
+    }
+
+    /// Upload a file as a document (Telegram accepts up to 50 MB from bots).
+    pub async fn send_document(&self, token: &str, chat_id: i64, filename: &str, bytes: Vec<u8>, caption: &str) -> std::result::Result<(), SendError> {
+        if bytes.len() > 49 * 1024 * 1024 {
+            return Err(SendError::Api("файл больше 50 МБ — Telegram его не примет".into()));
+        }
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string());
+        let form = reqwest::multipart::Form::new().text("chat_id", chat_id.to_string()).text("caption", caption.to_string()).text("parse_mode", "HTML").part("document", part);
+        let url = format!("{}/bot{}/sendDocument", self.api, token);
+        let resp = self.http.post(url).multipart(form).send().await.map_err(|e| SendError::Net(e.without_url().to_string()))?;
+        let v: Value = resp.json().await.map_err(|e| SendError::Net(e.without_url().to_string()))?;
+        if v["ok"].as_bool() == Some(true) {
+            return Ok(());
+        }
+        Err(SendError::Api(v["description"].as_str().unwrap_or("unknown error").to_string()))
+    }
+
     pub async fn get_updates(&self, token: &str, offset: i64, timeout_s: u64) -> Result<Vec<Incoming>> {
         let v = self
-            .call(token, "getUpdates", json!({"offset": offset, "timeout": timeout_s, "allowed_updates": ["message"]}))
+            .call(token, "getUpdates", json!({"offset": offset, "timeout": timeout_s, "allowed_updates": ["message", "callback_query"]}))
             .await
             .map_err(|e| anyhow!("{e}"))?;
         let mut out = vec![];
         for u in v.as_array().cloned().unwrap_or_default() {
             let update_id = u["update_id"].as_i64().unwrap_or(0);
+            if let Some(cb) = u.get("callback_query") {
+                let chat = &cb["message"]["chat"];
+                out.push(Incoming {
+                    update_id,
+                    chat_id: chat["id"].as_i64().unwrap_or(0),
+                    chat_title: chat["title"].as_str().or(chat["username"].as_str()).or(chat["first_name"].as_str()).unwrap_or("").to_string(),
+                    text: String::new(),
+                    callback: cb["id"].as_str().zip(cb["data"].as_str()).map(|(i, d)| (i.to_string(), d.to_string())),
+                });
+                continue;
+            }
             let m = &u["message"];
             let (Some(chat_id), Some(text)) = (m["chat"]["id"].as_i64(), m["text"].as_str()) else {
-                out.push(Incoming { update_id, chat_id: 0, chat_title: String::new(), text: String::new() });
+                out.push(Incoming { update_id, chat_id: 0, chat_title: String::new(), text: String::new(), callback: None });
                 continue;
             };
             let title = m["chat"]["title"]
@@ -109,7 +151,7 @@ impl Telegram {
                 .or(m["chat"]["first_name"].as_str())
                 .unwrap_or("")
                 .to_string();
-            out.push(Incoming { update_id, chat_id, chat_title: title, text: text.to_string() });
+            out.push(Incoming { update_id, chat_id, chat_title: title, text: text.to_string(), callback: None });
         }
         Ok(out)
     }
@@ -118,7 +160,7 @@ impl Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+    use wiremock::{matchers::{path, path_regex}, Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn escapes() {
@@ -157,5 +199,46 @@ mod tests {
         let t = Telegram::new(Some("http://127.0.0.1:1".into())).unwrap();
         let e = t.send("1:SECRET", 5, "hi").await.unwrap_err().to_string();
         assert!(!e.contains("SECRET"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn callback_presses_and_messages_are_parsed() {
+        let s = MockServer::start().await;
+        let updates = json!({"ok": true, "result": [
+            {"update_id": 10, "callback_query": {"id": "cbq1", "data": "fav:olx.pl:5", "message": {"chat": {"id": -100123, "title": "Группа"}}}},
+            {"update_id": 11, "message": {"chat": {"id": 7, "first_name": "Ann"}, "text": "/top"}},
+            {"update_id": 12, "message": {"chat": {"id": 7}, "photo": []}}
+        ]});
+        Mock::given(path("/bot1:T/getUpdates")).respond_with(ResponseTemplate::new(200).set_body_json(updates)).mount(&s).await;
+        let u = Telegram::new(Some(s.uri())).unwrap().get_updates("1:T", 0, 0).await.unwrap();
+        assert_eq!(u.len(), 3);
+        assert_eq!((u[0].chat_id, u[0].callback.clone()), (-100123, Some(("cbq1".into(), "fav:olx.pl:5".into()))));
+        assert_eq!((u[1].chat_id, u[1].text.as_str(), u[1].callback.is_none()), (7, "/top", true));
+        assert_eq!((u[2].chat_id, u[2].update_id), (0, 12), "non-text messages are returned with chat 0: skipped, but the offset still advances");
+        let sent: Value = serde_json::from_slice(&s.received_requests().await.unwrap()[0].body).unwrap();
+        assert!(sent["allowed_updates"].as_array().unwrap().iter().any(|a| a == "callback_query"));
+    }
+
+    #[tokio::test]
+    async fn keyboard_document_and_toast_requests() {
+        let s = MockServer::start().await;
+        Mock::given(path_regex(r"/bot1:T/(sendMessage|sendDocument|answerCallbackQuery)")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {}}))).mount(&s).await;
+        let t = Telegram::new(Some(s.uri())).unwrap();
+        t.send_with("1:T", 5, "hi", Some(json!({"inline_keyboard": [[{"text": "⭐", "callback_data": "fav:d:1"}]]}))).await.unwrap();
+        t.send_document("1:T", 5, "отчёт.xlsx", b"PKdata".to_vec(), "Экспорт: 3").await.unwrap();
+        t.answer_callback("1:T", "cbq1", "Готово").await.unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        let msg: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "fav:d:1");
+        let ct = reqs[1].headers.get("content-type").unwrap().to_str().unwrap();
+        assert!(ct.starts_with("multipart/form-data"), "{ct}");
+        let body = String::from_utf8_lossy(&reqs[1].body);
+        assert!(body.contains("PKdata") && body.contains("filename=\"отчёт.xlsx\"") && body.contains("Экспорт: 3") && body.contains("name=\"chat_id\""), "{body}");
+        let cb: Value = serde_json::from_slice(&reqs[2].body).unwrap();
+        assert_eq!((cb["callback_query_id"].clone(), cb["text"].clone()), (json!("cbq1"), json!("Готово")));
+        // oversize files are refused locally, without an upload
+        let e = t.send_document("1:T", 5, "big.xlsx", vec![0; 50 * 1024 * 1024], "").await.unwrap_err().to_string();
+        assert!(e.contains("50 МБ"), "{e}");
+        assert_eq!(s.received_requests().await.unwrap().len(), 3);
     }
 }

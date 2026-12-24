@@ -188,7 +188,7 @@ pub mod listings_model {
             let (store, filter) = (self.core.store.clone(), self.filter.clone());
             let handle = self.get_thread_handle();
             crate::gui::rt().spawn_blocking(move || {
-                let r = crate::export::export_to_file(&store, &req, &filter, &path);
+                let r = crate::export::export_to_file(&store, &req, &filter, &[], &path);
                 handle.invoke_mut(move |m| match r {
                     Ok(n) => m.export_done(true, format!("Экспортировано объявлений: {n} → {}", path.display())),
                     Err(e) => m.export_done(false, format!("Экспорт не удался: {e}")),
