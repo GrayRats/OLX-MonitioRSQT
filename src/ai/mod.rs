@@ -1,0 +1,189 @@
+//! AI analysis of listings found by the monitor (never searches by itself).
+//! Optional: with AI disabled nothing here runs and monitoring is unaffected.
+pub mod analyzer;
+pub mod mcp;
+pub mod provider;
+pub mod queue;
+pub mod scoring;
+
+use crate::listings::{strip_html, Row};
+use crate::store::Store;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+const SETTINGS_KEY: &str = "ai.settings";
+const MAX_DESCRIPTION_CHARS: usize = 4000;
+
+/// User-editable AI configuration (stored as JSON in the `settings` table).
+/// Secrets are never stored: only the *name* of an environment variable holding the API key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AiSettings {
+    pub enabled: bool,
+    /// `mcp` | `openai` | `ollama`
+    pub provider: String,
+    pub model: String,
+    /// OpenAI-compatible base URL (`http://host:port/v1`), Ollama URL, or MCP streamable-HTTP URL.
+    pub endpoint: String,
+    /// MCP over stdio: command line to spawn (takes precedence over `endpoint`).
+    pub mcp_command: String,
+    pub mcp_tool: String,
+    pub api_key_env: String,
+    pub max_parallel: u32,
+    pub requests_per_minute: u32,
+    pub timeout_s: u64,
+    pub analyze_on_price_drop: bool,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "openai".into(),
+            model: String::new(),
+            endpoint: String::new(),
+            mcp_command: String::new(),
+            mcp_tool: "analyze_listing".into(),
+            api_key_env: String::new(),
+            max_parallel: 2,
+            requests_per_minute: 20,
+            timeout_s: 90,
+            analyze_on_price_drop: true,
+        }
+    }
+}
+
+impl AiSettings {
+    pub fn load(store: &Store) -> Self {
+        store.get_setting(SETTINGS_KEY).ok().flatten().and_then(|s| serde_json::from_str::<AiSettings>(&s).ok()).unwrap_or_default().sanitized()
+    }
+    pub fn save(&self, store: &Store) -> anyhow::Result<()> {
+        store.set_setting(SETTINGS_KEY, &serde_json::to_string(&self.clone().sanitized())?)
+    }
+    /// Clamp values to safe ranges so a bad settings file cannot hammer a provider.
+    pub fn sanitized(mut self) -> Self {
+        self.max_parallel = self.max_parallel.clamp(1, 8);
+        self.requests_per_minute = self.requests_per_minute.clamp(1, 600);
+        self.timeout_s = self.timeout_s.clamp(10, 600);
+        if !matches!(self.provider.as_str(), "mcp" | "openai" | "ollama") {
+            self.provider = "openai".into();
+        }
+        if self.mcp_tool.trim().is_empty() {
+            self.mcp_tool = "analyze_listing".into();
+        }
+        self.endpoint = self.endpoint.trim().trim_end_matches('/').to_string();
+        self
+    }
+    /// Enough configuration to make a request?
+    pub fn is_ready(&self) -> bool {
+        match self.provider.as_str() {
+            "mcp" => !self.mcp_command.trim().is_empty() || !self.endpoint.is_empty(),
+            _ => !self.endpoint.is_empty() && !self.model.trim().is_empty(),
+        }
+    }
+}
+
+/// Everything a provider needs for one listing.
+#[derive(Debug, Clone)]
+pub struct AnalysisRequest {
+    pub system: String,
+    pub user: String,
+    /// Structured listing data (also sent as MCP tool arguments).
+    pub listing: Value,
+}
+
+pub const SYSTEM_PROMPT: &str = "Ты помогаешь оценить объявление с площадки OLX для покупателя. \
+Анализируй ТОЛЬКО переданные данные объявления; ничего не ищи и не придумывай. \
+Рыночную стоимость аналогов называй лишь как предположение и явно помечай это в тексте. \
+Если данных не хватает, укажи это в рисках и снизь confidence. \
+Оцени соотношение цены и состояния, комплектность, дефекты и износ, возраст, полноту описания, \
+возможность обмена, подозрительные признаки (предоплата, слишком низкая цена, давление) и дополнительные расходы \
+(доставка, ремонт, обслуживание, комиссии). \
+Верни ТОЛЬКО один JSON-объект без пояснений: \
+{\"score\": целое 0-100, \"summary\": кратко по-русски, \"pros\": [строки], \"risks\": [строки], \
+\"hidden_costs\": [строки], \"cost_level\": \"low|medium|high\", \"confidence\": число 0-1}. \
+Все тексты на русском языке.";
+
+/// Listing data as sent to the model (description is stripped of HTML and bounded).
+pub fn listing_payload(r: &Row, history: &[(String, Option<f64>)]) -> Value {
+    let description: String = strip_html(&r.description).chars().take(MAX_DESCRIPTION_CHARS).collect();
+    json!({
+        "title": r.title,
+        "price": r.price,
+        "currency": r.currency,
+        "condition": r.state,
+        "exchange_offered": r.exchange,
+        "seller": r.seller,
+        "seller_is_business": r.business,
+        "city": r.city,
+        "published": r.created,
+        "marketplace": r.domain,
+        "description": description,
+        "price_history": history.iter().map(|(at, p)| json!({"at": at, "price": p})).collect::<Vec<_>>(),
+    })
+}
+
+pub fn build_request(listing: Value) -> AnalysisRequest {
+    let user = format!("Данные объявления (JSON):\n{}", serde_json::to_string_pretty(&listing).unwrap_or_default());
+    AnalysisRequest { system: SYSTEM_PROMPT.into(), user, listing }
+}
+
+/// FNV-1a 64: stable across runs and Rust versions (unlike `DefaultHasher`), so cached analyses stay valid.
+pub fn fnv1a64(data: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in data.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Hash of what the model actually sees except price, so a price change alone does not
+/// invalidate the cache (re-analysis on price drops is a separate, explicit setting).
+pub fn content_hash(r: &Row) -> String {
+    let basis = format!("{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}\u{1f}{:?}", r.title, strip_html(&r.description), r.state, r.exchange, r.seller);
+    format!("{:016x}", fnv1a64(&basis))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnv_known_vectors() {
+        assert_eq!(fnv1a64(""), 0xcbf29ce484222325);
+        assert_eq!(fnv1a64("a"), 0xaf63dc4c8601ec8c);
+        assert_eq!(fnv1a64("foobar"), 0x85944171f73967e8);
+    }
+
+    #[test]
+    fn settings_roundtrip_and_sanitising() {
+        let st = Store::memory().unwrap();
+        assert_eq!(AiSettings::load(&st), AiSettings::default());
+        let mut s = AiSettings { enabled: true, provider: "nonsense".into(), max_parallel: 99, requests_per_minute: 0, timeout_s: 1, endpoint: " http://x/v1/ ".into(), mcp_tool: " ".into(), ..Default::default() };
+        s.save(&st).unwrap();
+        s = AiSettings::load(&st);
+        assert_eq!((s.provider.as_str(), s.max_parallel, s.requests_per_minute, s.timeout_s), ("openai", 8, 1, 10));
+        assert_eq!((s.endpoint.as_str(), s.mcp_tool.as_str()), ("http://x/v1", "analyze_listing"));
+        assert!(!s.is_ready(), "no model configured");
+        s.model = "m".into();
+        assert!(s.is_ready());
+        let mcp = AiSettings { provider: "mcp".into(), mcp_command: "my-server".into(), ..Default::default() };
+        assert!(mcp.is_ready());
+    }
+
+    #[test]
+    fn payload_strips_html_and_hash_ignores_price() {
+        let mut r = Row { title: "T".into(), description: "<b>A</b><br>B".into(), price: Some(10.0), ..Default::default() };
+        let p = listing_payload(&r, &[("2026-01-01".into(), Some(10.0))]);
+        assert_eq!(p["description"], "A\nB");
+        assert_eq!(p["price_history"][0]["price"], 10.0);
+        let h = content_hash(&r);
+        r.price = Some(99.0);
+        assert_eq!(h, content_hash(&r), "price is not part of the content hash");
+        r.description = "other".into();
+        assert_ne!(h, content_hash(&r));
+        let req = build_request(p);
+        assert!(req.user.contains("\"title\": \"T\"") && req.system.contains("ТОЛЬКО переданные данные"));
+    }
+}

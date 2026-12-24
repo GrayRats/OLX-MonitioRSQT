@@ -1,4 +1,5 @@
 //! OLX Radar core: OLX provider, SQLite store, scheduler, Telegram.
+pub mod ai;
 pub mod bot;
 pub mod core;
 pub mod filters;

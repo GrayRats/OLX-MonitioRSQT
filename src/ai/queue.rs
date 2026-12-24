@@ -1,0 +1,241 @@
+//! Persistent analysis queue + storage of results (all in SQLite, so a restart loses nothing).
+use super::scoring::Analysis;
+use crate::store::Store;
+use anyhow::Result;
+use rusqlite::{params, OptionalExtension};
+use serde::Serialize;
+
+pub const MAX_ATTEMPTS: i64 = 3;
+/// Retry back-off: 30 s, 60 s, 120 s…
+pub fn backoff_secs(attempt: i64) -> i64 {
+    30 * (1_i64 << (attempt - 1).clamp(0, 6))
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Job {
+    pub id: i64,
+    pub domain: String,
+    pub listing_id: i64,
+    pub status: String,
+    pub reason: String,
+    pub attempts: i64,
+    pub error: Option<String>,
+    pub title: Option<String>,
+}
+
+fn row_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
+    Ok(Job { id: r.get(0)?, domain: r.get(1)?, listing_id: r.get(2)?, status: r.get(3)?, reason: r.get(4)?, attempts: r.get(5)?, error: r.get(6)?, title: r.get(7)? })
+}
+
+const JOB_COLS: &str = "q.id,q.domain,q.listing_id,q.status,q.reason,q.attempts,q.error,
+  (SELECT l.title FROM listings l WHERE l.domain IS q.domain AND l.listing_id=q.listing_id ORDER BY l.rowid DESC LIMIT 1)";
+
+impl Store {
+    /// Queue a listing. Returns false when it is already queued/running (no double analysis).
+    pub fn ai_enqueue(&self, domain: &str, listing_id: i64, reason: &str) -> Result<bool> {
+        let n = self.c().execute(
+            "INSERT OR IGNORE INTO ai_queue(domain,listing_id,reason,enqueued_at) VALUES(?1,?2,?3,?4)",
+            params![domain, listing_id, reason, now()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Atomically take the oldest due job and mark it running (attempt counter +1).
+    pub fn ai_claim_next(&self) -> Result<Option<Job>> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let t = now();
+        let job = tx
+            .query_row(
+                &format!("SELECT {JOB_COLS} FROM ai_queue q WHERE q.status='queued' AND (q.not_before IS NULL OR q.not_before<=?1) ORDER BY q.id LIMIT 1"),
+                [&t],
+                row_job,
+            )
+            .optional()?;
+        let Some(mut job) = job else { return Ok(None) };
+        tx.execute("UPDATE ai_queue SET status='running', attempts=attempts+1, started_at=?2, error=NULL WHERE id=?1", params![job.id, t])?;
+        job.status = "running".into();
+        job.attempts += 1;
+        tx.commit()?;
+        Ok(Some(job))
+    }
+
+    pub fn ai_complete(&self, job_id: i64) -> Result<()> {
+        self.c().execute("DELETE FROM ai_queue WHERE id=?1", [job_id])?;
+        Ok(())
+    }
+
+    /// Record a failure: back to the queue with a delay, or `failed` once attempts are exhausted.
+    pub fn ai_fail(&self, job_id: i64, error: &str) -> Result<()> {
+        let c = self.c();
+        let attempts: i64 = c.query_row("SELECT attempts FROM ai_queue WHERE id=?1", [job_id], |r| r.get(0))?;
+        let error: String = error.chars().take(400).collect();
+        if attempts >= MAX_ATTEMPTS {
+            c.execute("UPDATE ai_queue SET status='failed', error=?2 WHERE id=?1", params![job_id, error])?;
+        } else {
+            let nb = (chrono::Utc::now() + chrono::Duration::seconds(backoff_secs(attempts))).to_rfc3339();
+            c.execute("UPDATE ai_queue SET status='queued', error=?2, not_before=?3 WHERE id=?1", params![job_id, error, nb])?;
+        }
+        Ok(())
+    }
+
+    /// After a crash/restart: jobs that were `running` go back to `queued` (their attempt stays counted).
+    pub fn ai_recover_running(&self) -> Result<usize> {
+        Ok(self.c().execute("UPDATE ai_queue SET status='queued', not_before=NULL WHERE status='running'", [])?)
+    }
+
+    pub fn ai_jobs(&self, limit: i64) -> Result<Vec<Job>> {
+        let c = self.c();
+        let mut s = c.prepare(&format!(
+            "SELECT {JOB_COLS} FROM ai_queue q ORDER BY CASE q.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, q.id DESC LIMIT ?1"
+        ))?;
+        let v = s.query_map([limit], row_job)?.collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
+    pub fn ai_retry_failed(&self) -> Result<usize> {
+        Ok(self.c().execute("UPDATE ai_queue SET status='queued', attempts=0, not_before=NULL, error=NULL WHERE status='failed'", [])?)
+    }
+    pub fn ai_clear_failed(&self) -> Result<usize> {
+        Ok(self.c().execute("DELETE FROM ai_queue WHERE status='failed'", [])?)
+    }
+
+    pub fn ai_save(&self, domain: &str, listing_id: i64, a: &Analysis, content_hash: &str) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO ai_analysis(domain,listing_id,score,verdict,summary,pros,risks,hidden_costs,cost_level,confidence,analyzed_at,model,content_hash)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(domain,listing_id) DO UPDATE SET score=?3,verdict=?4,summary=?5,pros=?6,risks=?7,hidden_costs=?8,cost_level=?9,confidence=?10,analyzed_at=?11,model=?12,content_hash=?13",
+            params![
+                domain,
+                listing_id,
+                a.score,
+                a.verdict,
+                a.summary,
+                serde_json::to_string(&a.pros)?,
+                serde_json::to_string(&a.risks)?,
+                serde_json::to_string(&a.hidden_costs)?,
+                a.cost_level,
+                a.confidence,
+                a.analyzed_at,
+                a.model,
+                content_hash
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// `(content_hash, model)` of the stored analysis, if any (cache key).
+    pub fn ai_cached(&self, domain: &str, listing_id: i64) -> Result<Option<(String, String)>> {
+        Ok(self
+            .c()
+            .query_row("SELECT content_hash, model FROM ai_analysis WHERE domain=?1 AND listing_id=?2", params![domain, listing_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
+    }
+
+    pub fn ai_queue_counts(&self) -> Result<(i64, i64, i64)> {
+        let c = self.c();
+        let n = |st: &str| -> rusqlite::Result<i64> { c.query_row("SELECT COUNT(*) FROM ai_queue WHERE status=?1", [st], |r| r.get(0)) };
+        Ok((n("queued")?, n("running")?, n("failed")?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn analysis(score: i64) -> Analysis {
+        Analysis { score, verdict: "good".into(), summary: "s".into(), pros: vec!["p".into()], risks: vec![], hidden_costs: vec![], cost_level: "low".into(), confidence: 0.8, analyzed_at: "2026-12-25T00:00:00Z".into(), model: "m".into() }
+    }
+
+    #[test]
+    fn one_active_job_per_listing() {
+        let st = Store::memory().unwrap();
+        assert!(st.ai_enqueue("olx.pl", 1, "new").unwrap());
+        assert!(!st.ai_enqueue("olx.pl", 1, "manual").unwrap(), "already queued");
+        assert!(st.ai_enqueue("olx.kz", 1, "new").unwrap(), "other marketplace is a different listing");
+        let j = st.ai_claim_next().unwrap().unwrap();
+        assert_eq!((j.listing_id, j.status.as_str(), j.attempts), (1, "running", 1));
+        assert!(!st.ai_enqueue("olx.pl", 1, "manual").unwrap(), "still running → no concurrent analysis");
+        st.ai_complete(j.id).unwrap();
+        assert!(st.ai_enqueue("olx.pl", 1, "manual").unwrap(), "can be queued again once finished");
+    }
+
+    #[test]
+    fn claim_is_fifo_and_exclusive() {
+        let st = Store::memory().unwrap();
+        for i in 1..=3 {
+            st.ai_enqueue("olx.pl", i, "new").unwrap();
+        }
+        let ids: Vec<i64> = (0..3).map(|_| st.ai_claim_next().unwrap().unwrap().listing_id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert!(st.ai_claim_next().unwrap().is_none(), "nothing left to claim");
+        assert_eq!(st.ai_queue_counts().unwrap(), (0, 3, 0));
+    }
+
+    #[test]
+    fn failures_back_off_then_stick() {
+        let st = Store::memory().unwrap();
+        st.ai_enqueue("olx.pl", 1, "new").unwrap();
+        let j = st.ai_claim_next().unwrap().unwrap();
+        st.ai_fail(j.id, "boom").unwrap();
+        assert!(st.ai_claim_next().unwrap().is_none(), "delayed by back-off");
+        assert_eq!(st.ai_queue_counts().unwrap(), (1, 0, 0));
+        // exhaust attempts by hand-rolling the claim cycle without waiting for the back-off
+        for attempt in 2..=MAX_ATTEMPTS {
+            st.c().execute("UPDATE ai_queue SET not_before=NULL", []).unwrap();
+            let j = st.ai_claim_next().unwrap().unwrap();
+            assert_eq!(j.attempts, attempt);
+            st.ai_fail(j.id, "boom").unwrap();
+        }
+        assert_eq!(st.ai_queue_counts().unwrap(), (0, 0, 1));
+        let failed = &st.ai_jobs(10).unwrap()[0];
+        assert_eq!((failed.status.as_str(), failed.error.as_deref()), ("failed", Some("boom")));
+        // a failed job does not block a new request; retry puts it back
+        assert!(st.ai_enqueue("olx.pl", 1, "manual").unwrap());
+        assert_eq!(backoff_secs(1), 30);
+        assert_eq!(backoff_secs(3), 120);
+    }
+
+    #[test]
+    fn running_jobs_are_recovered_after_restart() {
+        let st = Store::memory().unwrap();
+        st.ai_enqueue("olx.pl", 1, "new").unwrap();
+        st.ai_enqueue("olx.pl", 2, "new").unwrap();
+        st.ai_claim_next().unwrap();
+        assert_eq!(st.ai_queue_counts().unwrap(), (1, 1, 0));
+        assert_eq!(st.ai_recover_running().unwrap(), 1);
+        assert_eq!(st.ai_queue_counts().unwrap(), (2, 0, 0));
+        assert_eq!(st.ai_claim_next().unwrap().unwrap().listing_id, 1, "recovered job keeps its place");
+    }
+
+    #[test]
+    fn results_are_upserted_and_cache_key_is_readable() {
+        let st = Store::memory().unwrap();
+        assert!(st.ai_cached("olx.pl", 1).unwrap().is_none());
+        st.ai_save("olx.pl", 1, &analysis(70), "h1").unwrap();
+        st.ai_save("olx.pl", 1, &analysis(90), "h2").unwrap();
+        assert_eq!(st.ai_cached("olx.pl", 1).unwrap(), Some(("h2".into(), "m".into())));
+        let n: i64 = st.c().query_row("SELECT COUNT(*) FROM ai_analysis", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "one analysis per listing");
+    }
+
+    #[test]
+    fn retry_and_clear_failed() {
+        let st = Store::memory().unwrap();
+        st.ai_enqueue("olx.pl", 1, "new").unwrap();
+        for _ in 0..MAX_ATTEMPTS {
+            st.c().execute("UPDATE ai_queue SET not_before=NULL", []).unwrap();
+            let j = st.ai_claim_next().unwrap().unwrap();
+            st.ai_fail(j.id, "x").unwrap();
+        }
+        assert_eq!(st.ai_retry_failed().unwrap(), 1);
+        assert_eq!(st.ai_queue_counts().unwrap(), (1, 0, 0));
+        st.ai_claim_next().unwrap();
+        st.ai_fail(1, "x").unwrap();
+        assert_eq!(st.ai_clear_failed().unwrap(), 0);
+    }
+}

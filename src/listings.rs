@@ -256,9 +256,22 @@ impl Store {
         Ok((rows, stats))
     }
 
+    /// Latest row of one listing (any search that found it).
+    pub fn listing_row(&self, domain: &str, listing_id: i64) -> Result<Option<Row>> {
+        use rusqlite::OptionalExtension;
+        let c = self.c();
+        Ok(c.query_row(&format!("{SELECT} WHERE l.domain IS ?1 AND l.listing_id = ?2 ORDER BY l.rowid DESC LIMIT 1"), rusqlite::params![domain, listing_id], map_row).optional()?)
+    }
+
+    pub fn price_history_of(&self, search_id: i64, listing_id: i64) -> Result<Vec<(String, Option<f64>)>> {
+        let c = self.c();
+        let mut st = c.prepare("SELECT at, price FROM price_history WHERE search_id=?1 AND listing_id=?2 ORDER BY at ASC, rowid ASC")?;
+        let v = st.query_map(rusqlite::params![search_id, listing_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
     pub fn listing_details(&self, domain: &str, listing_id: i64) -> Result<Option<Details>> {
-        let (rows, _) = self.query_listings(&ListingFilter::default())?;
-        let Some(row) = rows.into_iter().find(|r| r.domain == domain && r.listing_id == listing_id) else { return Ok(None) };
+        let Some(row) = self.listing_row(domain, listing_id)? else { return Ok(None) };
         let c = self.c();
         let photos: Option<String> =
             c.query_row("SELECT photos FROM listings WHERE rowid=(SELECT MAX(rowid) FROM listings WHERE domain IS ?1 AND listing_id=?2)", rusqlite::params![domain, listing_id], |r| r.get(0))?;
