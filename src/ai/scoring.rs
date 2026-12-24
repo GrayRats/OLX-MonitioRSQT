@@ -67,15 +67,16 @@ fn clean_list(v: Option<&Value>) -> Vec<String> {
 /// Accepts the target schema (`pros`/`hidden_costs`/`cost_level`) as well as olx-monitor's
 /// `strengths`/`hidden_cost_risk` spelling.
 pub fn validate(raw_text: &str, model: &str, now: &str) -> Result<Analysis> {
-    let json = extract_json_object(raw_text).ok_or_else(|| anyhow!("no JSON object in the model answer"))?;
-    let v: Value = serde_json::from_str(json).map_err(|e| anyhow!("model answer is not valid JSON: {e}"))?;
+    let snippet = || raw_text.trim().chars().take(120).collect::<String>().replace('\n', " ");
+    let json = extract_json_object(raw_text).ok_or_else(|| anyhow!("в ответе модели нет JSON-объекта: «{}»", snippet()))?;
+    let v: Value = serde_json::from_str(json).map_err(|e| anyhow!("ответ модели — невалидный JSON ({e}): «{}»", snippet()))?;
     let score = match v.get("score") {
-        Some(Value::Number(n)) => n.as_f64().ok_or_else(|| anyhow!("score is not a number"))?,
-        Some(Value::String(s)) => s.trim().parse::<f64>().map_err(|_| anyhow!("score is not a number"))?,
-        _ => bail!("score is missing"),
+        Some(Value::Number(n)) => n.as_f64().ok_or_else(|| anyhow!("score не число"))?,
+        Some(Value::String(s)) => s.trim().parse::<f64>().map_err(|_| anyhow!("score не число"))?,
+        _ => bail!("в ответе модели нет поля score"),
     };
     if !score.is_finite() {
-        bail!("score is not finite");
+        bail!("score не является конечным числом");
     }
     let score = score.round().clamp(0.0, 100.0) as i64;
     let summary: String = v.get("summary").and_then(Value::as_str).unwrap_or("").trim().chars().take(MAX_SUMMARY_CHARS).collect();
@@ -104,10 +105,10 @@ pub fn response_schema() -> Value {
         "required": ["score", "summary", "pros", "risks", "hidden_costs", "cost_level", "confidence"],
         "properties": {
             "score": {"type": "integer", "minimum": 0, "maximum": 100},
-            "summary": {"type": "string"},
-            "pros": {"type": "array", "items": {"type": "string"}},
-            "risks": {"type": "array", "items": {"type": "string"}},
-            "hidden_costs": {"type": "array", "items": {"type": "string"}},
+            "summary": {"type": "string", "description": "Краткий вывод на русском языке"},
+            "pros": {"type": "array", "items": {"type": "string"}, "description": "Преимущества, по-русски"},
+            "risks": {"type": "array", "items": {"type": "string"}, "description": "Риски, по-русски"},
+            "hidden_costs": {"type": "array", "items": {"type": "string"}, "description": "Возможные скрытые расходы, по-русски"},
             "cost_level": {"type": "string", "enum": ["low", "medium", "high"]},
             "confidence": {"type": "number", "minimum": 0, "maximum": 1}
         }
@@ -156,6 +157,8 @@ mod tests {
 
     #[test]
     fn unusable_answers_are_errors_not_made_up_scores() {
+        let e = validate("Извините, я не могу помочь с этим запросом.", "m", NOW).unwrap_err().to_string();
+        assert!(e.contains("нет JSON-объекта") && e.contains("Извините"), "the error shows what the model said: {e}");
         for bad in ["", "I cannot help", "{}", r#"{"score": null}"#, r#"{"score": "high"}"#, r#"{"score": 5"#, "{\"score\": NaN}"] {
             assert!(validate(bad, "m", NOW).is_err(), "should reject: {bad}");
         }

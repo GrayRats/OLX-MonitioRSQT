@@ -131,7 +131,11 @@ pub fn listing_payload(r: &Row, history: &[(String, Option<f64>)]) -> Value {
 }
 
 pub fn build_request(listing: Value) -> AnalysisRequest {
-    let user = format!("Данные объявления (JSON):\n{}", serde_json::to_string_pretty(&listing).unwrap_or_default());
+    // Small local models drift into other languages; repeat the requirement right next to the data.
+    let user = format!(
+        "Данные объявления (JSON):\n{}\n\nВАЖНО: ответь одним JSON-объектом, а все текстовые поля (summary, pros, risks, hidden_costs) напиши ТОЛЬКО на русском языке.",
+        serde_json::to_string_pretty(&listing).unwrap_or_default()
+    );
     AnalysisRequest { system: SYSTEM_PROMPT.into(), user, listing }
 }
 
@@ -194,5 +198,6 @@ mod tests {
         assert_ne!(h, content_hash(&r));
         let req = build_request(p);
         assert!(req.user.contains("\"title\": \"T\"") && req.system.contains("ТОЛЬКО переданные данные"));
+        assert!(req.user.contains("на русском языке"), "language requirement sits next to the data");
     }
 }
