@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 /// Hard cap for rows pulled from SQLite in one query.
 const FETCH_CAP: i64 = 20_000;
+/// Row cap for exports (well below Excel's 1 048 576).
+const EXPORT_FETCH_CAP: i64 = 500_000;
 /// Rows handed to the view (the stats still describe the whole filtered set).
 pub const MAX_ROWS: usize = 5_000;
 
@@ -22,6 +24,9 @@ pub struct ListingFilter {
     pub verdict: Option<String>,
     #[serde(default)]
     pub only_analyzed: bool,
+    /// Listings that have no AI analysis yet.
+    #[serde(default)]
+    pub without_ai: bool,
     /// AI score ≥ 80.
     #[serde(default)]
     pub only_rated: bool,
@@ -189,6 +194,15 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
 impl Store {
     /// Filtered, sorted rows (at most [`MAX_ROWS`]) and statistics over the *whole* filtered set.
     pub fn query_listings(&self, f: &ListingFilter) -> Result<(Vec<Row>, Stats)> {
+        self.query_listings_capped(f, FETCH_CAP, MAX_ROWS)
+    }
+
+    /// Every matching row (exports must not silently drop listings the view would truncate).
+    pub fn query_listings_all(&self, f: &ListingFilter) -> Result<Vec<Row>> {
+        Ok(self.query_listings_capped(f, EXPORT_FETCH_CAP, usize::MAX)?.0)
+    }
+
+    fn query_listings_capped(&self, f: &ListingFilter, fetch_cap: i64, view_cap: usize) -> Result<(Vec<Row>, Stats)> {
         let mut w = Where::default();
         // One row per ad. When a single search is selected, the "latest row" is picked among that
         // search's rows, so an ad found by several searches is still shown under each of them.
@@ -212,6 +226,9 @@ impl Store {
         if f.only_analyzed {
             w.raw("a.score IS NOT NULL");
         }
+        if f.without_ai {
+            w.raw("a.score IS NULL");
+        }
         if let Some(s) = f.state.as_deref().filter(|s| matches!(*s, "new" | "used")) {
             w.bind("l.state = ?", Value::Text(s.into()));
         }
@@ -230,7 +247,7 @@ impl Store {
         let expr = order_expr(&f.sort);
         let dir = if f.desc { "DESC" } else { "ASC" };
         let sql = format!(
-            "{SELECT} WHERE {} ORDER BY ({expr}) IS NULL, {expr} {dir}, l.rowid DESC LIMIT {FETCH_CAP}",
+            "{SELECT} WHERE {} ORDER BY ({expr}) IS NULL, {expr} {dir}, l.rowid DESC LIMIT {fetch_cap}",
             w.conds.join(" AND ")
         );
         let c = self.c();
@@ -252,7 +269,7 @@ impl Store {
             shortlist: rows.iter().filter(|r| r.ai.as_ref().is_some_and(|a| a.score >= SHORTLIST_MIN)).count() as i64,
             high_cost_risk: rows.iter().filter(|r| r.ai.as_ref().is_some_and(|a| a.cost_level == "high")).count() as i64,
         };
-        rows.truncate(MAX_ROWS);
+        rows.truncate(view_cap);
         Ok((rows, stats))
     }
 

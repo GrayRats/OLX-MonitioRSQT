@@ -57,7 +57,7 @@ fn signature(rows: &[Vec<Cell>], columns: &[String]) -> u64 {
 pub mod listings_model {
     use super::*;
     use crate::core::Core;
-    use qtbridge::{QTableModel, QTableModelBase};
+    use qtbridge::{QTableModel, QTableModelBase, QmlObject};
     use std::sync::Arc;
 
     pub struct ListingsModel {
@@ -163,6 +163,38 @@ pub mod listings_model {
         pub fn columns_changed(&mut self);
         #[qsignal]
         pub fn sort_changed(&mut self);
+        /// Result of a background export: `ok` + a message for the status bar.
+        #[qsignal]
+        pub fn export_done(&mut self, ok: bool, message: String);
+
+        /// `[{key,label,visible}]` — every exportable column; visible = currently shown in the table.
+        #[qslot]
+        pub fn export_columns(&self) -> String {
+            let v: Vec<_> = crate::export::all_columns()
+                .into_iter()
+                .map(|(k, l)| serde_json::json!({"key": k, "label": l, "visible": self.columns.iter().any(|c| c == k)}))
+                .collect();
+            serde_json::Value::Array(v).to_string()
+        }
+
+        /// Write the export in the background. `file_url` is what the save dialog returned (`file:///…`).
+        #[qslot]
+        pub fn export_to(&mut self, file_url: String, request_json: String) {
+            let req: crate::export::Request = match serde_json::from_str(&request_json) {
+                Ok(r) => r,
+                Err(e) => return self.export_done(false, format!("Некорректные параметры экспорта: {e}")),
+            };
+            let path = path_from_url(&file_url, req.format);
+            let (store, filter) = (self.core.store.clone(), self.filter.clone());
+            let handle = self.get_thread_handle();
+            crate::gui::rt().spawn_blocking(move || {
+                let r = crate::export::export_to_file(&store, &req, &filter, &path);
+                handle.invoke_mut(move |m| match r {
+                    Ok(n) => m.export_done(true, format!("Экспортировано объявлений: {n} → {}", path.display())),
+                    Err(e) => m.export_done(false, format!("Экспорт не удался: {e}")),
+                });
+            });
+        }
 
         /// Re-read the database; the view is only reset when something visible changed
         /// (so a background poll does not wipe the user's selection).
@@ -288,6 +320,23 @@ pub mod listings_model {
 
 pub use listings_model::ListingsModel;
 
+/// `file:///home/u/My%20Files/x` → `/home/u/My Files/x`; a missing extension is added.
+pub fn path_from_url(url: &str, format: crate::export::Format) -> std::path::PathBuf {
+    let raw = url.strip_prefix("file://").unwrap_or(url);
+    let decoded = urlencoding::decode(raw).map(|c| c.into_owned()).unwrap_or_else(|_| raw.to_string());
+    let mut p = std::path::PathBuf::from(decoded);
+    let ext = match format {
+        crate::export::Format::Xlsx => "xlsx",
+        crate::export::Format::Csv => "csv",
+    };
+    if p.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()) != Some(ext.to_string()) {
+        let mut name = p.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        name.push(format!(".{ext}"));
+        p.set_file_name(name);
+    }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +346,15 @@ mod tests {
         assert_eq!(sanitize_columns(vec!["price".into(), "nope".into(), "price".into(), "ai".into()]), vec!["price", "ai"]);
         assert_eq!(sanitize_columns(vec![]).len(), listings::COLUMNS.len());
         assert_eq!(sanitize_columns(vec!["x".into()]).len(), listings::COLUMNS.len());
+    }
+
+    #[test]
+    fn save_dialog_urls_become_paths() {
+        use crate::export::Format::{Csv, Xlsx};
+        assert_eq!(path_from_url("file:///home/u/My%20Files/%D0%BE%D1%82%D1%87%D1%91%D1%82.xlsx", Xlsx), std::path::PathBuf::from("/home/u/My Files/отчёт.xlsx"));
+        assert_eq!(path_from_url("file:///tmp/data", Csv), std::path::PathBuf::from("/tmp/data.csv"), "extension added");
+        assert_eq!(path_from_url("file:///tmp/data.CSV", Csv), std::path::PathBuf::from("/tmp/data.CSV"), "extension check is case-insensitive");
+        assert_eq!(path_from_url("/tmp/x.csv", Xlsx), std::path::PathBuf::from("/tmp/x.csv.xlsx"), "wrong extension is not silently kept");
     }
 
     #[test]

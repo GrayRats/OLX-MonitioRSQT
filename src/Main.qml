@@ -1,6 +1,8 @@
 import QtQuick
 import QtQuick.Controls.Fusion
 import QtQuick.Layouts
+import QtQuick.Dialogs
+import QtCore
 import olx_radar
 
 ApplicationWindow {
@@ -173,6 +175,7 @@ ApplicationWindow {
 
             Connections { target: Backend; function onState_changed() { Qt.callLater(lm.refresh) } }
             Connections { target: lm; function onColumns_changed() { Qt.callLater(table.forceLayout) } }
+            Connections { target: lm; function onExport_done(ok, message) { root.statusOk = ok; root.status = message } }
 
             function colWidth(i) {
                 const k = cols[i] ? cols[i].key : ""
@@ -229,6 +232,7 @@ ApplicationWindow {
                 TextField { id: maxP; implicitWidth: 100; placeholderText: qsTr("цена до"); onTextChanged: debounce.restart() }
                 Button { text: qsTr("Сбросить"); onClicked: listingsTab.resetFilters() }
                 Button { text: qsTr("Столбцы…"); onClicked: colDlg.openIt() }
+                Button { text: qsTr("Экспорт…"); onClicked: exportDlg.openIt() }
             }
 
             Label {
@@ -901,6 +905,139 @@ ApplicationWindow {
                     }
                 }
                 ScrollBar.vertical: ScrollBar {}
+            }
+        }
+    }
+
+    // ------------------------------------------------ export
+    FileDialog {
+        id: saveDlg
+        fileMode: FileDialog.SaveFile
+        property string pendingRequest: ""
+        function openFor(requestJson, fmt) {
+            pendingRequest = requestJson
+            nameFilters = fmt === "xlsx" ? [qsTr("Excel (*.xlsx)")] : [qsTr("CSV (*.csv)")]
+            defaultSuffix = fmt
+            currentFile = StandardPaths.writableLocation(StandardPaths.DocumentsLocation) + "/olx-radar-" + Qt.formatDate(new Date(), "yyyy-MM-dd") + "." + fmt
+            open()
+        }
+        onAccepted: lm.export_to(selectedFile.toString(), pendingRequest)
+    }
+
+    Dialog {
+        id: exportDlg
+        title: qsTr("Экспорт объявлений")
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: 520
+        height: Math.min(660, root.height - 40)
+
+        property var items: []
+        property int selectedCount: 0
+
+        function openIt() {
+            items = JSON.parse(lm.export_columns());
+            selectedCount = listingsTab.selectedKeys().length;
+            fmtBox.currentIndex = 0;
+            modeBox.currentIndex = 1;
+            open();
+        }
+
+        function setVisible(i, v) {
+            var a = items.slice();
+            a[i] = Object.assign({}, a[i], { visible: v });
+            items = a;
+        }
+
+        function requestJson() {
+            return JSON.stringify({
+                format: fmtBox.currentIndex === 0 ? "xlsx" : "csv",
+                mode: ["all", "filtered", "selected", "rated", "with_ai", "without_ai"][modeBox.currentIndex],
+                columns: items.filter(c => c.visible).map(c => c.key),
+                delimiter: [",", ";", "\t"][delimBox.currentIndex],
+                bom: bomCb.checked,
+                selected: listingsTab.selectedKeys()
+            });
+        }
+
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Выбрать файл и экспортировать")
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                enabled: exportDlg.items.some(c => c.visible) && (modeBox.currentIndex !== 2 || exportDlg.selectedCount > 0)
+                onClicked: {
+                    exportDlg.close();
+                    saveDlg.openFor(exportDlg.requestJson(), fmtBox.currentIndex === 0 ? "xlsx" : "csv");
+                }
+            }
+            Button {
+                text: qsTr("Отмена")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+                onClicked: exportDlg.close()
+            }
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 8
+
+            RowLayout {
+                Label { text: qsTr("Формат") }
+                ComboBox {
+                    id: fmtBox
+                    Layout.fillWidth: true
+                    model: [qsTr("XLSX (Excel)"), qsTr("CSV")]
+                }
+            }
+
+            RowLayout {
+                Label { text: qsTr("Что экспортировать") }
+                ComboBox {
+                    id: modeBox
+                    Layout.fillWidth: true
+                    model: [qsTr("Все объявления"), qsTr("Текущая выборка"), qsTr("Выбранные строки"), qsTr("Только AI ≥ 80"), qsTr("С AI-анализом"), qsTr("Без AI-анализа")]
+                }
+            }
+
+            Label {
+                visible: modeBox.currentIndex === 2
+                opacity: 0.7
+                text: qsTr("Выбрано строк: ") + exportDlg.selectedCount
+            }
+
+            RowLayout {
+                visible: fmtBox.currentIndex === 1
+                Label { text: qsTr("Разделитель") }
+                ComboBox {
+                    id: delimBox
+                    model: [qsTr("запятая"), qsTr("точка с запятой"), qsTr("табуляция")]
+                }
+                CheckBox {
+                    id: bomCb
+                    checked: true
+                    text: qsTr("UTF-8 BOM (для Excel)")
+                }
+            }
+
+            Label {
+                text: qsTr("Столбцы")
+                font.bold: true
+            }
+
+            ListView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: exportDlg.items
+                ScrollBar.vertical: ScrollBar {}
+                delegate: CheckBox {
+                    required property var modelData
+                    required property int index
+                    width: ListView.view.width
+                    text: modelData.label
+                    checked: modelData.visible
+                    onToggled: exportDlg.setVisible(index, checked)
+                }
             }
         }
     }

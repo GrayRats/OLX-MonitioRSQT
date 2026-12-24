@@ -25,7 +25,7 @@ pub(crate) fn core() -> Arc<Core> {
     CORE.get().expect("core initialised in gui::run").clone()
 }
 
-fn rt() -> &'static Runtime {
+pub(crate) fn rt() -> &'static Runtime {
     RT.get().expect("runtime initialised in gui::run")
 }
 
