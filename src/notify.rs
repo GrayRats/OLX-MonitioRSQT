@@ -180,6 +180,42 @@ pub fn keyboard(domain: &str, id: i64, favorite: bool, analysed: bool, ai_availa
     json!({"inline_keyboard": [row]})
 }
 
+/// Split a long reply into several messages at line boundaries (Telegram rejects over 4096 characters,
+/// and a rejected message means the user sees nothing). A single over-long line is cut by characters.
+pub fn split_message(text: &str, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    for line in text.split('\n') {
+        let mut rest = line;
+        loop {
+            let n = rest.chars().count();
+            let sep = usize::from(cur_len > 0);
+            if cur_len + sep + n <= max {
+                if sep == 1 {
+                    cur.push('\n');
+                }
+                cur.push_str(rest);
+                cur_len += sep + n;
+                break;
+            }
+            if cur_len > 0 {
+                out.push(std::mem::take(&mut cur));
+                cur_len = 0;
+                continue;
+            }
+            // longer than a whole message on its own
+            let head: String = rest.chars().take(max).collect();
+            rest = &rest[head.len()..];
+            out.push(head);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// `fav:olx.pl:123` → ("fav", "olx.pl", 123)
 pub fn parse_callback(data: &str) -> Option<(&str, &str, i64)> {
     let (kind, rest) = data.split_once(':')?;
@@ -272,6 +308,22 @@ mod tests {
         NotifySettings { good_min_score: 500, risk_below_score: -3, ..Default::default() }.save(&st).unwrap();
         let l = NotifySettings::load(&st);
         assert_eq!((l.good_min_score, l.risk_below_score), (100, 0));
+    }
+
+    #[test]
+    fn long_replies_are_split_on_line_boundaries() {
+        assert_eq!(split_message("коротко", 100), vec!["коротко"]);
+        let lines: Vec<String> = (0..50).map(|i| format!("{i:02} строка поиска номер {i}")).collect();
+        let parts = split_message(&lines.join("\n"), 200);
+        assert!(parts.len() > 3, "{}", parts.len());
+        assert!(parts.iter().all(|p| p.chars().count() <= 200 && !p.is_empty()));
+        assert_eq!(parts.join("\n"), lines.join("\n"), "nothing lost, nothing reordered, no line broken");
+        // one monster line is cut by characters (never inside a UTF-8 sequence)
+        let long = "ж".repeat(450);
+        let p = split_message(&long, 200);
+        assert_eq!(p.iter().map(|x| x.chars().count()).collect::<Vec<_>>(), vec![200, 200, 50]);
+        assert_eq!(p.concat(), long);
+        assert!(split_message("", 10).is_empty());
     }
 
     #[test]

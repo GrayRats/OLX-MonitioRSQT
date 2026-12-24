@@ -231,7 +231,12 @@ impl Core {
     pub(crate) async fn send_out(&self, token: &str, chat_id: i64, out: crate::bot::Out) -> std::result::Result<(), SendError> {
         use crate::bot::Out;
         match out {
-            Out::Text(t) => self.tg.send(token, chat_id, &t).await,
+            Out::Text(t) => {
+                for part in crate::notify::split_message(&t, 3800) {
+                    self.tg.send(token, chat_id, &part).await?;
+                }
+                Ok(())
+            }
             Out::Keyboard(t, k) => self.tg.send_with(token, chat_id, &t, Some(k)).await,
             Out::Document { name, bytes, caption } => self.tg.send_document(token, chat_id, &name, bytes, &caption).await,
             Out::Toast { id, text } => self.tg.answer_callback(token, &id, &text).await,
@@ -325,6 +330,10 @@ impl Core {
                     for u in updates {
                         offset = offset.max(u.update_id + 1);
                         if u.chat_id == 0 {
+                            // e.g. a button on an inline-mode message: just stop the spinner
+                            if let Some((id, _)) = &u.callback {
+                                let _ = self.tg.answer_callback(&token, id, "Недоступно").await;
+                            }
                             continue;
                         }
                         for out in crate::bot::handle(&self, bot_id, &u).await {

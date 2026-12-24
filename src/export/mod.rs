@@ -302,6 +302,18 @@ mod tests {
     }
 
     #[test]
+    fn an_unusable_url_degrades_to_a_plain_title_instead_of_failing_the_export() {
+        let st = fixture();
+        let mut rows = select(&st, &req(Format::Xlsx, Mode::All, &["title", "url"]), &ListingFilter::default(), &[]).unwrap();
+        rows[0].url = format!("https://x/{}", "a".repeat(3000)); // longer than Excel's 2079-character limit
+        rows[1].url = "not a url at all".into();
+        let bytes = render(&st, &req(Format::Xlsx, Mode::All, &["title", "url"]), &rows).unwrap();
+        let sheet = sheet_rows(&bytes, "Объявления");
+        assert_eq!(sheet.len(), rows.len() + 1, "every listing is still exported");
+        assert!(sheet[1][0].to_string().len() > 2, "title kept as text: {:?}", sheet[1][0]);
+    }
+
+    #[test]
     fn column_validation() {
         assert!(resolve_columns(&["nope".to_string()]).is_err());
         assert!(resolve_columns(&[]).is_err());

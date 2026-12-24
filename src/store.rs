@@ -289,6 +289,7 @@ impl Store {
         if reset {
             self.c().execute("UPDATE searches SET seeded_at=NULL WHERE id=?1", [s.id])?;
             self.c().execute("DELETE FROM listings WHERE search_id=?1", [s.id])?;
+            self.c().execute("DELETE FROM price_history WHERE search_id=?1", [s.id])?;
         }
         Ok(())
     }
@@ -306,7 +307,10 @@ impl Store {
         Ok(())
     }
     pub fn delete_search(&self, id: i64) -> Result<()> {
-        self.c().execute("DELETE FROM searches WHERE id=?1", [id])?;
+        let c = self.c();
+        // price_history has no foreign key: clean it explicitly, otherwise it grows forever
+        c.execute("DELETE FROM price_history WHERE search_id=?1", [id])?;
+        c.execute("DELETE FROM searches WHERE id=?1", [id])?;
         Ok(())
     }
     pub fn mark_run(&self, id: i64, error: Option<&str>) -> Result<()> {
@@ -372,13 +376,26 @@ impl Store {
 
     // ---- listings ----
     /// First run: remember everything silently.
+    ///
+    /// `seeded_at` is the newest creation time among the remembered listings, i.e. OLX's own clock:
+    /// anything created later is genuinely new, anything older that merely resurfaced is not. Using the
+    /// computer's clock instead would swallow real alerts when it runs ahead and raise false ones when it
+    /// lags. Without usable timestamps (no results) the local time is the fallback.
     pub fn seed(&self, search_id: i64, items: &[Listing]) -> Result<()> {
         let mut c = self.c();
         let tx = c.transaction()?;
         for l in items {
             insert_listing(&tx, search_id, l, true)?;
         }
-        tx.execute("UPDATE searches SET seeded_at=?2 WHERE id=?1", params![search_id, now()])?;
+        let ceiling = chrono::Utc::now() + chrono::Duration::days(1); // ignore bogus far-future dates
+        let baseline = items
+            .iter()
+            .filter_map(|l| l.created.as_deref().and_then(|c| chrono::DateTime::parse_from_rfc3339(c).ok()))
+            .filter(|d| d.with_timezone(&chrono::Utc) <= ceiling)
+            .max()
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_else(now);
+        tx.execute("UPDATE searches SET seeded_at=?2 WHERE id=?1", params![search_id, baseline])?;
         tx.commit()?;
         Ok(())
     }
@@ -505,12 +522,33 @@ mod tests {
         assert!(s.seeded_at.is_some());
         // same item again: nothing
         assert!(st.diff(&s, &[l(1, 10.0, "2020-01-01T00:00:00+00:00")]).unwrap().is_empty());
-        // old ad that surfaces after refresh (created before seeding): silent
-        assert!(st.diff(&s, &[l(2, 5.0, "2020-01-02T00:00:00+00:00")]).unwrap().is_empty());
+        // old ad that surfaces after a refresh (created before the newest remembered one): silent
+        assert!(st.diff(&s, &[l(2, 5.0, "2019-12-31T00:00:00+00:00")]).unwrap().is_empty());
         // truly new (created after seeding), regardless of position in list
         let p = st.diff(&s, &[l(1, 10.0, "2020-01-01T00:00:00+00:00"), l(3, 7.0, "2999-01-01T00:00:00+00:00")]).unwrap();
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].listing.id, 3);
+    }
+
+    #[test]
+    fn newness_follows_olx_time_not_the_computers_clock() {
+        // all dates below are in the past for this machine: a wall-clock baseline would call every one of them old
+        let st = Store::memory().unwrap();
+        let s = mk(&st, "a");
+        st.seed(s.id, &[l(1, 1.0, "2026-01-01T10:00:00+00:00")]).unwrap();
+        assert_eq!(st.search(s.id).unwrap().unwrap().seeded_at.as_deref(), Some("2026-01-01T10:00:00+00:00"));
+        let s = st.search(s.id).unwrap().unwrap();
+        let p = st.diff(&s, &[l(2, 1.0, "2026-01-01T10:30:00+00:00"), l(3, 1.0, "2026-01-01T09:00:00+00:00")]).unwrap();
+        assert_eq!(p.iter().map(|p| p.listing.id).collect::<Vec<_>>(), vec![2], "newer than the newest remembered: alert; older bump: silent");
+        // a bogus far-future date cannot silence everything that follows
+        let s2 = mk(&st, "b");
+        st.seed(s2.id, &[l(5, 1.0, "2999-01-01T00:00:00+00:00"), l(6, 1.0, "2026-02-01T00:00:00+00:00")]).unwrap();
+        assert_eq!(st.search(s2.id).unwrap().unwrap().seeded_at.as_deref(), Some("2026-02-01T00:00:00+00:00"));
+        // nothing to learn from an empty result: fall back to local time
+        let s3 = mk(&st, "c");
+        st.seed(s3.id, &[]).unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339(st.search(s3.id).unwrap().unwrap().seeded_at.as_deref().unwrap()).unwrap();
+        assert!((chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_seconds().abs() < 5);
     }
 
     #[test]
@@ -621,6 +659,22 @@ mod tests {
         assert!(st.category_known("olx.kz", 37).unwrap() && !st.category_known("olx.pl", 37).unwrap());
         assert!(st.categories_loaded("olx.kz").unwrap() && !st.categories_loaded("olx.pl").unwrap());
         assert_eq!(st.categories("olx.kz", Some("electr")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deleting_or_resetting_a_search_leaves_no_price_history_behind() {
+        let st = Store::memory().unwrap();
+        let (a, b) = (mk(&st, "a"), mk(&st, "b"));
+        st.seed(a.id, &[l(1, 10.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        st.seed(b.id, &[l(1, 10.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        let count = |sid: i64| -> i64 { st.c().query_row("SELECT COUNT(*) FROM price_history WHERE search_id=?1", [sid], |r| r.get(0)).unwrap() };
+        assert_eq!((count(a.id), count(b.id)), (1, 1));
+        st.delete_search(a.id).unwrap();
+        assert_eq!((count(a.id), count(b.id)), (0, 1), "only the deleted search's history goes");
+        let mut s = st.search(b.id).unwrap().unwrap();
+        s.max_price = Some(5.0); // a filter change resets the search
+        st.update_search(&s).unwrap();
+        assert_eq!(count(b.id), 0);
     }
 
     #[test]

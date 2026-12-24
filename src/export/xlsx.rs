@@ -8,9 +8,10 @@ use chrono::DateTime;
 use rust_xlsxwriter::{Color, ConditionalFormatCell, ConditionalFormatCellRule, ExcelDateTime, Format, FormatAlign, FormatUnderline, Url, Workbook, Worksheet, XlsxError};
 use std::collections::BTreeMap;
 
-/// Excel allows 32 767 characters per cell and 65 530 hyperlinks per sheet.
+/// Excel allows 32 767 characters per cell, 65 530 hyperlinks per sheet and 2 079 characters per URL.
 const MAX_CELL_CHARS: usize = 32_000;
 const MAX_LINKS: usize = 60_000;
+const MAX_URL: usize = 2_079;
 
 fn x(e: XlsxError) -> anyhow::Error {
     anyhow!("ошибка XLSX: {e}")
@@ -103,9 +104,13 @@ pub fn write(store: &Store, rows: &[Row], cols: &[String], mode: Mode) -> Result
             for (c, key) in cols.iter().enumerate() {
                 let v = value(r, key);
                 widths[c] = widths[c].max(text_len(&v));
-                if key == "title" && i < MAX_LINKS && r.url.starts_with("http") && r.url.len() < 2000 {
-                    ws.write_url_with_format(rr, c as u16, Url::new(r.url.clone()).set_text(clip(&r.title)), &f.link).map_err(x)?;
-                } else {
+                // one odd URL must never abort the whole export: fall back to the plain title
+                let linked = key == "title"
+                    && i < MAX_LINKS
+                    && r.url.starts_with("http")
+                    && r.url.len() <= MAX_URL
+                    && ws.write_url_with_format(rr, c as u16, Url::new(r.url.clone()).set_text(clip(&r.title)), &f.link).is_ok();
+                if !linked {
                     put_val(ws, rr, c as u16, &v, key, &f)?;
                 }
             }
