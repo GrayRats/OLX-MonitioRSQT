@@ -45,13 +45,8 @@ impl Backend {
         let mut rx = self.core.subscribe();
         let h = self.get_thread_handle();
         rt().spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        h.invoke_mut(|b| b.state_changed());
-                    }
-                    Err(_) => break,
-                }
+            while let Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) = rx.recv().await {
+                h.invoke_mut(|b| b.state_changed());
             }
         });
     }

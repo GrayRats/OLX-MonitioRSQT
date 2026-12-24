@@ -5,8 +5,8 @@ import olx_radar
 
 ApplicationWindow {
     id: root
-    width: 1000
-    height: 680
+    width: 1280
+    height: 800
     visible: true
     title: qsTr("OLX Radar")
 
@@ -34,6 +34,17 @@ ApplicationWindow {
         }
     }
     // reference data answers (cities / categories) for the search dialog
+    property var tableWidths: ({})
+    property string savedWidths: ""
+    function toneColor(t) { return t === "good" ? "#3fbf5a" : t === "info" ? "#5aa9ff" : t === "warn" ? "#e0a030" : t === "bad" ? "#ff6b6b" : palette.text }
+    function verdictRu(s) {
+        return s >= 90 ? qsTr("Очень выгодное") : s >= 80 ? qsTr("Выгодное") : s >= 60 ? qsTr("Потенциально интересное")
+             : s >= 40 ? qsTr("Нейтральное") : s >= 20 ? qsTr("Сомнительное") : qsTr("Высокий риск")
+    }
+    function costRu(l) { return l === "high" ? qsTr("высокие") : l === "medium" ? qsTr("средние") : qsTr("низкие") }
+    function stateRu(s) { return s === "new" ? qsTr("Новый") : s === "used" ? qsTr("Б.У.") : s === "damaged" ? qsTr("Повреждённый") : s === "refurbished" ? qsTr("Восстановленный") : "—" }
+    function copyToClipboard(t) { clip.text = t; clip.selectAll(); clip.copy(); root.statusOk = true; root.status = qsTr("Скопировано в буфер обмена") }
+    TextEdit { id: clip; visible: false }
     property var cityResults: []
     property bool cityQueried: false
     property var catAll: []
@@ -52,11 +63,15 @@ ApplicationWindow {
             }
         }
     }
-    Component.onCompleted: { Backend.start(); reload() }
+    Component.onCompleted: {
+        Backend.start(); reload()
+        try { root.tableWidths = JSON.parse(Backend.get_setting("table.widths") || "{}"); root.savedWidths = JSON.stringify(root.tableWidths) } catch (e) { root.tableWidths = ({}) }
+    }
 
     header: TabBar {
         id: tabs
         TabButton { text: qsTr("Поиски") }
+        TabButton { text: qsTr("Найденные объявления") }
         TabButton { text: qsTr("Telegram (боты и чаты)") }
     }
 
@@ -137,6 +152,213 @@ ApplicationWindow {
                     visible: appState.searches.length === 0
                     text: qsTr("Поисков пока нет")
                     opacity: 0.5
+                }
+            }
+        }
+
+        // ------------------------------------------------ listings table
+        ColumnLayout {
+            id: listingsTab
+            spacing: 6
+            readonly property var defaultWidths: ({ title: 280, price: 110, state: 110, exchange: 100, ai: 60, verdict: 170, description: 260, risks: 220, hidden_costs: 140, city: 130, date: 130, price_history: 170, source: 90 })
+            readonly property var verdictKeys: [null, "very_good", "good", "interesting", "neutral", "doubtful", "high_risk"]
+            property var cols: JSON.parse(lm.columns_json)
+            onVisibleChanged: if (visible) lm.refresh()
+
+            ListingsModel { id: lm }
+
+            Connections { target: Backend; function onState_changed() { Qt.callLater(lm.refresh) } }
+            Connections { target: lm; function onColumns_changed() { Qt.callLater(table.forceLayout) } }
+
+            function colWidth(i) {
+                const k = cols[i] ? cols[i].key : ""
+                return root.tableWidths[k] || defaultWidths[k] || 120
+            }
+            function setColWidth(key, w) {
+                const m = Object.assign({}, root.tableWidths)
+                m[key] = Math.max(50, Math.round(w))
+                root.tableWidths = m
+                table.forceLayout()
+            }
+            function num(t) { const v = parseFloat(t.replace(",", ".")); return isNaN(v) ? null : v }
+            function applyNow() {
+                lm.apply_filter(JSON.stringify({
+                    text: textF.text,
+                    search_id: searchBox.currentIndex > 0 ? root.appState.searches[searchBox.currentIndex - 1].id : null,
+                    min_ai: [null, 60, 70, 80, 90][minAiBox.currentIndex],
+                    verdict: verdictKeys[verdictBox.currentIndex],
+                    only_analyzed: analyzedBox.checked,
+                    only_rated: ratedBox.checked,
+                    state: [null, "new", "used"][stateBox.currentIndex],
+                    exchange_only: exchOnlyBox.checked,
+                    high_cost_risk: riskBox.checked,
+                    min_price: num(minP.text), max_price: num(maxP.text)
+                }))
+            }
+            function resetFilters() {
+                textF.text = ""; searchBox.currentIndex = 0; minAiBox.currentIndex = 0; verdictBox.currentIndex = 0
+                analyzedBox.checked = false; ratedBox.checked = false; stateBox.currentIndex = 0
+                exchOnlyBox.checked = false; riskBox.checked = false; minP.text = ""; maxP.text = ""
+                applyNow()
+            }
+            function selectedKeys() {
+                const rows = {}
+                for (const i of sel.selectedIndexes) rows[i.row] = true
+                return Object.keys(rows).map(r => lm.row_key(parseInt(r))).filter(k => k !== "")
+            }
+            Timer { id: debounce; interval: 300; onTriggered: listingsTab.applyNow() }
+
+            Flow {
+                Layout.fillWidth: true
+                Layout.margins: 8
+                spacing: 8
+                ComboBox { id: searchBox; implicitWidth: 170; model: [qsTr("Все поиски")].concat(root.appState.searches.map(s => "#" + s.id + " " + s.name)); onActivated: listingsTab.applyNow() }
+                TextField { id: textF; implicitWidth: 260; placeholderText: qsTr("Поиск по названию, описанию, городу"); onTextChanged: debounce.restart() }
+                ComboBox { id: minAiBox; implicitWidth: 120; model: [qsTr("AI: любой"), qsTr("AI от 60"), qsTr("AI от 70"), qsTr("AI от 80"), qsTr("AI от 90")]; onActivated: listingsTab.applyNow() }
+                ComboBox { id: verdictBox; implicitWidth: 210; model: [qsTr("Любой вердикт"), qsTr("Очень выгодное"), qsTr("Выгодное"), qsTr("Потенциально интересное"), qsTr("Нейтральное"), qsTr("Сомнительное"), qsTr("Высокий риск")]; onActivated: listingsTab.applyNow() }
+                ComboBox { id: stateBox; implicitWidth: 150; model: [qsTr("Новые и Б.У."), qsTr("Только новые"), qsTr("Только Б.У.")]; onActivated: listingsTab.applyNow() }
+                CheckBox { id: analyzedBox; text: qsTr("Только оценённые"); onToggled: listingsTab.applyNow() }
+                CheckBox { id: ratedBox; text: qsTr("Показывать только рейтинговые объявления (AI ≥ 80)"); onToggled: listingsTab.applyNow() }
+                CheckBox { id: exchOnlyBox; text: qsTr("Возможен обмен"); onToggled: listingsTab.applyNow() }
+                CheckBox { id: riskBox; text: qsTr("Высокий риск затрат"); onToggled: listingsTab.applyNow() }
+                TextField { id: minP; implicitWidth: 100; placeholderText: qsTr("цена от"); onTextChanged: debounce.restart() }
+                TextField { id: maxP; implicitWidth: 100; placeholderText: qsTr("цена до"); onTextChanged: debounce.restart() }
+                Button { text: qsTr("Сбросить"); onClicked: listingsTab.resetFilters() }
+                Button { text: qsTr("Столбцы…"); onClicked: colDlg.openIt() }
+            }
+
+            Label {
+                Layout.leftMargin: 8
+                text: qsTr("Всего объявлений: ") + lm.total + "   ·   " + qsTr("Оценено AI: ") + lm.analyzed + "   ·   "
+                    + qsTr("Шорт-лист (AI ≥ 80): ") + lm.shortlist + "   ·   " + qsTr("Высокий риск затрат: ") + lm.high_risk
+                font.bold: true
+            }
+
+            // Own header: Qt 6.12's HorizontalHeaderView crashed with a dynamic model here.
+            Item {
+                id: header
+                Layout.fillWidth: true
+                implicitHeight: 32
+                clip: true
+                Row {
+                    x: -table.contentX
+                    spacing: table.columnSpacing
+                    Repeater {
+                        model: listingsTab.cols.length
+                        delegate: Rectangle {
+                            id: hcell
+                            required property int index
+                            readonly property var col: listingsTab.cols[index]
+                            width: listingsTab.colWidth(index)
+                            height: 32
+                            color: palette.button
+                            border.color: palette.mid
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 6
+                                anchors.rightMargin: 10
+                                Label { Layout.fillWidth: true; text: hcell.col ? hcell.col.label : ""; font.bold: true; elide: Text.ElideRight }
+                                Label { visible: hcell.col && lm.sort_key === hcell.col.key; text: lm.sort_desc ? "▼" : "▲" }
+                            }
+                            TapHandler { onTapped: if (hcell.col) lm.set_sort(hcell.col.key) }
+                            // drag the right edge to resize the column
+                            MouseArea {
+                                anchors.right: parent.right
+                                width: 8
+                                height: parent.height
+                                cursorShape: Qt.SplitHCursor
+                                property real startX: 0
+                                property real startW: 0
+                                onPressed: function (m) { startX = mapToItem(null, m.x, 0).x; startW = hcell.width }
+                                onPositionChanged: function (m) {
+                                    if (pressed && hcell.col) listingsTab.setColWidth(hcell.col.key, startW + mapToItem(null, m.x, 0).x - startX)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            TableView {
+                id: table
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: lm
+                columnSpacing: 1
+                rowSpacing: 1
+                boundsBehavior: Flickable.StopAtBounds
+                selectionBehavior: TableView.SelectRows
+                selectionMode: TableView.ExtendedSelection
+                selectionModel: ItemSelectionModel { id: sel }
+                columnWidthProvider: function (c) { return listingsTab.colWidth(c) }
+                ScrollBar.vertical: ScrollBar {}
+                ScrollBar.horizontal: ScrollBar {}
+
+                delegate: Rectangle {
+                    id: cellRoot
+                    required property string display
+                    required property string tooltip
+                    required property string tone
+                    required property string key
+                    required property bool selected
+                    required property int row
+                    required property int column
+                    readonly property string colKey: listingsTab.cols[column] ? listingsTab.cols[column].key : ""
+                    implicitWidth: 120
+                    implicitHeight: 30
+                    color: selected ? palette.highlight : (row % 2 ? palette.alternateBase : palette.base)
+                    Text {
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        text: cellRoot.display
+                        color: cellRoot.selected ? palette.highlightedText : root.toneColor(cellRoot.tone)
+                        font.bold: cellRoot.tone !== "" && (cellRoot.colKey === "ai" || cellRoot.colKey === "verdict")
+                    }
+                    HoverHandler { id: hover }
+                    ToolTip.visible: hover.hovered && cellRoot.tooltip !== ""
+                    ToolTip.delay: 400
+                    ToolTip.text: cellRoot.tooltip
+                    TapHandler { acceptedButtons: Qt.LeftButton; onDoubleTapped: card.openFor(lm.row_key(cellRoot.row)) }
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: {
+                            if (!sel.isRowSelected(cellRoot.row)) {
+                                sel.clearSelection()
+                                sel.select(table.index(cellRoot.row, 0), ItemSelectionModel.Select | ItemSelectionModel.Rows)
+                            }
+                            ctxMenu.popup()
+                        }
+                    }
+                }
+
+                Label {
+                    anchors.centerIn: parent
+                    visible: lm.total === 0
+                    opacity: 0.55
+                    text: qsTr("Объявлений нет: появятся после первого прогона поисков или смените фильтры")
+                }
+            }
+
+            Shortcut { sequences: [StandardKey.Copy]; enabled: listingsTab.visible; onActivated: ctxMenu.copyInfo() }
+
+            Menu {
+                id: ctxMenu
+                function copyInfo() { const k = listingsTab.selectedKeys(); if (k.length) root.copyToClipboard(lm.copy_text(JSON.stringify(k))) }
+                MenuItem { text: qsTr("Открыть карточку"); onTriggered: { const k = listingsTab.selectedKeys(); if (k.length) card.openFor(k[0]) } }
+                MenuItem { text: qsTr("Открыть в браузере"); onTriggered: JSON.parse(lm.urls(JSON.stringify(listingsTab.selectedKeys().slice(0, 10)))).forEach(u => Qt.openUrlExternally(u)) }
+                MenuItem { text: qsTr("Копировать информацию"); onTriggered: ctxMenu.copyInfo() }
+                MenuItem { text: qsTr("Копировать ссылку"); onTriggered: root.copyToClipboard(JSON.parse(lm.urls(JSON.stringify(listingsTab.selectedKeys()))).join("\n")) }
+            }
+
+            // remember column widths (changed by dragging the header edges)
+            Timer {
+                interval: 2500; repeat: true; running: listingsTab.visible
+                onTriggered: {
+                    const str = JSON.stringify(root.tableWidths)
+                    if (str !== root.savedWidths) { root.savedWidths = str; Backend.set_setting("table.widths", str) }
                 }
             }
         }
@@ -528,6 +750,190 @@ ApplicationWindow {
                     }
                 }
                 ScrollBar.vertical: ScrollBar {}
+            }
+        }
+    }
+
+    // ------------------------------------------------ column chooser
+    Dialog {
+        id: colDlg
+        title: qsTr("Столбцы таблицы")
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: 420
+        height: 520
+
+        property var items: []
+
+        function openIt() {
+            items = JSON.parse(lm.all_columns())
+            open()
+        }
+
+        function move(i, delta) {
+            var j = i + delta
+            if (j < 0 || j > items.length - 1) return
+            var a = items.slice()
+            var tmp = a[i]
+            a[i] = a[j]
+            a[j] = tmp
+            items = a
+        }
+
+        function setVisible(i, v) {
+            var a = items.slice()
+            a[i] = Object.assign({}, a[i], {visible: v})
+            items = a
+        }
+
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Применить")
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: {
+                    var keys = colDlg.items.filter(c => c.visible).map(c => c.key)
+                    if (keys.length === 0) {
+                        root.statusOk = false
+                        root.status = qsTr("Нужен хотя бы один столбец")
+                        return
+                    }
+                    lm.set_columns(JSON.stringify(keys))
+                    colDlg.close()
+                }
+            }
+            Button {
+                text: qsTr("Отмена")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+                onClicked: colDlg.close()
+            }
+        }
+
+        contentItem: ListView {
+            clip: true
+            model: colDlg.items
+            delegate: RowLayout {
+                required property var modelData
+                required property int index
+                width: ListView.view.width
+                CheckBox {
+                    Layout.fillWidth: true
+                    text: modelData.label
+                    checked: modelData.visible
+                    onToggled: colDlg.setVisible(index, checked)
+                }
+                Button {
+                    text: "▲"
+                    enabled: index > 0
+                    onClicked: colDlg.move(index, -1)
+                }
+                Button {
+                    text: "▼"
+                    enabled: index < colDlg.items.length - 1
+                    onClicked: colDlg.move(index, 1)
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------ listing card
+    Dialog {
+        id: card
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(780, root.width - 40)
+        height: Math.min(700, root.height - 40)
+        property var d: null
+        title: d ? d.row.title : ""
+
+        function openFor(key) {
+            const j = lm.details(key)
+            if (j === "") { root.statusOk = false; root.status = qsTr("Объявление больше недоступно"); return }
+            d = JSON.parse(j)
+            open()
+        }
+        footer: DialogButtonBox {
+            Button { text: qsTr("Открыть на OLX"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: Qt.openUrlExternally(card.d.row.url) }
+            Button { text: qsTr("Закрыть"); DialogButtonBox.buttonRole: DialogButtonBox.RejectRole; onClicked: card.close() }
+        }
+
+        ScrollView {
+            id: cardScroll
+            anchors.fill: parent
+            contentWidth: availableWidth
+            clip: true
+            ColumnLayout {
+                width: cardScroll.availableWidth
+                spacing: 8
+                visible: card.d !== null
+
+                ListView {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: card.d && card.d.photos.length > 0 ? 200 : 0
+                    orientation: ListView.Horizontal
+                    spacing: 6
+                    clip: true
+                    model: card.d ? card.d.photos : []
+                    delegate: Image { required property string modelData; source: modelData; height: 200; fillMode: Image.PreserveAspectFit; asynchronous: true }
+                }
+                Label {
+                    font.pixelSize: 22
+                    font.bold: true
+                    text: card.d && card.d.row.price !== null ? card.d.row.price.toLocaleString(Qt.locale("ru_RU"), "f", card.d.row.price % 1 === 0 ? 0 : 2) + " " + (card.d.row.currency || "") : qsTr("цена не указана")
+                }
+                GridLayout {
+                    Layout.fillWidth: true
+                    columns: 2
+                    columnSpacing: 14
+                    Label { text: qsTr("Состояние"); opacity: 0.7 }
+                    Label { text: card.d ? root.stateRu(card.d.row.state) : "" }
+                    Label { text: qsTr("Обмен"); opacity: 0.7 }
+                    Label { text: card.d ? (card.d.row.exchange === true ? qsTr("Да") : card.d.row.exchange === false ? qsTr("Нет") : qsTr("Неизвестно")) : "" }
+                    Label { text: qsTr("Продавец"); opacity: 0.7 }
+                    Label { text: card.d ? ((card.d.row.seller || "—") + (card.d.row.business === true ? qsTr(" (компания)") : "")) : "" }
+                    Label { text: qsTr("Город"); opacity: 0.7 }
+                    Label { text: card.d ? (card.d.row.city || "—") : "" }
+                    Label { text: qsTr("Источник"); opacity: 0.7 }
+                    Label { text: card.d ? card.d.row.domain : "" }
+                    Label { text: qsTr("Ссылка"); opacity: 0.7 }
+                    Label { Layout.fillWidth: true; elide: Text.ElideMiddle; text: card.d ? card.d.row.url : "" }
+                }
+
+                Label { text: qsTr("История цены"); font.bold: true }
+                Label { visible: card.d && card.d.history.length <= 1; opacity: 0.6; text: qsTr("Цена не менялась") }
+                Repeater {
+                    model: card.d && card.d.history.length > 1 ? card.d.history : []
+                    delegate: Label { required property var modelData; text: modelData[0].substring(0, 16).replace("T", " ") + "   " + (modelData[1] === null ? "—" : modelData[1]) }
+                }
+
+                Label { text: qsTr("AI-анализ"); font.bold: true }
+                Label { visible: card.d && card.d.row.ai === null; opacity: 0.6; text: qsTr("Объявление ещё не анализировалось") }
+                Frame {
+                    Layout.fillWidth: true
+                    visible: card.d && card.d.row.ai !== null
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 4
+                        Label {
+                            font.pixelSize: 18
+                            font.bold: true
+                            color: card.d && card.d.row.ai ? (card.d.row.ai.score >= 80 ? root.toneColor("good") : card.d.row.ai.score >= 60 ? root.toneColor("info") : root.toneColor("bad")) : palette.text
+                            text: card.d && card.d.row.ai ? card.d.row.ai.score + " / 100 — " + root.verdictRu(card.d.row.ai.score) : ""
+                        }
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.row.ai ? card.d.row.ai.summary : "" }
+                        Label { visible: card.d && card.d.row.ai && card.d.row.ai.pros.length > 0; font.bold: true; text: qsTr("Преимущества") }
+                        Label { visible: card.d && card.d.row.ai && card.d.row.ai.pros.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.row.ai ? "• " + card.d.row.ai.pros.join("\n• ") : "" }
+                        Label { visible: card.d && card.d.row.ai && card.d.row.ai.risks.length > 0; font.bold: true; text: qsTr("Риски") }
+                        Label { visible: card.d && card.d.row.ai && card.d.row.ai.risks.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.row.ai ? "• " + card.d.row.ai.risks.join("\n• ") : "" }
+                        Label { font.bold: true; text: card.d && card.d.row.ai ? qsTr("Скрытые затраты: ") + root.costRu(card.d.row.ai.cost_level) : "" }
+                        Label { visible: card.d && card.d.row.ai && card.d.row.ai.hidden_costs.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.row.ai ? "• " + card.d.row.ai.hidden_costs.join("\n• ") : "" }
+                        Label { opacity: 0.6; text: card.d && card.d.row.ai ? qsTr("Уверенность модели: ") + Math.round(card.d.row.ai.confidence * 100) + "%  ·  " + card.d.row.ai.model : "" }
+                    }
+                }
+
+                Label { text: qsTr("Описание"); font.bold: true }
+                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.description_text !== "" ? card.d.description_text : qsTr("Описание отсутствует") }
             }
         }
     }

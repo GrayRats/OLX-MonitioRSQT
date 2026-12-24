@@ -68,6 +68,11 @@ impl Core {
 
     /// Spawn background loops on the current tokio runtime.
     pub fn start(self: &Arc<Self>) {
+        // Offline mode (tests, GUI scenarios, demos): never touch OLX or Telegram on our own.
+        if std::env::var_os("OLX_RADAR_OFFLINE").is_some() {
+            tracing::warn!("OLX_RADAR_OFFLINE is set: scheduler and bot pollers are disabled");
+            return;
+        }
         let me = self.clone();
         tokio::spawn(async move { me.scheduler_loop().await });
         let me = self.clone();
