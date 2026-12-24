@@ -54,12 +54,14 @@ pub fn extract_json_object(text: &str) -> Option<&str> {
     None
 }
 
+/// Trimmed, bounded, without empty or repeated items (weak models like to repeat themselves).
 fn clean_list(v: Option<&Value>) -> Vec<String> {
     let Some(arr) = v.and_then(Value::as_array) else { return vec![] };
+    let mut seen = std::collections::HashSet::new();
     arr.iter()
         .filter_map(Value::as_str)
         .map(|s| s.trim().chars().take(MAX_ITEM_CHARS).collect::<String>())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && seen.insert(s.to_lowercase()))
         .take(MAX_ITEMS)
         .collect()
 }
@@ -97,6 +99,16 @@ pub fn validate(raw_text: &str, model: &str, now: &str) -> Result<Analysis> {
     })
 }
 
+/// A bounded string list. The bounds matter: with a grammar-constrained schema they make it impossible
+/// for a small model to loop on one list item until the token limit (seen on a local Qwen model).
+fn list_schema(description: &str) -> Value {
+    serde_json::json!({
+        "type": "array", "maxItems": MAX_ITEMS,
+        "items": {"type": "string", "maxLength": MAX_ITEM_CHARS},
+        "description": description
+    })
+}
+
 /// JSON Schema for providers that can enforce structured output.
 pub fn response_schema() -> Value {
     serde_json::json!({
@@ -105,10 +117,10 @@ pub fn response_schema() -> Value {
         "required": ["score", "summary", "pros", "risks", "hidden_costs", "cost_level", "confidence"],
         "properties": {
             "score": {"type": "integer", "minimum": 0, "maximum": 100},
-            "summary": {"type": "string", "description": "Краткий вывод на русском языке"},
-            "pros": {"type": "array", "items": {"type": "string"}, "description": "Преимущества, по-русски"},
-            "risks": {"type": "array", "items": {"type": "string"}, "description": "Риски, по-русски"},
-            "hidden_costs": {"type": "array", "items": {"type": "string"}, "description": "Возможные скрытые расходы, по-русски"},
+            "summary": {"type": "string", "maxLength": MAX_SUMMARY_CHARS, "description": "Краткий вывод на русском языке"},
+            "pros": list_schema("Преимущества, по-русски"),
+            "risks": list_schema("Риски, по-русски"),
+            "hidden_costs": list_schema("Возможные скрытые расходы, по-русски"),
             "cost_level": {"type": "string", "enum": ["low", "medium", "high"]},
             "confidence": {"type": "number", "minimum": 0, "maximum": 1}
         }
@@ -156,6 +168,12 @@ mod tests {
     }
 
     #[test]
+    fn repeated_list_items_are_collapsed() {
+        let raw = r#"{"score": 40, "risks": ["Нет гарантии", "нет гарантии", "Нет гарантии ", "Другой риск", "НЕТ ГАРАНТИИ"]}"#;
+        assert_eq!(validate(raw, "m", NOW).unwrap().risks, vec!["Нет гарантии", "Другой риск"]);
+    }
+
+    #[test]
     fn unusable_answers_are_errors_not_made_up_scores() {
         let e = validate("Извините, я не могу помочь с этим запросом.", "m", NOW).unwrap_err().to_string();
         assert!(e.contains("нет JSON-объекта") && e.contains("Извините"), "the error shows what the model said: {e}");
@@ -169,5 +187,10 @@ mod tests {
         let s = response_schema();
         assert!(s["required"].as_array().unwrap().iter().any(|v| v == "score"));
         assert_eq!(s["properties"]["score"]["maximum"], 100);
+        for f in ["pros", "risks", "hidden_costs"] {
+            assert_eq!(s["properties"][f]["maxItems"], MAX_ITEMS, "{f}: lists are bounded so a model cannot loop forever");
+            assert_eq!(s["properties"][f]["items"]["maxLength"], MAX_ITEM_CHARS);
+        }
+        assert_eq!(s["properties"]["summary"]["maxLength"], MAX_SUMMARY_CHARS);
     }
 }

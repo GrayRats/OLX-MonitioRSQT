@@ -423,7 +423,7 @@ ApplicationWindow {
                     modelF.text = s.model || ""; endpointF.text = s.endpoint || ""
                     cmdF.text = s.mcp_command || ""; toolF.text = s.mcp_tool || "analyze_listing"
                     keyEnvF.text = s.api_key_env || ""
-                    tokSb.value = s.max_tokens || 4096; thinkCb.checked = !!s.disable_thinking
+                    tokSb.value = s.max_tokens || 2048; thinkCb.checked = !!s.disable_thinking
                     parSb.value = s.max_parallel || 2; rpmSb.value = s.requests_per_minute || 20; toSb.value = s.timeout_s || 90
                     dropCb.checked = s.analyze_on_price_drop !== false
                 }
@@ -462,7 +462,7 @@ ApplicationWindow {
                         Label { text: qsTr("Переменная с API-ключом"); visible: provBox.currentIndex === 1 }
                         TextField { id: keyEnvF; Layout.fillWidth: true; visible: provBox.currentIndex === 1; placeholderText: qsTr("имя переменной окружения, например OPENAI_API_KEY (сам ключ не хранится)") }
                         Label { text: qsTr("Макс. токенов ответа") }
-                        SpinBox { id: tokSb; from: 256; to: 32768; stepSize: 256; value: 4096; editable: true }
+                        SpinBox { id: tokSb; from: 256; to: 32768; stepSize: 256; value: 2048; editable: true }
                         Label { text: qsTr("Режим размышлений"); visible: provBox.currentIndex !== 0 }
                         CheckBox { id: thinkCb; visible: provBox.currentIndex !== 0; text: qsTr("отключить (для моделей с thinking, например Qwen3)") }
                         Label { text: qsTr("Параллельных задач") }

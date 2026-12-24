@@ -147,7 +147,15 @@ fn row_search(r: &rusqlite::Row) -> rusqlite::Result<Search> {
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
+            let fresh = !dir.exists();
             std::fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            if fresh {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            #[cfg(not(unix))]
+            let _ = fresh;
         }
         let existed = path.exists();
         if !existed {
@@ -157,6 +165,12 @@ impl Store {
                 use std::os::unix::fs::OpenOptionsExt;
                 std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
             }
+        }
+        // the database holds bot tokens: whatever permissions an older version or the user left, tighten them
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
         let mut conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;

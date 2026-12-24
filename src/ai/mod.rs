@@ -53,7 +53,7 @@ impl Default for AiSettings {
             requests_per_minute: 20,
             timeout_s: 90,
             analyze_on_price_drop: true,
-            max_tokens: 4096,
+            max_tokens: 2048,
             disable_thinking: false,
         }
     }

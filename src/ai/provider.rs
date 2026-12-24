@@ -173,7 +173,7 @@ mod tests {
         assert_eq!(p.analyze(&req()).await.unwrap(), "{\"score\": 80}");
         let sent: Value = serde_json::from_slice(&srv.received_requests().await.unwrap()[0].body).unwrap();
         assert_eq!(sent["response_format"]["type"], "json_schema");
-        assert_eq!((sent["temperature"].clone(), sent["max_tokens"].clone()), (json!(0), json!(4096)));
+        assert_eq!((sent["temperature"].clone(), sent["max_tokens"].clone()), (json!(0), json!(2048)));
         assert!(sent.get("chat_template_kwargs").is_none(), "thinking switch is opt-in");
         assert!(sent["messages"][1]["content"].as_str().unwrap().contains("\"title\": \"t\""));
     }
@@ -215,7 +215,7 @@ mod tests {
         let body = json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": "hmm…"}}]});
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&srv).await;
         let e = OpenAiCompatible::new(&settings("openai", srv.uri(), "")).unwrap().analyze(&req()).await.unwrap_err().to_string();
-        assert!(e.contains("Отключить размышления") && e.contains("4096"), "{e}");
+        assert!(e.contains("Отключить размышления") && e.contains("2048"), "{e}");
     }
 
     #[tokio::test]
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(p.analyze(&req()).await.unwrap(), "{\"score\": 55}");
         let sent: Value = serde_json::from_slice(&srv.received_requests().await.unwrap()[0].body).unwrap();
         assert_eq!((sent["stream"].clone(), sent["format"]["type"].clone()), (json!(false), json!("object")));
-        assert_eq!(sent["options"]["num_predict"], 4096);
+        assert_eq!(sent["options"]["num_predict"], 2048);
         assert!(sent.get("think").is_none());
     }
 
