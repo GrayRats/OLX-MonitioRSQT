@@ -127,6 +127,37 @@ impl Backend {
         self.spawn_refs("categories", async move { Ok(serde_json::to_string(&c.expand_category(&domain, id.parse()?).await?)?) });
     }
 
+    // ---- AI ----
+    #[qslot]
+    fn save_ai_settings(&mut self, json: String) {
+        let r = serde_json::from_str::<crate::ai::AiSettings>(&json).map_err(anyhow::Error::from).and_then(|s| s.save(&self.core.store));
+        self.sync_op("ai_settings", r);
+    }
+    #[qslot]
+    fn test_ai(&self) {
+        let c = self.core.clone();
+        self.spawn_op("test_ai", async move { c.test_ai().await });
+    }
+    #[qslot]
+    fn analyze_keys(&mut self, keys_json: String) {
+        let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
+        match self.core.analyze_keys(&keys) {
+            Ok(n) => self.op_result("analyze".into(), true, format!("В очередь AI поставлено объявлений: {n}")),
+            Err(e) => self.op_result("analyze".into(), false, e.to_string()),
+        }
+    }
+    #[qslot]
+    fn ai_retry_failed(&mut self) {
+        let r = self.core.store.ai_retry_failed().map(|_| ());
+        self.core.ai.wake();
+        self.sync_op("ai_queue", r);
+    }
+    #[qslot]
+    fn ai_clear_failed(&mut self) {
+        let r = self.core.store.ai_clear_failed().map(|_| ());
+        self.sync_op("ai_queue", r);
+    }
+
     // ---- bots ----
     #[qslot]
     fn add_bot(&self, token: String) {

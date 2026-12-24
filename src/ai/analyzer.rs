@@ -113,10 +113,8 @@ impl Engine {
             };
             // requests-per-minute limit: keep a minimum gap between starts
             let gap = Duration::from_secs_f64(60.0 / settings.requests_per_minute as f64);
-            if let Some(t) = last_start {
-                if let Some(wait) = gap.checked_sub(t.elapsed()) {
-                    tokio::time::sleep(wait).await;
-                }
+            if let Some(wait) = last_start.and_then(|t| gap.checked_sub(t.elapsed())) {
+                tokio::time::sleep(wait).await;
             }
             last_start = Some(Instant::now());
             let me = self.clone();

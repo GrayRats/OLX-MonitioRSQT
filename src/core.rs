@@ -16,6 +16,7 @@ use crate::telegram::{bot_id_from_token, escape_html, SendError, Telegram};
 pub const SEED_MAX: u32 = 100;
 
 pub struct Core {
+    pub ai: Arc<crate::ai::analyzer::Engine>,
     pub store: Arc<Store>,
     pub olx: OlxClient,
     pub tg: Telegram,
@@ -56,7 +57,16 @@ fn yes() -> bool {
 impl Core {
     pub fn new(store: Store, olx: OlxClient, tg: Telegram) -> Arc<Self> {
         let (changed, _) = broadcast::channel(16);
-        Arc::new(Self { store: Arc::new(store), olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()) })
+        let store = Arc::new(store);
+        let tx = changed.clone();
+        let ai = crate::ai::analyzer::Engine::new(
+            store.clone(),
+            Arc::new(crate::ai::provider::build),
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()) })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
@@ -68,6 +78,9 @@ impl Core {
 
     /// Spawn background loops on the current tokio runtime.
     pub fn start(self: &Arc<Self>) {
+        // The analysis engine only talks to the user's own AI provider, so it runs in offline mode too.
+        let ai = self.ai.clone();
+        tokio::spawn(async move { ai.run().await });
         // Offline mode (tests, GUI scenarios, demos): never touch OLX or Telegram on our own.
         if std::env::var_os("OLX_RADAR_OFFLINE").is_some() {
             tracing::warn!("OLX_RADAR_OFFLINE is set: scheduler and bot pollers are disabled");
@@ -130,7 +143,26 @@ impl Core {
         }
         let items = filters::apply_client(filters::merge_unique(pages), &s.filters, &s.exclude, now);
         let pending = self.store.diff(s, &items)?;
+        self.enqueue_ai(s, &pending);
         self.deliver(s, pending).await
+    }
+
+    /// New listings (and price drops, if enabled) go to the analysis queue. Never blocks or fails monitoring.
+    fn enqueue_ai(&self, s: &Search, pending: &[Pending]) {
+        let settings = crate::ai::AiSettings::load(&self.store);
+        if !settings.enabled {
+            return;
+        }
+        for p in pending {
+            let reason = match p.old_price {
+                None => "new",
+                Some(_) if settings.analyze_on_price_drop => "price_drop",
+                Some(_) => continue,
+            };
+            if let Err(e) = self.ai.enqueue(&s.domain, p.listing.id, reason) {
+                tracing::warn!("ai enqueue: {e}");
+            }
+        }
     }
 
     async fn deliver(&self, s: &Search, pending: Vec<Pending>) -> Result<usize> {
@@ -349,6 +381,48 @@ impl Core {
         self.store.categories(domain, None)
     }
 
+    /// Settings, queue counters and recent jobs for the AI tab.
+    pub fn ai_state(&self) -> serde_json::Value {
+        let (queued, running, failed) = self.store.ai_queue_counts().unwrap_or_default();
+        json!({
+            "settings": crate::ai::AiSettings::load(&self.store),
+            "queued": queued, "running": running, "failed": failed,
+            "jobs": self.store.ai_jobs(50).unwrap_or_default(),
+        })
+    }
+
+    /// Manual analysis of selected listings (`domain:id` keys). Needs AI enabled and configured.
+    pub fn analyze_keys(&self, keys: &[String]) -> Result<usize> {
+        let s = crate::ai::AiSettings::load(&self.store);
+        if !s.enabled {
+            bail!("AI выключен: включите его на вкладке «AI»");
+        }
+        if !s.is_ready() {
+            bail!("AI не настроен: укажите провайдера, модель и адрес");
+        }
+        let mut n = 0;
+        for k in keys {
+            let Some((domain, id)) = k.rsplit_once(':').and_then(|(d, i)| Some((d, i.parse::<i64>().ok()?))) else { continue };
+            if self.ai.enqueue(domain, id, "manual")? {
+                n += 1;
+            }
+        }
+        self.notify_changed();
+        Ok(n)
+    }
+
+    /// One analysis of a built-in sample ad to check the connection and the answer format (stores nothing).
+    pub async fn test_ai(&self) -> Result<String> {
+        let s = crate::ai::AiSettings::load(&self.store);
+        let provider = crate::ai::provider::build(&s)?;
+        let listing = json!({"title": "Тестовое объявление: велосипед горный, 21 скорость", "price": 15000, "currency": "KZT", "condition": "used",
+            "description": "Продаю горный велосипед, пользовался два сезона. Небольшие царапины на раме. Самовывоз.", "city": "Алматы"});
+        let req = crate::ai::build_request(listing);
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(s.timeout_s + 15), provider.analyze(&req)).await.map_err(|_| anyhow!("превышено время ожидания"))??;
+        let a = crate::ai::scoring::validate(&raw, &provider.model(), &chrono::Utc::now().to_rfc3339())?;
+        Ok(format!("Подключение работает: оценка тестового объявления {} — {}", a.score, crate::verdict::Verdict::from_score(a.score).label_ru()))
+    }
+
     /// Full UI state as JSON (never contains bot tokens).
     pub fn snapshot(&self) -> serde_json::Value {
         json!({
@@ -356,6 +430,7 @@ impl Core {
             "targets": self.store.targets().unwrap_or_default(),
             "searches": self.store.searches().unwrap_or_default(),
             "domains": crate::olx::domains(),
+            "ai": self.ai_state(),
         })
     }
 }

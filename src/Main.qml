@@ -10,7 +10,8 @@ ApplicationWindow {
     visible: true
     title: qsTr("OLX Radar")
 
-    property var appState: ({ bots: [], targets: [], searches: [], domains: [] })
+    property var appState: ({ bots: [], targets: [], searches: [], domains: [], ai: { settings: {}, queued: 0, running: 0, failed: 0, jobs: [] } })
+    readonly property var aiState: appState.ai
     property string status: ""
     property bool statusOk: true
 
@@ -31,9 +32,11 @@ ApplicationWindow {
             root.status = message
             if (ok && op === "save_search") searchDlg.close()
             if (ok && op === "add_bot") tokenField.text = ""
+            if (ok && op === "ai_settings") Qt.callLater(root.aiLoaded)
         }
     }
     // reference data answers (cities / categories) for the search dialog
+    signal aiLoaded()
     property var tableWidths: ({})
     property string savedWidths: ""
     function toneColor(t) { return t === "good" ? "#3fbf5a" : t === "info" ? "#5aa9ff" : t === "warn" ? "#e0a030" : t === "bad" ? "#ff6b6b" : palette.text }
@@ -72,6 +75,7 @@ ApplicationWindow {
         id: tabs
         TabButton { text: qsTr("Поиски") }
         TabButton { text: qsTr("Найденные объявления") }
+        TabButton { text: qsTr("AI-анализ") }
         TabButton { text: qsTr("Telegram (боты и чаты)") }
     }
 
@@ -348,6 +352,7 @@ ApplicationWindow {
                 id: ctxMenu
                 function copyInfo() { const k = listingsTab.selectedKeys(); if (k.length) root.copyToClipboard(lm.copy_text(JSON.stringify(k))) }
                 MenuItem { text: qsTr("Открыть карточку"); onTriggered: { const k = listingsTab.selectedKeys(); if (k.length) card.openFor(k[0]) } }
+                MenuItem { text: qsTr("Анализировать с помощью AI"); onTriggered: Backend.analyze_keys(JSON.stringify(listingsTab.selectedKeys())) }
                 MenuItem { text: qsTr("Открыть в браузере"); onTriggered: JSON.parse(lm.urls(JSON.stringify(listingsTab.selectedKeys().slice(0, 10)))).forEach(u => Qt.openUrlExternally(u)) }
                 MenuItem { text: qsTr("Копировать информацию"); onTriggered: ctxMenu.copyInfo() }
                 MenuItem { text: qsTr("Копировать ссылку"); onTriggered: root.copyToClipboard(JSON.parse(lm.urls(JSON.stringify(listingsTab.selectedKeys()))).join("\n")) }
@@ -359,6 +364,152 @@ ApplicationWindow {
                 onTriggered: {
                     const str = JSON.stringify(root.tableWidths)
                     if (str !== root.savedWidths) { root.savedWidths = str; Backend.set_setting("table.widths", str) }
+                }
+            }
+        }
+
+        // ------------------------------------------------ AI analysis
+        ScrollView {
+            id: aiScroll
+            contentWidth: availableWidth
+            clip: true
+
+            ColumnLayout {
+                id: aiTab
+                width: aiScroll.availableWidth
+                spacing: 12
+
+                readonly property var providerKeys: ["mcp", "openai", "ollama"]
+                function load() {
+                    const s = root.aiState.settings || {}
+                    enabledSw.checked = !!s.enabled
+                    provBox.currentIndex = Math.max(0, providerKeys.indexOf(s.provider))
+                    modelF.text = s.model || ""; endpointF.text = s.endpoint || ""
+                    cmdF.text = s.mcp_command || ""; toolF.text = s.mcp_tool || "analyze_listing"
+                    keyEnvF.text = s.api_key_env || ""
+                    tokSb.value = s.max_tokens || 4096; thinkCb.checked = !!s.disable_thinking
+                    parSb.value = s.max_parallel || 2; rpmSb.value = s.requests_per_minute || 20; toSb.value = s.timeout_s || 90
+                    dropCb.checked = s.analyze_on_price_drop !== false
+                }
+                function collect() {
+                    return JSON.stringify({
+                        enabled: enabledSw.checked, provider: providerKeys[provBox.currentIndex], model: modelF.text,
+                        endpoint: endpointF.text, mcp_command: cmdF.text, mcp_tool: toolF.text, api_key_env: keyEnvF.text,
+                        max_tokens: tokSb.value, disable_thinking: thinkCb.checked, max_parallel: parSb.value, requests_per_minute: rpmSb.value, timeout_s: toSb.value, analyze_on_price_drop: dropCb.checked
+                    })
+                }
+                Component.onCompleted: load()
+                Connections { target: root; function onAiLoaded() { aiTab.load() } }
+
+                GroupBox {
+                    title: qsTr("Подключение к модели")
+                    Layout.fillWidth: true
+                    Layout.margins: 12
+                    GridLayout {
+                        anchors.fill: parent
+                        columns: 2
+                        columnSpacing: 12
+                        rowSpacing: 8
+
+                        Label { text: qsTr("AI-анализ") }
+                        Switch { id: enabledSw; text: checked ? qsTr("включён") : qsTr("выключен (мониторинг работает без него)") }
+                        Label { text: qsTr("Провайдер") }
+                        ComboBox { id: provBox; Layout.fillWidth: true; model: [qsTr("MCP-сервер"), qsTr("OpenAI-совместимый API"), qsTr("Ollama")] }
+                        Label { text: provBox.currentIndex === 0 ? qsTr("Адрес MCP (HTTP)") : provBox.currentIndex === 1 ? qsTr("URL API (…/v1)") : qsTr("URL Ollama") }
+                        TextField { id: endpointF; Layout.fillWidth: true; placeholderText: provBox.currentIndex === 0 ? "http://127.0.0.1:8000/mcp" : provBox.currentIndex === 1 ? "http://127.0.0.1:1234/v1" : "http://127.0.0.1:11434" }
+                        Label { text: qsTr("Модель"); opacity: provBox.currentIndex === 0 ? 0.6 : 1 }
+                        TextField { id: modelF; Layout.fillWidth: true; placeholderText: provBox.currentIndex === 0 ? qsTr("(необязательно, только подпись)") : qsTr("название модели") }
+                        Label { text: qsTr("Команда MCP (stdio)"); visible: provBox.currentIndex === 0 }
+                        TextField { id: cmdF; Layout.fillWidth: true; visible: provBox.currentIndex === 0; placeholderText: qsTr("например: npx -y my-mcp-server (вместо адреса)") }
+                        Label { text: qsTr("Инструмент MCP"); visible: provBox.currentIndex === 0 }
+                        TextField { id: toolF; Layout.fillWidth: true; visible: provBox.currentIndex === 0 }
+                        Label { text: qsTr("Переменная с API-ключом"); visible: provBox.currentIndex === 1 }
+                        TextField { id: keyEnvF; Layout.fillWidth: true; visible: provBox.currentIndex === 1; placeholderText: qsTr("имя переменной окружения, например OPENAI_API_KEY (сам ключ не хранится)") }
+                        Label { text: qsTr("Макс. токенов ответа") }
+                        SpinBox { id: tokSb; from: 256; to: 32768; stepSize: 256; value: 4096; editable: true }
+                        Label { text: qsTr("Режим размышлений"); visible: provBox.currentIndex !== 0 }
+                        CheckBox { id: thinkCb; visible: provBox.currentIndex !== 0; text: qsTr("отключить (для моделей с thinking, например Qwen3)") }
+                        Label { text: qsTr("Параллельных задач") }
+                        SpinBox { id: parSb; from: 1; to: 8; value: 2; editable: true }
+                        Label { text: qsTr("Запросов в минуту") }
+                        SpinBox { id: rpmSb; from: 1; to: 600; value: 20; editable: true }
+                        Label { text: qsTr("Тайм-аут, сек") }
+                        SpinBox { id: toSb; from: 10; to: 600; value: 90; editable: true }
+                        Label { text: qsTr("При снижении цены") }
+                        CheckBox { id: dropCb; checked: true; text: qsTr("анализировать повторно") }
+
+                        Item { Layout.preferredHeight: 1 }
+                        RowLayout {
+                            Button { text: qsTr("Сохранить"); onClicked: Backend.save_ai_settings(aiTab.collect()) }
+                            Button { text: qsTr("Проверить подключение"); onClicked: { Backend.save_ai_settings(aiTab.collect()); Backend.test_ai() } }
+                        }
+                    }
+                }
+
+                GroupBox {
+                    title: qsTr("Очередь и ошибки")
+                    Layout.fillWidth: true
+                    Layout.margins: 12
+            ColumnLayout {
+                id: queueView
+                Layout.fillWidth: true
+
+                Label {
+                    font.bold: true
+                    text: qsTr("Очередь анализа: в очереди ") + root.aiState.queued
+                          + qsTr(", в работе ") + root.aiState.running
+                          + qsTr(", с ошибкой ") + root.aiState.failed
+                }
+
+                ListView {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 180
+                    clip: true
+                    spacing: 2
+                    model: root.aiState.jobs
+                    ScrollBar.vertical: ScrollBar {}
+                    delegate: RowLayout {
+                        required property var modelData
+                        width: ListView.view.width
+                        Label {
+                            Layout.preferredWidth: 90
+                            text: modelData.status === "running" ? qsTr("▶ в работе")
+                                : modelData.status === "failed" ? qsTr("✖ ошибка")
+                                : qsTr("⏳ ожидает")
+                            color: modelData.status === "failed" ? "#ff6b6b" : palette.text
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: (modelData.title ? modelData.title : (modelData.domain + " #" + modelData.listing_id))
+                                  + (modelData.error ? "  —  " + modelData.error : "")
+                        }
+                        Label {
+                            opacity: 0.6
+                            text: "×" + modelData.attempts
+                        }
+                    }
+                }
+
+                Label {
+                    opacity: 0.6
+                    visible: root.aiState.jobs.length === 0
+                    text: qsTr("Очередь пуста")
+                }
+
+                RowLayout {
+                    Button {
+                        text: qsTr("Повторить ошибочные")
+                        enabled: root.aiState.failed > 0
+                        onClicked: Backend.ai_retry_failed()
+                    }
+                    Button {
+                        text: qsTr("Очистить ошибки")
+                        enabled: root.aiState.failed > 0
+                        onClicked: Backend.ai_clear_failed()
+                    }
+                }
+            }
                 }
             }
         }
@@ -854,6 +1005,7 @@ ApplicationWindow {
             open()
         }
         footer: DialogButtonBox {
+            Button { text: qsTr("Анализировать (AI)"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: Backend.analyze_keys(JSON.stringify([card.d.row.domain + ":" + card.d.row.listing_id])) }
             Button { text: qsTr("Открыть на OLX"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: Qt.openUrlExternally(card.d.row.url) }
             Button { text: qsTr("Закрыть"); DialogButtonBox.buttonRole: DialogButtonBox.RejectRole; onClicked: card.close() }
         }

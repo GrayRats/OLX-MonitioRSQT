@@ -40,23 +40,30 @@ pub struct OpenAiCompatible {
     base: String,
     model: String,
     key: Option<String>,
+    max_tokens: u32,
+    no_think: bool,
 }
 
 impl OpenAiCompatible {
     pub fn new(s: &AiSettings) -> Result<Self> {
         let key = (!s.api_key_env.trim().is_empty()).then(|| std::env::var(s.api_key_env.trim()).ok()).flatten().filter(|k| !k.is_empty());
-        Ok(Self { http: http(s.timeout_s)?, base: s.endpoint.clone(), model: s.model.clone(), key })
+        Ok(Self { http: http(s.timeout_s)?, base: s.endpoint.clone(), model: s.model.clone(), key, max_tokens: s.max_tokens, no_think: s.disable_thinking })
     }
 
-    async fn call(&self, req: &AnalysisRequest, structured: bool) -> Result<(reqwest::StatusCode, String)> {
+    /// `structured`: send the JSON schema; `extras`: send the non-standard `chat_template_kwargs`.
+    async fn call(&self, req: &AnalysisRequest, structured: bool, extras: bool) -> Result<(reqwest::StatusCode, String)> {
         let mut body = json!({
             "model": self.model,
             "temperature": 0,
+            "max_tokens": self.max_tokens,
             "messages": [
                 {"role": "system", "content": req.system},
                 {"role": "user", "content": req.user},
             ],
         });
+        if extras && self.no_think {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+        }
         if structured {
             body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "listing_assessment", "strict": true, "schema": scoring::response_schema()}});
         }
@@ -76,16 +83,29 @@ impl AiProvider for OpenAiCompatible {
         self.model.clone()
     }
     async fn analyze(&self, req: &AnalysisRequest) -> Result<String> {
-        let (mut status, mut body) = self.call(req, true).await?;
-        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        let rejected = |s: reqwest::StatusCode| s == reqwest::StatusCode::BAD_REQUEST || s == reqwest::StatusCode::UNPROCESSABLE_ENTITY;
+        let (mut status, mut body) = self.call(req, true, true).await?;
+        if rejected(status) {
             // server without structured-output support: ask again with the prompt alone
-            (status, body) = self.call(req, false).await?;
+            (status, body) = self.call(req, false, true).await?;
+        }
+        if rejected(status) && self.no_think {
+            // …or one that does not know chat_template_kwargs either: the plainest request
+            (status, body) = self.call(req, false, false).await?;
         }
         if !status.is_success() {
             bail!("provider HTTP {status}: {}", body.chars().take(200).collect::<String>());
         }
         let v: Value = serde_json::from_str(&body).map_err(|e| anyhow!("provider answer is not JSON: {e}"))?;
-        v["choices"][0]["message"]["content"].as_str().map(str::to_string).ok_or_else(|| anyhow!("provider answer has no message content"))
+        let choice = &v["choices"][0];
+        match choice["message"]["content"].as_str().filter(|c| !c.trim().is_empty()) {
+            Some(c) => Ok(c.to_string()),
+            None if choice["finish_reason"] == "length" => bail!(
+                "модель исчерпала лимит токенов ({}) на размышления и не успела ответить: включите «Отключить размышления» или увеличьте лимит токенов",
+                self.max_tokens
+            ),
+            None => bail!("provider answer has no message content"),
+        }
     }
 }
 
@@ -94,11 +114,13 @@ pub struct Ollama {
     http: reqwest::Client,
     base: String,
     model: String,
+    max_tokens: u32,
+    no_think: bool,
 }
 
 impl Ollama {
     pub fn new(s: &AiSettings) -> Result<Self> {
-        Ok(Self { http: http(s.timeout_s)?, base: s.endpoint.clone(), model: s.model.clone() })
+        Ok(Self { http: http(s.timeout_s)?, base: s.endpoint.clone(), model: s.model.clone(), max_tokens: s.max_tokens, no_think: s.disable_thinking })
     }
 }
 
@@ -108,10 +130,13 @@ impl AiProvider for Ollama {
         self.model.clone()
     }
     async fn analyze(&self, req: &AnalysisRequest) -> Result<String> {
-        let body = json!({
+        let mut body = json!({
             "model": self.model, "stream": false, "format": scoring::response_schema(),
-            "system": req.system, "prompt": req.user, "options": {"temperature": 0},
+            "system": req.system, "prompt": req.user, "options": {"temperature": 0, "num_predict": self.max_tokens},
         });
+        if self.no_think {
+            body["think"] = json!(false);
+        }
         let resp = self.http.post(format!("{}/api/generate", self.base)).json(&body).send().await.map_err(net)?;
         let status = resp.status();
         let text = resp.text().await.map_err(net)?;
@@ -148,7 +173,8 @@ mod tests {
         assert_eq!(p.analyze(&req()).await.unwrap(), "{\"score\": 80}");
         let sent: Value = serde_json::from_slice(&srv.received_requests().await.unwrap()[0].body).unwrap();
         assert_eq!(sent["response_format"]["type"], "json_schema");
-        assert_eq!(sent["temperature"], 0);
+        assert_eq!((sent["temperature"].clone(), sent["max_tokens"].clone()), (json!(0), json!(4096)));
+        assert!(sent.get("chat_template_kwargs").is_none(), "thinking switch is opt-in");
         assert!(sent["messages"][1]["content"].as_str().unwrap().contains("\"title\": \"t\""));
     }
 
@@ -163,6 +189,33 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         let second: Value = serde_json::from_slice(&reqs[1].body).unwrap();
         assert!(second.get("response_format").is_none());
+    }
+
+    #[tokio::test]
+    async fn thinking_can_be_disabled_and_unsupported_servers_still_work() {
+        let srv = MockServer::start().await;
+        let mut s = settings("openai", srv.uri(), "");
+        s.disable_thinking = true;
+        s.max_tokens = 777;
+        // server rejects everything non-standard (schema, then chat_template_kwargs) with 400
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(400).set_body_string("unknown field")).up_to_n_times(2).mount(&srv).await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(chat("fine"))).mount(&srv).await;
+        assert_eq!(OpenAiCompatible::new(&s).unwrap().analyze(&req()).await.unwrap(), "fine");
+        let sent: Vec<Value> = srv.received_requests().await.unwrap().iter().map(|r| serde_json::from_slice(&r.body).unwrap()).collect();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(sent[0]["max_tokens"], 777);
+        assert!(sent[1].get("response_format").is_none() && sent[1].get("chat_template_kwargs").is_some());
+        assert!(sent[2].get("response_format").is_none() && sent[2].get("chat_template_kwargs").is_none());
+    }
+
+    #[tokio::test]
+    async fn reasoning_model_out_of_tokens_gives_an_actionable_error() {
+        let srv = MockServer::start().await;
+        let body = json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": "hmm…"}}]});
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&srv).await;
+        let e = OpenAiCompatible::new(&settings("openai", srv.uri(), "")).unwrap().analyze(&req()).await.unwrap_err().to_string();
+        assert!(e.contains("Отключить размышления") && e.contains("4096"), "{e}");
     }
 
     #[tokio::test]
@@ -187,11 +240,36 @@ mod tests {
         assert_eq!(p.analyze(&req()).await.unwrap(), "{\"score\": 55}");
         let sent: Value = serde_json::from_slice(&srv.received_requests().await.unwrap()[0].body).unwrap();
         assert_eq!((sent["stream"].clone(), sent["format"]["type"].clone()), (json!(false), json!("object")));
+        assert_eq!(sent["options"]["num_predict"], 4096);
+        assert!(sent.get("think").is_none());
     }
 
     #[test]
     fn build_requires_configuration() {
         assert!(build(&AiSettings::default()).is_err());
         assert!(build(&settings("openai", "http://x/v1".into(), "")).is_ok());
+    }
+
+    /// Real model, real HTTP: `OLX_TEST_AI_URL=http://[::1]:8090/v1 OLX_TEST_AI_MODEL=qwen-coder \
+    ///   cargo test live_openai_compatible -- --ignored --nocapture`. Uses a built-in sample ad only.
+    #[tokio::test]
+    #[ignore]
+    async fn live_openai_compatible() {
+        let (Ok(url), Ok(model)) = (std::env::var("OLX_TEST_AI_URL"), std::env::var("OLX_TEST_AI_MODEL")) else {
+            eprintln!("OLX_TEST_AI_URL / OLX_TEST_AI_MODEL not set: skipped");
+            return;
+        };
+        let mut s = settings("openai", url, "");
+        s.model = model;
+        s.timeout_s = 240;
+        s.disable_thinking = std::env::var("OLX_TEST_AI_NOTHINK").is_ok();
+        let p = OpenAiCompatible::new(&s).unwrap();
+        let listing = json!({"title": "Горный велосипед Trek, 21 скорость", "price": 15000, "currency": "KZT", "condition": "used",
+            "description": "Продаю горный велосипед, два сезона. Царапины на раме, всё работает. Самовывоз, торг.", "city": "Алматы"});
+        let raw = p.analyze(&super::super::build_request(listing)).await.unwrap();
+        eprintln!("--- raw answer ---\n{raw}\n------------------");
+        let a = scoring::validate(&raw, &p.model(), "now").unwrap();
+        eprintln!("score={} verdict={} cost={} conf={} pros={:?} risks={:?}", a.score, a.verdict, a.cost_level, a.confidence, a.pros, a.risks);
+        assert!(!a.summary.is_empty());
     }
 }

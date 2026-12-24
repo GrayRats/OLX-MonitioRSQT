@@ -33,6 +33,10 @@ pub struct AiSettings {
     pub requests_per_minute: u32,
     pub timeout_s: u64,
     pub analyze_on_price_drop: bool,
+    /// Upper bound for the model's answer. Reasoning models spend it on "thinking" first.
+    pub max_tokens: u32,
+    /// Ask the server not to let the model think first (`enable_thinking=false` / Ollama `think=false`).
+    pub disable_thinking: bool,
 }
 
 impl Default for AiSettings {
@@ -49,6 +53,8 @@ impl Default for AiSettings {
             requests_per_minute: 20,
             timeout_s: 90,
             analyze_on_price_drop: true,
+            max_tokens: 4096,
+            disable_thinking: false,
         }
     }
 }
@@ -65,6 +71,7 @@ impl AiSettings {
         self.max_parallel = self.max_parallel.clamp(1, 8);
         self.requests_per_minute = self.requests_per_minute.clamp(1, 600);
         self.timeout_s = self.timeout_s.clamp(10, 600);
+        self.max_tokens = self.max_tokens.clamp(256, 32768);
         if !matches!(self.provider.as_str(), "mcp" | "openai" | "ollama") {
             self.provider = "openai".into();
         }
@@ -164,6 +171,8 @@ mod tests {
         s.save(&st).unwrap();
         s = AiSettings::load(&st);
         assert_eq!((s.provider.as_str(), s.max_parallel, s.requests_per_minute, s.timeout_s), ("openai", 8, 1, 10));
+        assert_eq!(AiSettings { max_tokens: 1, ..Default::default() }.sanitized().max_tokens, 256);
+        assert_eq!(AiSettings { max_tokens: 10_000_000, ..Default::default() }.sanitized().max_tokens, 32768);
         assert_eq!((s.endpoint.as_str(), s.mcp_tool.as_str()), ("http://x/v1", "analyze_listing"));
         assert!(!s.is_ready(), "no model configured");
         s.model = "m".into();
