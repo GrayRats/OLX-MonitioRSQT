@@ -12,11 +12,13 @@ static RT: OnceLock<Runtime> = OnceLock::new();
 
 pub struct Backend {
     core: Arc<Core>,
+    /// Operations running in the background (drives the busy indicator).
+    busy: i32,
 }
 
 impl Default for Backend {
     fn default() -> Self {
-        Self { core: CORE.get().expect("core initialised in gui::run").clone() }
+        Self { core: CORE.get().expect("core initialised in gui::run").clone(), busy: 0 }
     }
 }
 
@@ -31,6 +33,17 @@ pub(crate) fn rt() -> &'static Runtime {
 
 #[qobject(Singleton)]
 impl Backend {
+    qproperty!("busy", Read = get_busy, Notify = busy_changed);
+    pub fn get_busy(&self) -> i32 {
+        self.busy
+    }
+    #[qsignal]
+    fn busy_changed(&mut self);
+    fn bump_busy(&mut self, d: i32) {
+        self.busy = (self.busy + d).max(0);
+        self.busy_changed();
+    }
+
     #[qsignal]
     fn state_changed(&mut self);
     #[qsignal]
@@ -49,6 +62,16 @@ impl Backend {
                 h.invoke_mut(|b| b.state_changed());
             }
         });
+    }
+
+    /// Version and data location for the «О программе» block (JSON).
+    #[qslot]
+    fn app_info(&self) -> String {
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "data_dir": crate::core::DATA_DIR.get().map(|p| p.display().to_string()).unwrap_or_default(),
+        })
+        .to_string()
     }
 
     /// Persistent UI settings (table widths, columns…). Empty string when unset.
@@ -74,12 +97,14 @@ impl Backend {
         F: Future<Output = anyhow::Result<String>> + Send + 'static,
     {
         let h = self.get_thread_handle();
+        self.get_thread_handle().invoke_mut(|b| b.bump_busy(1));
         rt().spawn(async move {
             let (ok, msg) = match fut.await {
                 Ok(m) => (true, m),
                 Err(e) => (false, e.to_string()),
             };
             h.invoke_mut(move |b| {
+                b.bump_busy(-1);
                 b.op_result(op.to_string(), ok, msg);
                 b.state_changed();
             });
@@ -92,12 +117,16 @@ impl Backend {
         F: Future<Output = anyhow::Result<String>> + Send + 'static,
     {
         let h = self.get_thread_handle();
+        self.get_thread_handle().invoke_mut(|b| b.bump_busy(1));
         rt().spawn(async move {
             let (ok, payload) = match fut.await {
                 Ok(m) => (true, m),
                 Err(e) => (false, e.to_string()),
             };
-            h.invoke_mut(move |b| b.refs_result(kind.to_string(), ok, payload));
+            h.invoke_mut(move |b| {
+                b.bump_busy(-1);
+                b.refs_result(kind.to_string(), ok, payload)
+            });
         });
     }
 
@@ -198,7 +227,7 @@ impl Backend {
         self.spawn_op("add_chat", async move {
             let (b, ch) = (bot_id.trim().parse()?, chat_id.trim().parse()?);
             c.add_chat(b, ch).await?;
-            Ok("Chat added".into())
+            Ok("Чат добавлен".into())
         });
     }
     #[qslot]
@@ -216,7 +245,7 @@ impl Backend {
         let c = self.core.clone();
         self.spawn_op("test", async move {
             c.test_target(id.parse()?).await?;
-            Ok("Test message sent".into())
+            Ok("Тестовое сообщение отправлено".into())
         });
     }
 
@@ -227,7 +256,7 @@ impl Backend {
         self.spawn_op("save_search", async move {
             let input: SearchInput = serde_json::from_str(&json)?;
             let id = c.save_search(input).await?;
-            Ok(format!("Search #{id} saved"))
+            Ok(format!("Поиск №{id} сохранён"))
         });
     }
     #[qslot]
@@ -245,12 +274,29 @@ impl Backend {
         let c = self.core.clone();
         self.spawn_op("run", async move {
             let n = c.run_search(id.parse()?).await?;
-            Ok(format!("Done, {n} alert(s) sent"))
+            Ok(format!("Проверка завершена, отправлено уведомлений: {n}"))
         });
     }
 }
 
+/// A usable scale factor from the saved setting (garbage and absurd values are ignored).
+pub(crate) fn scale_from_setting(v: Option<&str>) -> Option<f64> {
+    v?.trim().parse::<f64>().ok().filter(|v| (0.5..=3.0).contains(v))
+}
+
+/// `ui.scale` (saved in the settings tab) → `QT_SCALE_FACTOR`, unless the user already set it.
+fn apply_saved_scale(core: &Core) {
+    if std::env::var_os("QT_SCALE_FACTOR").is_some() {
+        return;
+    }
+    if let Some(v) = scale_from_setting(core.store.get_setting("ui.scale").ok().flatten().as_deref()) {
+        // SAFETY: called first thing in `run`, before the runtime or any Qt thread exists.
+        unsafe { std::env::set_var("QT_SCALE_FACTOR", v.to_string()) };
+    }
+}
+
 pub fn run(core: Arc<Core>) {
+    apply_saved_scale(&core);
     let runtime = Runtime::new().expect("tokio runtime");
     {
         let _g = runtime.enter();
@@ -259,4 +305,18 @@ pub fn run(core: Arc<Core>) {
     let _ = RT.set(runtime);
     let _ = CORE.set(core);
     QApp::new().register::<Backend>().register::<crate::gui_table::ListingsModel>().load_qml(include_bytes!("Main.qml")).run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale_from_setting;
+
+    #[test]
+    fn saved_scale_is_validated() {
+        assert_eq!(scale_from_setting(Some("1.25")), Some(1.25));
+        assert_eq!(scale_from_setting(Some(" 2 ")), Some(2.0));
+        for bad in [None, Some(""), Some("big"), Some("0.1"), Some("9"), Some("NaN"), Some("-1")] {
+            assert_eq!(scale_from_setting(bad), None, "{bad:?}");
+        }
+    }
 }

@@ -352,6 +352,11 @@ impl Store {
         Ok(true)
     }
 
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        self.c().execute("DELETE FROM settings WHERE key=?1", [key])?;
+        Ok(())
+    }
+
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
         use rusqlite::OptionalExtension;
         Ok(self.c().query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).optional()?)

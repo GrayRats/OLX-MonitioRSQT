@@ -276,6 +276,20 @@ pub mod listings_model {
             self.run_query(true);
         }
 
+        /// Back to the default columns and sort order (also forgets the saved ones).
+        #[qslot]
+        pub fn reset_layout(&mut self) {
+            for k in [SETTING_COLUMNS, SETTING_SORT, "table.widths"] {
+                let _ = self.core.store.delete_setting(k);
+            }
+            self.columns = default_columns();
+            self.sort_key = "date".into();
+            self.sort_desc = true;
+            self.columns_changed();
+            self.sort_changed();
+            self.run_query(true);
+        }
+
         #[qslot]
         pub fn row_key(&self, row: i32) -> String {
             usize::try_from(row).ok().and_then(|r| self.rows.get(r)).and_then(|r| r.first()).map(|c| c.key.clone()).unwrap_or_default()

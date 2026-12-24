@@ -105,10 +105,10 @@ pub fn render(template: &str, ctx: &HashMap<&str, String>, encode: bool) -> Resu
     let mut rest = template;
     while let Some(i) = rest.find('{') {
         out.push_str(&rest[..i]);
-        let Some(j) = rest[i..].find('}') else { bail!("unclosed '{{' in template '{template}'") };
+        let Some(j) = rest[i..].find('}') else { bail!("незакрытая «{{» в шаблоне «{template}»") };
         let name = &rest[i + 1..i + j];
         if !PLACEHOLDERS.contains(&name) {
-            bail!("unknown placeholder {{{name}}}");
+            bail!("неизвестный placeholder {{{name}}}");
         }
         let v = ctx.get(name).map(String::as_str).unwrap_or("");
         if encode && !STRUCTURAL.contains(&name) {
@@ -162,7 +162,7 @@ impl Registry {
         self.map.get(domain)
     }
     pub fn require(&self, domain: &str) -> Result<&Profile> {
-        self.get(domain).ok_or_else(|| anyhow!("unsupported domain: {domain}"))
+        self.get(domain).ok_or_else(|| anyhow!("площадка «{domain}» не поддерживается"))
     }
     pub fn domains(&self) -> Vec<String> {
         self.map.keys().cloned().collect()

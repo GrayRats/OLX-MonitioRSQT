@@ -12,7 +12,7 @@ ApplicationWindow {
     visible: true
     title: qsTr("OLX Radar")
 
-    property var appState: ({ bots: [], targets: [], searches: [], domains: [], ai: { settings: {}, queued: 0, running: 0, failed: 0, jobs: [] } })
+    property var appState: ({ bots: [], targets: [], searches: [], domains: [], checking: [], ai: { settings: {}, queued: 0, running: 0, failed: 0, jobs: [] } })
     readonly property var aiState: appState.ai
     property string status: ""
     property bool statusOk: true
@@ -21,7 +21,7 @@ ApplicationWindow {
     function targetLabel(id) {
         for (const t of appState.targets)
             if (t.id === id)
-                return "bot " + t.bot_id + " → chat " + t.chat_id + (t.title ? " (" + t.title + ")" : "")
+                return "бот " + t.bot_id + " → чат " + t.chat_id + (t.title ? " (" + t.title + ")" : "")
         return qsTr("— не назначен —")
     }
     function approvedTargets() { return appState.targets.filter(t => t.approved) }
@@ -73,7 +73,14 @@ ApplicationWindow {
     Component.onCompleted: {
         Backend.start(); reload()
         try { root.tableWidths = JSON.parse(Backend.get_setting("table.widths") || "{}"); root.savedWidths = JSON.stringify(root.tableWidths) } catch (e) { root.tableWidths = ({}) }
+        // restore the window size and the tab the user left open
+        try {
+            const w = JSON.parse(Backend.get_setting("ui.window") || "{}")
+            if (w.w >= 900 && w.h >= 560) { width = w.w; height = w.h }
+            if (w.tab >= 0 && w.tab < 5) tabs.currentIndex = w.tab
+        } catch (e) { }
     }
+    onClosing: Backend.set_setting("ui.window", JSON.stringify({ w: width, h: height, tab: tabs.currentIndex }))
 
     header: TabBar {
         id: tabs
@@ -81,14 +88,33 @@ ApplicationWindow {
         TabButton { text: qsTr("Найденные объявления") }
         TabButton { text: qsTr("AI-анализ") }
         TabButton { text: qsTr("Telegram (боты и чаты)") }
+        TabButton { text: qsTr("Настройки") }
     }
 
-    footer: Label {
-        padding: 8
-        text: root.status
-        color: root.statusOk ? palette.windowText : "#d33"
-        elide: Text.ElideRight
-        wrapMode: Text.NoWrap
+    // what the app is busy with right now: operations, polling OLX, AI analysis
+    readonly property int checkingCount: appState.checking ? appState.checking.length : 0
+    readonly property bool working: Backend.busy > 0 || aiState.running > 0 || checkingCount > 0
+    readonly property string workText: {
+        const parts = []
+        if (checkingCount > 0) parts.push(qsTr("проверка поисков: ") + checkingCount)
+        if (aiState.running > 0 || aiState.queued > 0) parts.push(qsTr("AI-анализ: в работе ") + aiState.running + qsTr(", в очереди ") + aiState.queued)
+        if (Backend.busy > 0 && parts.length === 0) parts.push(qsTr("выполняется операция…"))
+        return parts.join("  ·  ")
+    }
+    footer: Pane {
+        padding: 6
+        RowLayout {
+            anchors.fill: parent
+            BusyIndicator { running: root.working; visible: root.working; implicitWidth: 22; implicitHeight: 22 }
+            Label { visible: root.working; text: root.workText; opacity: 0.8 }
+            Label {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignRight
+                text: root.status
+                color: root.statusOk ? palette.windowText : "#ff6b6b"
+                elide: Text.ElideRight
+            }
+        }
     }
 
     StackLayout {
@@ -120,8 +146,9 @@ ApplicationWindow {
                             Label { text: "#" + modelData.id + "  " + modelData.name; font.bold: true; font.pixelSize: 16 }
                             Label {
                                 text: modelData.active ? qsTr("▶ активен") : qsTr("⏸ пауза")
-                                color: modelData.active ? "#2a9d3f" : "#999"
+                                color: modelData.active ? "#3fbf5a" : "#999"
                             }
+                            Label { visible: root.appState.checking.indexOf(modelData.id) >= 0; text: qsTr("⟳ проверяется…"); color: "#5aa9ff" }
                             Item { Layout.fillWidth: true }
                             Button { text: qsTr("Проверить"); onClicked: Backend.run_search(String(modelData.id)) }
                             Button {
@@ -687,13 +714,134 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 Label {
                                     Layout.fillWidth: true
-                                    text: "bot " + modelData.bot_id + " → chat " + modelData.chat_id + (modelData.title ? " · " + modelData.title : "")
+                                    text: "бот " + modelData.bot_id + " → чат " + modelData.chat_id + (modelData.title ? " · " + modelData.title : "")
                                 }
                                 Label { text: modelData.approved ? qsTr("✔ подтверждён") : qsTr("⏳ ожидает"); color: modelData.approved ? "#2a9d3f" : "#c80" }
                                 Button { visible: !modelData.approved; text: qsTr("Подтвердить"); onClicked: Backend.approve_target(String(modelData.id), true) }
                                 Button { visible: modelData.approved; text: qsTr("Тест"); onClicked: Backend.test_target(String(modelData.id)) }
                                 Button { text: qsTr("Удалить"); onClicked: Backend.delete_target(String(modelData.id)) }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------ settings
+        ScrollView {
+            id: settingsScroll
+            contentWidth: availableWidth
+            clip: true
+
+            ColumnLayout {
+                id: settingsTab
+                width: settingsScroll.availableWidth
+                spacing: 12
+
+                property var info: ({})
+
+                readonly property var scales: [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+
+                function load() {
+                    info = JSON.parse(Backend.app_info());
+                    var cur = parseFloat(Backend.get_setting("ui.scale"));
+                    var idx = scales.indexOf(cur);
+                    scaleBox.currentIndex = idx >= 0 ? idx : 1;
+                }
+
+                Component.onCompleted: load()
+
+                GroupBox {
+                    title: qsTr("Внешний вид");
+                    Layout.fillWidth: true;
+                    Layout.margins: 12
+
+                    ColumnLayout {
+                        anchors.fill: parent;
+                        spacing: 8
+
+                        RowLayout {
+                            Label { text: qsTr("Масштаб интерфейса") }
+                            ComboBox {
+                                id: scaleBox
+                                model: ["75%", "100%", "125%", "150%", "175%", "200%"]
+                            }
+                            Button {
+                                text: qsTr("Сохранить");
+                                onClicked: {
+                                    Backend.set_setting("ui.scale", String(settingsTab.scales[scaleBox.currentIndex]));
+                                    root.statusOk = true;
+                                    root.status = qsTr("Масштаб сохранён: он применится после перезапуска приложения")
+                                }
+                            }
+                        }
+
+                        Label {
+                            opacity: 0.7;
+                            wrapMode: Text.Wrap;
+                            Layout.fillWidth: true;
+                            text: qsTr("Масштаб применяется при следующем запуске. Если задана переменная окружения QT_SCALE_FACTOR, она имеет приоритет.")
+                        }
+                    }
+                }
+
+                GroupBox {
+                    title: qsTr("Таблица объявлений");
+                    Layout.fillWidth: true;
+                    Layout.margins: 12
+
+                    ColumnLayout {
+                        anchors.fill: parent;
+                        spacing: 8
+
+                        Label {
+                            opacity: 0.7;
+                            wrapMode: Text.Wrap;
+                            Layout.fillWidth: true;
+                            text: qsTr("Порядок и видимость столбцов, их ширина и сортировка запоминаются автоматически.")
+                        }
+                        Button {
+                            text: qsTr("Сбросить настройки таблицы");
+                            onClicked: {
+                                lm.reset_layout();
+                                root.tableWidths = ({});
+                                root.savedWidths = "{}";
+                                root.statusOk = true;
+                                root.status = qsTr("Настройки таблицы сброшены")
+                            }
+                        }
+                    }
+                }
+
+                GroupBox {
+                    title: qsTr("О программе");
+                    Layout.fillWidth: true;
+                    Layout.margins: 12
+
+                    ColumnLayout {
+                        anchors.fill: parent;
+                        spacing: 4
+
+                        Label {
+                            Layout.fillWidth: true;
+                            wrapMode: Text.Wrap;
+                            text: qsTr("OLX Radar ") + (settingsTab.info.version || "")
+                        }
+                        Label {
+                            Layout.fillWidth: true;
+                            wrapMode: Text.Wrap;
+                            text: qsTr("Данные и база: ") + (settingsTab.info.data_dir || "")
+                        }
+                        Label {
+                            Layout.fillWidth: true;
+                            wrapMode: Text.Wrap;
+                            text: qsTr("Интерфейс: русский")
+                        }
+                        Label {
+                            opacity: 0.7;
+                            Layout.fillWidth: true;
+                            wrapMode: Text.Wrap;
+                            text: qsTr("Идеи и алгоритмы из открытых проектов MIT перечислены в файле NOTICE.")
                         }
                     }
                 }
@@ -939,7 +1087,7 @@ ApplicationWindow {
                 ComboBox {
                     id: tgtBox
                     Layout.fillWidth: true
-                    model: [qsTr("— никому —")].concat(root.approvedTargets().map(t => "bot " + t.bot_id + " → chat " + t.chat_id + (t.title ? " (" + t.title + ")" : "")))
+                    model: [qsTr("— никому —")].concat(root.approvedTargets().map(t => "бот " + t.bot_id + " → чат " + t.chat_id + (t.title ? " (" + t.title + ")" : "")))
                 }
             }
         }

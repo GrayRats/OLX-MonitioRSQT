@@ -135,7 +135,7 @@ impl Engine {
             tokio::spawn(async move {
                 let res = match tokio::time::timeout(limit, me.process(&job, provider.as_ref())).await {
                     Ok(r) => r,
-                    Err(_) => Err(anyhow!("analysis timed out")),
+                    Err(_) => Err(anyhow!("время анализа истекло")),
                 };
                 match res {
                     Ok(outcome) => {

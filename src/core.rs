@@ -26,7 +26,12 @@ pub struct Core {
     running: Mutex<()>,
     /// One Telegram export per chat per minute.
     last_export: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
+    /// Searches being polled right now (shown as "проверяется…" in the GUI).
+    checking: std::sync::Mutex<std::collections::BTreeSet<i64>>,
 }
+
+/// Where the database and profiles live (set once by the binary; shown in «О программе»).
+pub static DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Search as edited in the GUI (also used by the bot's /add).
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -69,7 +74,7 @@ impl Core {
                 let _ = tx.send(());
             }),
         );
-        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()) })
+        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(Default::default()) })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
@@ -122,8 +127,10 @@ impl Core {
     /// One poll of one search. Serialised so manual "run now" never overlaps the scheduler.
     pub async fn run_search(&self, id: i64) -> Result<usize> {
         let _g = self.running.lock().await;
-        let Some(s) = self.store.search(id)? else { bail!("search {id} not found") };
+        let Some(s) = self.store.search(id)? else { bail!("поиск №{id} не найден") };
+        self.set_checking(id, true);
         let res = self.run_search_inner(&s).await;
+        self.set_checking(id, false);
         self.store.mark_run(id, res.as_ref().err().map(|e| e.to_string()).as_deref())?;
         if let Err(e) = &res {
             tracing::warn!("search {} ({}): {e}", s.id, s.name);
@@ -158,6 +165,14 @@ impl Core {
         self.deliver(s, pending).await
     }
 
+    fn set_checking(&self, id: i64, on: bool) {
+        {
+            let mut c = self.checking.lock().unwrap_or_else(|e| e.into_inner());
+            if on { c.insert(id) } else { c.remove(&id) };
+        }
+        self.notify_changed();
+    }
+
     /// New listings (and price drops, if enabled) go to the analysis queue. Never blocks or fails monitoring.
     fn enqueue_ai(&self, s: &Search, pending: &[Pending]) {
         let settings = crate::ai::AiSettings::load(&self.store);
@@ -180,12 +195,12 @@ impl Core {
         if pending.is_empty() {
             return Ok(0);
         }
-        let Some(tid) = s.target_id else { bail!("no Telegram chat assigned: {} alert(s) waiting", pending.len()) };
-        let Some(t) = self.store.target_by_id(tid)? else { bail!("assigned chat was removed") };
+        let Some(tid) = s.target_id else { bail!("не выбран чат Telegram, ждут отправки уведомлений: {}", pending.len()) };
+        let Some(t) = self.store.target_by_id(tid)? else { bail!("назначенный чат удалён") };
         if !t.approved {
-            bail!("chat {} is not approved yet", t.chat_id);
+            bail!("чат {} ещё не подтверждён", t.chat_id);
         }
-        let Some(token) = self.store.bot_token(t.bot_id)? else { bail!("bot was removed") };
+        let Some(token) = self.store.bot_token(t.bot_id)? else { bail!("бот удалён") };
         let notify = NotifySettings::load(&self.store);
         let ai_cfg = crate::ai::AiSettings::load(&self.store);
         let ai_available = ai_cfg.enabled && ai_cfg.is_ready();
@@ -206,7 +221,7 @@ impl Core {
                     sent += 1;
                     tokio::time::sleep(Duration::from_millis(1100)).await;
                 }
-                Err(e) => bail!("Telegram send failed after {sent} message(s): {e}"),
+                Err(e) => bail!("отправка в Telegram не удалась (успешно отправлено: {sent}): {e}"),
             }
         }
         Ok(sent)
@@ -332,15 +347,15 @@ impl Core {
     pub async fn add_bot(&self, token: &str) -> Result<String> {
         let token = token.trim();
         let Some(id) = bot_id_from_token(token) else {
-            bail!("A bot token like 123456:ABC-DEF is required (a bare Bot ID cannot send messages). Get it from @BotFather.")
+            bail!("Нужен токен бота вида 123456:ABC-DEF: по одному ID сообщения отправить нельзя. Токен выдаёт @BotFather.")
         };
         let me = self.tg.get_me(token).await?;
         if me.id != id {
-            bail!("token does not match bot id");
+            bail!("токен не соответствует ID бота");
         }
         self.store.upsert_bot(me.id, &me.first_name, me.username.as_deref(), token)?;
         self.notify_changed();
-        Ok(format!("Bot @{} (ID {}) added", me.username.unwrap_or_default(), me.id))
+        Ok(format!("Бот @{} (ID {}) добавлен", me.username.unwrap_or_default(), me.id))
     }
 
     pub async fn add_chat(&self, bot_id: i64, chat_id: i64) -> Result<i64> {
@@ -350,32 +365,32 @@ impl Core {
     }
 
     pub async fn test_target(&self, target_id: i64) -> Result<()> {
-        let t = self.store.target_by_id(target_id)?.ok_or_else(|| anyhow!("chat not found"))?;
-        let token = self.store.bot_token(t.bot_id)?.ok_or_else(|| anyhow!("bot not found"))?;
-        self.tg.send(&token, t.chat_id, "✅ <b>OLX Radar</b>: test message").await.map_err(|e: SendError| anyhow!("{e}"))
+        let t = self.store.target_by_id(target_id)?.ok_or_else(|| anyhow!("чат не найден"))?;
+        let token = self.store.bot_token(t.bot_id)?.ok_or_else(|| anyhow!("бот не найден"))?;
+        self.tg.send(&token, t.chat_id, "✅ <b>OLX Radar</b>: тестовое сообщение").await.map_err(|e: SendError| anyhow!("{e}"))
     }
 
     pub async fn save_search(&self, i: SearchInput) -> Result<i64> {
         if !valid_domain(&i.domain) {
-            bail!("unsupported domain {} (supported: {})", i.domain, crate::olx::domains().join(", "));
+            bail!("площадка {} не поддерживается (доступны: {})", i.domain, crate::olx::domains().join(", "));
         }
         let mut filters = i.filters.clone();
         // ids from another marketplace must never leak into this one
         for c in &filters.cities {
             if !self.store.city_known(&i.domain, c.id)? && !self.store.city_in_use(&i.domain, c.id)? {
-                bail!("city {} ({}) is unknown for {}", c.name, c.id, i.domain);
+                bail!("город «{}» ({}) неизвестен для площадки {}", c.name, c.id, i.domain);
             }
         }
         if self.store.categories_loaded(&i.domain)? {
             for c in &filters.categories {
                 if !self.store.category_known(&i.domain, c.id)? {
-                    bail!("category {} ({}) is unknown for {}", c.name, c.id, i.domain);
+                    bail!("категория «{}» ({}) неизвестна для площадки {}", c.name, c.id, i.domain);
                 }
             }
         }
         filters.states.retain(|s| s == "new" || s == "used");
         if i.query.trim().is_empty() {
-            bail!("query is empty");
+            bail!("пустой поисковый запрос");
         }
         let (mut city_id, mut city_name) = (None, None);
         if !i.city.trim().is_empty() {
@@ -385,7 +400,7 @@ impl Core {
                     city_id = Some(c.id);
                     city_name = Some(c.name);
                 }
-                None => bail!("city '{}' not found on {}", i.city, i.domain),
+                None => bail!("город «{}» не найден на площадке {}", i.city, i.domain),
             }
         }
         let s = Search {
@@ -421,7 +436,7 @@ impl Core {
     /// City suggestions: live lookup (cached for later), falling back to the local cache offline.
     pub async fn find_cities(&self, domain: &str, text: &str) -> Result<Vec<crate::olx::City>> {
         if !valid_domain(domain) {
-            bail!("unsupported domain {domain}");
+            bail!("площадка {domain} не поддерживается");
         }
         match self.olx.search_cities(domain, text).await {
             Ok(v) => {
@@ -438,7 +453,7 @@ impl Core {
     /// Category tree from the cache; crawled from OLX on first use or on `refresh`.
     pub async fn categories(&self, domain: &str, refresh: bool) -> Result<Vec<crate::olx::Category>> {
         if !valid_domain(domain) {
-            bail!("unsupported domain {domain}");
+            bail!("площадка {domain} не поддерживается");
         }
         if refresh || !self.store.categories_loaded(domain)? {
             let tree = self.olx.fetch_categories(domain).await?;
@@ -451,10 +466,10 @@ impl Core {
     /// into the cached tree.
     pub async fn expand_category(&self, domain: &str, id: i64) -> Result<Vec<crate::olx::Category>> {
         if !valid_domain(domain) {
-            bail!("unsupported domain {domain}");
+            bail!("площадка {domain} не поддерживается");
         }
         if !self.store.category_known(domain, id)? {
-            bail!("category {id} is unknown for {domain}");
+            bail!("категория {id} неизвестна для площадки {domain}");
         }
         let fetched = self.olx.fetch_subtree(domain, id).await?;
         let merged = crate::olx::refs::merge_tree(self.store.categories(domain, None)?, fetched);
@@ -512,6 +527,7 @@ impl Core {
             "searches": self.store.searches().unwrap_or_default(),
             "domains": crate::olx::domains(),
             "ai": self.ai_state(),
+            "checking": self.checking.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect::<Vec<_>>(),
             "notify": NotifySettings::load(&self.store),
         })
     }
@@ -632,7 +648,7 @@ mod tests {
         };
         assert!(core.save_search(mk("olx.pl")).await.is_ok());
         let e = core.save_search(mk("olx.kz")).await.unwrap_err().to_string();
-        assert!(e.contains("unknown for olx.kz"), "{e}");
+        assert!(e.contains("неизвестен для площадки olx.kz"), "{e}");
     }
 
     // ---------------------------------------------------------------- Telegram delivery

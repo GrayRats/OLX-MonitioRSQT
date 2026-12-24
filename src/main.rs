@@ -10,6 +10,7 @@ fn data_dir() -> PathBuf {
 }
 
 pub fn build_core() -> anyhow::Result<Arc<Core>> {
+    let _ = olx_radar::core::DATA_DIR.set(data_dir());
     // extra marketplace profiles can be dropped into <data dir>/profiles/*.toml
     olx_radar::olx::profile::init(Some(&data_dir().join("profiles")))?;
     let store = Store::open(&data_dir().join("olx-radar.db"))?;

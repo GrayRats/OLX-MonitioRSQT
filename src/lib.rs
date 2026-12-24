@@ -2,6 +2,7 @@
 pub mod ai;
 pub mod bot;
 pub mod core;
+pub mod errors;
 pub mod export;
 pub mod filters;
 pub mod listings;

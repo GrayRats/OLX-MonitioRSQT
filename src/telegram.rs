@@ -8,11 +8,11 @@ use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
-    #[error("rate limited, retry after {0}s")]
+    #[error("Telegram просит подождать {0} с (лимит запросов)")]
     RateLimited(u64),
-    #[error("telegram: {0}")]
+    #[error("Telegram: {0}")]
     Api(String),
-    #[error("network: {0}")]
+    #[error("нет связи с Telegram: {0}")]
     Net(String),
 }
 
@@ -64,15 +64,15 @@ impl Telegram {
             .json(&body)
             .send()
             .await
-            .map_err(|e| SendError::Net(e.without_url().to_string()))?;
-        let v: Value = resp.json().await.map_err(|e| SendError::Net(e.without_url().to_string()))?;
+            .map_err(|e| SendError::Net(crate::errors::net_message(e)))?;
+        let v: Value = resp.json().await.map_err(|e| SendError::Net(crate::errors::net_message(e)))?;
         if v["ok"].as_bool() == Some(true) {
             return Ok(v["result"].clone());
         }
         if v["error_code"].as_i64() == Some(429) {
             return Err(SendError::RateLimited(v["parameters"]["retry_after"].as_u64().unwrap_or(5)));
         }
-        Err(SendError::Api(v["description"].as_str().unwrap_or("unknown error").to_string()))
+        Err(SendError::Api(crate::errors::tg_description(v["description"].as_str().unwrap_or("неизвестная ошибка"))))
     }
 
     pub async fn get_me(&self, token: &str) -> Result<Me> {
@@ -113,12 +113,12 @@ impl Telegram {
         let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string());
         let form = reqwest::multipart::Form::new().text("chat_id", chat_id.to_string()).text("caption", caption.to_string()).text("parse_mode", "HTML").part("document", part);
         let url = format!("{}/bot{}/sendDocument", self.api, token);
-        let resp = self.http.post(url).multipart(form).send().await.map_err(|e| SendError::Net(e.without_url().to_string()))?;
-        let v: Value = resp.json().await.map_err(|e| SendError::Net(e.without_url().to_string()))?;
+        let resp = self.http.post(url).multipart(form).send().await.map_err(|e| SendError::Net(crate::errors::net_message(e)))?;
+        let v: Value = resp.json().await.map_err(|e| SendError::Net(crate::errors::net_message(e)))?;
         if v["ok"].as_bool() == Some(true) {
             return Ok(());
         }
-        Err(SendError::Api(v["description"].as_str().unwrap_or("unknown error").to_string()))
+        Err(SendError::Api(crate::errors::tg_description(v["description"].as_str().unwrap_or("неизвестная ошибка"))))
     }
 
     pub async fn get_updates(&self, token: &str, offset: i64, timeout_s: u64) -> Result<Vec<Incoming>> {

@@ -16,7 +16,7 @@ pub trait AiProvider: Send + Sync {
 
 pub fn build(s: &AiSettings) -> Result<Arc<dyn AiProvider>> {
     if !s.is_ready() {
-        bail!("AI provider is not configured");
+        bail!("AI-провайдер не настроен");
     }
     Ok(match s.provider.as_str() {
         "mcp" => Arc::new(McpProvider::new(s)?),
@@ -31,7 +31,7 @@ fn http(timeout_s: u64) -> Result<reqwest::Client> {
 
 fn net(e: reqwest::Error) -> anyhow::Error {
     // the URL may carry credentials or internal hosts: never put it into logs or the GUI
-    anyhow!("network error: {}", e.without_url())
+    anyhow!("{}", crate::errors::net_message(e))
 }
 
 /// `POST {endpoint}/chat/completions` (OpenAI, LM Studio, llama.cpp server, vLLM, OpenRouter…).
@@ -94,9 +94,9 @@ impl AiProvider for OpenAiCompatible {
             (status, body) = self.call(req, false, false).await?;
         }
         if !status.is_success() {
-            bail!("provider HTTP {status}: {}", body.chars().take(200).collect::<String>());
+            bail!("{}", crate::errors::http_message("AI-провайдер", status, &body));
         }
-        let v: Value = serde_json::from_str(&body).map_err(|e| anyhow!("provider answer is not JSON: {e}"))?;
+        let v: Value = serde_json::from_str(&body).map_err(|e| anyhow!("ответ провайдера — не JSON: {e}"))?;
         let choice = &v["choices"][0];
         match choice["message"]["content"].as_str().filter(|c| !c.trim().is_empty()) {
             Some(c) => Ok(c.to_string()),
@@ -104,7 +104,7 @@ impl AiProvider for OpenAiCompatible {
                 "модель исчерпала лимит токенов ({}) на размышления и не успела ответить: включите «Отключить размышления» или увеличьте лимит токенов",
                 self.max_tokens
             ),
-            None => bail!("provider answer has no message content"),
+            None => bail!("в ответе провайдера нет текста"),
         }
     }
 }
@@ -141,10 +141,10 @@ impl AiProvider for Ollama {
         let status = resp.status();
         let text = resp.text().await.map_err(net)?;
         if !status.is_success() {
-            bail!("ollama HTTP {status}: {}", text.chars().take(200).collect::<String>());
+            bail!("{}", crate::errors::http_message("Ollama", status, &text));
         }
-        let v: Value = serde_json::from_str(&text).map_err(|e| anyhow!("ollama answer is not JSON: {e}"))?;
-        v["response"].as_str().map(str::to_string).ok_or_else(|| anyhow!("ollama answer has no 'response'"))
+        let v: Value = serde_json::from_str(&text).map_err(|e| anyhow!("ответ Ollama — не JSON: {e}"))?;
+        v["response"].as_str().map(str::to_string).ok_or_else(|| anyhow!("в ответе Ollama нет поля response"))
     }
 }
 

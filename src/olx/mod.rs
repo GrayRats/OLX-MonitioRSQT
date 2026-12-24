@@ -147,7 +147,7 @@ struct Photo {
 }
 
 pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
-    let r: Resp = serde_json::from_str(body).context("unexpected OLX response")?;
+    let r: Resp = serde_json::from_str(body).context("неожиданный ответ OLX (формат API мог измениться)")?;
     let promoted = r.metadata.promoted;
     Ok(r
         .data
@@ -208,7 +208,7 @@ impl OlxClient {
             .gzip(true)
             .brotli(true);
         if let Some(p) = proxy.filter(|p| !p.is_empty()) {
-            b = b.proxy(reqwest::Proxy::all(p).map_err(|e| anyhow::anyhow!("bad proxy: {}", e.without_url()))?);
+            b = b.proxy(reqwest::Proxy::all(p).map_err(|e| anyhow::anyhow!("неверный адрес прокси: {}", e.without_url()))?);
         }
         Ok(Self { http: b.build()?, ref_delay: Duration::from_millis(1000), base_override })
     }
@@ -218,7 +218,7 @@ impl OlxClient {
         let reg = profile::registry();
         match reg.get(domain) {
             Some(p) => p.endpoint(kind(p), self.base_override.as_deref()),
-            None => bail!("unsupported domain: {domain}"),
+            None => bail!("площадка «{domain}» не поддерживается"),
         }
     }
 
@@ -261,11 +261,11 @@ impl OlxClient {
             .query(&params)
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("request failed: {}", e.without_url()))?;
+            .map_err(|e| anyhow::anyhow!("OLX: {}", crate::errors::net_message(e)))?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| anyhow::anyhow!("read body: {}", e.without_url()))?;
+        let body = resp.text().await.map_err(|e| anyhow::anyhow!("OLX: {}", crate::errors::net_message(e)))?;
         if !status.is_success() {
-            bail!("OLX HTTP {status}: {}", body.chars().take(200).collect::<String>());
+            bail!("{}", crate::errors::http_message("OLX", status, &body));
         }
         parse_response(&body)
     }

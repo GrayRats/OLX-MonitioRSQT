@@ -13,7 +13,7 @@ const MAX_CELL_CHARS: usize = 32_000;
 const MAX_LINKS: usize = 60_000;
 
 fn x(e: XlsxError) -> anyhow::Error {
-    anyhow!("xlsx: {e}")
+    anyhow!("ошибка XLSX: {e}")
 }
 
 fn clip(s: &str) -> String {

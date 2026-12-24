@@ -85,7 +85,7 @@ pub fn schema_version(conn: &Connection) -> Result<usize> {
 pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<()> {
     let current = schema_version(conn)?;
     if current > MIGRATIONS.len() {
-        anyhow::bail!("database schema v{current} is newer than this build (v{})", MIGRATIONS.len());
+        anyhow::bail!("схема базы данных v{current} новее, чем поддерживает это приложение (v{}): обновите приложение", MIGRATIONS.len());
     }
     if current == MIGRATIONS.len() {
         return Ok(());
@@ -104,7 +104,7 @@ pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<()> {
     }
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(current) {
         let tx = conn.transaction()?;
-        tx.execute_batch(sql).map_err(|e| anyhow::anyhow!("migration {name}: {e}"))?;
+        tx.execute_batch(sql).map_err(|e| anyhow::anyhow!("миграция {name}: {e}"))?;
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
         tracing::info!("applied migration {name}");

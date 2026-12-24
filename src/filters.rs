@@ -55,7 +55,7 @@ pub fn build_queries(s: &crate::store::Search) -> anyhow::Result<Vec<Query>> {
         vec![s.category_id]
     };
     if cities.len() * cats.len() > MAX_COMBOS {
-        anyhow::bail!("too many city × category combinations ({}), maximum is {MAX_COMBOS}", cities.len() * cats.len());
+        anyhow::bail!("слишком много комбинаций город × категория ({}), максимум {MAX_COMBOS}", cities.len() * cats.len());
     }
     let mut out = vec![];
     for c in &cities {
