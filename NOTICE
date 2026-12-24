@@ -1,0 +1,7 @@
+OLX Radar borrows ideas (not code verbatim) from these MIT-licensed projects:
+
+- nikuscs/olx-tracker  (MIT) — OLX JSON API usage, city autocomplete, SQLite schema ideas
+- mar0ls/olx-monitor   (MIT, (c) 2026 mar0ls) — planned: AI assessment schema/normalisation, table filters and
+                         summary statistics (Phase 2-3)
+- dar-key/olx-price-monitor-bot (MIT, (c) 2026 dar-key) — per-user price monitoring flow, concurrency limiting idea
+- carmolim/olx-monitor, vladmycode/OLXRadar, tkupcewicz/olx-mcp, l-margiela/olx-mcp, omznc/olx-mcp — studied for API shapes

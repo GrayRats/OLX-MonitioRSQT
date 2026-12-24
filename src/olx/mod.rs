@@ -1,0 +1,391 @@
+//! Client for the public OLX JSON API (olx.pl/ua/ro/bg/pt/kz/uz share one schema).
+//! olx.ba (own API) and olx.com.br (HTML scraping) are NOT supported.
+use anyhow::{bail, Context, Result};
+use reqwest::Client;
+use serde::Deserialize;
+use std::time::Duration;
+
+pub mod profile;
+pub mod refs;
+pub use refs::{Category, City};
+
+const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
+
+pub fn valid_domain(d: &str) -> bool {
+    profile::registry().get(d).is_some()
+}
+
+/// All configured marketplaces (embedded + user profiles).
+pub fn domains() -> Vec<String> {
+    profile::registry().domains()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    #[default]
+    Newest,
+    PriceAsc,
+    PriceDesc,
+    Relevance,
+}
+impl Sort {
+    pub fn api(self) -> &'static str {
+        match self {
+            Sort::Newest => "created_at:desc",
+            Sort::PriceAsc => "filter_float_price:asc",
+            Sort::PriceDesc => "filter_float_price:desc",
+            Sort::Relevance => "relevance:desc",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "price_asc" => Sort::PriceAsc,
+            "price_desc" => Sort::PriceDesc,
+            "relevance" => Sort::Relevance,
+            _ => Sort::Newest,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Query {
+    pub domain: String,
+    pub query: String,
+    pub min_price: Option<f64>,
+    pub max_price: Option<f64>,
+    pub city_id: Option<i64>,
+    pub distance: Option<i64>,
+    pub category_id: Option<i64>,
+    pub region_id: Option<i64>,
+    /// `new` / `used` — sent to the API only when exactly one is selected.
+    pub states: Vec<String>,
+    /// `private` / `business`.
+    pub seller: Option<String>,
+    pub sort: Sort,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Listing {
+    pub id: i64,
+    pub title: String,
+    pub url: String,
+    pub price: Option<f64>,
+    pub currency: Option<String>,
+    /// Price in the marketplace's own currency: OLX's converted value when the ad is priced in
+    /// another unit (e.g. olx.uz `UYE`), otherwise equal to `price`. Server price filters use this.
+    pub price_local: Option<f64>,
+    pub city: Option<String>,
+    pub created: Option<String>, // RFC3339
+    pub photo: Option<String>,
+    /// All photo URLs (400x300), first one equals `photo`.
+    pub photos: Vec<String>,
+    pub promoted: bool,
+    /// Raw OLX state key: new / used / damaged / refurbished.
+    pub state: Option<String>,
+    /// `Some(true)` only when the ad itself says it is an exchange offer; `None` = unknown.
+    pub exchange: Option<bool>,
+    pub business: Option<bool>,
+    pub seller: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Resp {
+    data: Vec<Offer>,
+    #[serde(default)]
+    metadata: Meta,
+}
+#[derive(Deserialize, Default)]
+struct Meta {
+    #[serde(default)]
+    promoted: Vec<i64>,
+}
+#[derive(Deserialize)]
+struct Offer {
+    id: i64,
+    title: String,
+    url: String,
+    #[serde(default)]
+    created_time: Option<String>,
+    #[serde(default)]
+    params: Vec<Param>,
+    #[serde(default)]
+    location: Option<Loc>,
+    #[serde(default)]
+    photos: Vec<Photo>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    business: Option<bool>,
+    #[serde(default)]
+    offer_type: Option<String>,
+    #[serde(default)]
+    user: Option<User>,
+}
+#[derive(Deserialize)]
+struct User {
+    #[serde(default)]
+    name: Option<String>,
+}
+#[derive(Deserialize)]
+struct Param {
+    key: String,
+    #[serde(default)]
+    value: serde_json::Value,
+}
+#[derive(Deserialize)]
+struct Loc {
+    city: Option<Named>,
+}
+#[derive(Deserialize)]
+struct Named {
+    name: String,
+}
+#[derive(Deserialize)]
+struct Photo {
+    link: String,
+}
+
+pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
+    let r: Resp = serde_json::from_str(body).context("unexpected OLX response")?;
+    let promoted = r.metadata.promoted;
+    Ok(r
+        .data
+        .into_iter()
+        .map(|o| {
+            let (mut price, mut currency, mut state, mut price_local) = (None, None, None, None);
+            let mut exchange = (o.offer_type.as_deref() == Some("exchange")).then_some(true);
+            for p in &o.params {
+                match p.key.as_str() {
+                    "price" => {
+                        price = p.value.get("value").and_then(|v| v.as_f64());
+                        currency = p.value.get("currency").and_then(|v| v.as_str()).map(String::from);
+                        price_local = p.value.get("converted_value").and_then(|v| v.as_f64()).or(price);
+                    }
+                    "state" => state = p.value.get("key").and_then(|v| v.as_str()).map(String::from),
+                    // Only an explicit exchange parameter counts; the API has no universal field.
+                    "exchange" => exchange = Some(p.value.get("key").and_then(|v| v.as_str()).map(|k| k != "no").unwrap_or(true)),
+                    _ => {}
+                }
+            }
+            Listing {
+                promoted: promoted.contains(&o.id),
+                id: o.id,
+                title: o.title,
+                url: o.url,
+                price,
+                currency,
+                price_local,
+                city: o.location.and_then(|l| l.city).map(|c| c.name),
+                created: o.created_time,
+                photos: o.photos.iter().map(|p| p.link.replace("{width}x{height}", "800x600")).collect(),
+                photo: o.photos.first().map(|p| p.link.replace("{width}x{height}", "400x300")),
+                state,
+                exchange,
+                business: o.business,
+                seller: o.user.and_then(|u| u.name),
+                description: o.description,
+            }
+        })
+        .collect())
+}
+
+#[derive(Clone)]
+pub struct OlxClient {
+    pub(crate) http: Client,
+    /// Pause between reference-data requests (politeness towards production OLX).
+    pub ref_delay: Duration,
+    /// Overrides `https://www.<domain>` (tests).
+    base_override: Option<String>,
+}
+
+
+impl OlxClient {
+    pub fn new(proxy: Option<&str>, base_override: Option<String>) -> Result<Self> {
+        let mut b = Client::builder()
+            .user_agent(UA)
+            .timeout(Duration::from_secs(30))
+            .gzip(true)
+            .brotli(true);
+        if let Some(p) = proxy.filter(|p| !p.is_empty()) {
+            b = b.proxy(reqwest::Proxy::all(p).map_err(|e| anyhow::anyhow!("bad proxy: {}", e.without_url()))?);
+        }
+        Ok(Self { http: b.build()?, ref_delay: Duration::from_millis(1000), base_override })
+    }
+
+    /// Endpoint for `domain` rendered from its profile (`kind` picks the template).
+    pub(crate) fn endpoint(&self, domain: &str, kind: fn(&profile::Profile) -> &str) -> Result<String> {
+        let reg = profile::registry();
+        match reg.get(domain) {
+            Some(p) => p.endpoint(kind(p), self.base_override.as_deref()),
+            None => bail!("unsupported domain: {domain}"),
+        }
+    }
+
+    pub async fn search(&self, q: &Query, offset: u32, limit: u32) -> Result<Vec<Listing>> {
+        let mut params: Vec<(String, String)> = vec![
+            ("query".into(), q.query.clone()),
+            ("offset".into(), offset.to_string()),
+            ("limit".into(), limit.min(50).to_string()),
+            ("sort_by".into(), q.sort.api().into()),
+        ];
+        if let Some(v) = q.min_price {
+            params.push(("filter_float_price:from".into(), v.to_string()));
+        }
+        if let Some(v) = q.max_price {
+            params.push(("filter_float_price:to".into(), v.to_string()));
+        }
+        if let Some(v) = q.city_id {
+            params.push(("city_id".into(), v.to_string()));
+            if let Some(d) = q.distance {
+                params.push(("distance".into(), d.to_string()));
+            }
+        }
+        if let Some(v) = q.category_id {
+            params.push(("category_id".into(), v.to_string()));
+        }
+        if let Some(v) = q.region_id {
+            params.push(("region_id".into(), v.to_string()));
+        }
+        // both states selected == no restriction
+        if q.states.len() == 1 {
+            params.push(("filter_enum_state[0]".into(), q.states[0].clone()));
+        }
+        if let Some(v) = q.seller.as_deref().filter(|v| matches!(*v, "private" | "business")) {
+            params.push(("owner_type".into(), v.into()));
+        }
+        let url = self.endpoint(&q.domain, |p| &p.api_search)?;
+        let resp = self
+            .http
+            .get(&url)
+            .query(&params)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("request failed: {}", e.without_url()))?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| anyhow::anyhow!("read body: {}", e.without_url()))?;
+        if !status.is_success() {
+            bail!("OLX HTTP {status}: {}", body.chars().take(200).collect::<String>());
+        }
+        parse_response(&body)
+    }
+
+    /// Fetch up to `max` listings, paginating.
+    pub async fn search_many(&self, q: &Query, max: u32) -> Result<Vec<Listing>> {
+        let mut out: Vec<Listing> = Vec::new();
+        let mut offset = 0;
+        while (out.len() as u32) < max {
+            let page = self.search(q, offset, 50).await?;
+            if page.is_empty() {
+                break;
+            }
+            offset += page.len() as u32;
+            for l in page {
+                if !out.iter().any(|x| x.id == l.id) {
+                    out.push(l);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        out.truncate(max as usize);
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_real_fixtures() {
+        for d in &domains() {
+            let body = std::fs::read_to_string(format!("{}/fixtures/{d}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let l = parse_response(&body).unwrap_or_else(|e| panic!("{d}: {e}"));
+            assert!(!l.is_empty(), "{d}");
+            assert!(l.iter().all(|x| x.id > 0 && !x.url.is_empty()), "{d}");
+            assert!(l.iter().any(|x| x.price.is_some()), "{d} has no prices");
+            assert!(l.iter().filter(|x| x.price.is_some()).all(|x| x.price_local.is_some()), "{d}: price_local missing");
+        }
+    }
+}
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+    #[test]
+    fn price_local_uses_converted_value_for_foreign_units() {
+        let body = r#"{"data":[
+          {"id":1,"title":"a","url":"u","params":[{"key":"price","value":{"value":225,"currency":"UYE","converted_value":2715277.5,"converted_currency":"UZS"}}]},
+          {"id":2,"title":"b","url":"u","params":[{"key":"price","value":{"value":500000,"currency":"UZS","converted_value":null}}]}],"metadata":{}}"#;
+        let l = parse_response(body).unwrap();
+        assert_eq!((l[0].price, l[0].price_local), (Some(225.0), Some(2715277.5)));
+        assert_eq!((l[1].price, l[1].price_local), (Some(500000.0), Some(500000.0)));
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use super::*;
+    /// `cargo test -- --ignored live` — hits the real OLX API.
+    #[tokio::test]
+    #[ignore]
+    async fn live_search_filters_and_city() {
+        let c = OlxClient::new(None, None).unwrap();
+        let city = c.lookup_city("olx.pl", "Kraków").await.unwrap().expect("city");
+        assert_eq!(city.name, "Kraków");
+        let q = Query { domain: "olx.pl".into(), query: "rower".into(), min_price: Some(300.0), max_price: Some(800.0), city_id: Some(city.id), distance: Some(20), ..Default::default() };
+        let r = c.search(&q, 0, 20).await.unwrap();
+        assert!(!r.is_empty());
+        assert!(r.iter().filter_map(|l| l.price).all(|p| (300.0..=800.0).contains(&p)));
+    }
+
+    /// Verifies the profile claims on every real marketplace: reference data and server-side
+    /// price / condition / region filters. `cargo test live_all_domains -- --ignored --test-threads=1`
+    #[tokio::test]
+    #[ignore]
+    async fn live_all_domains() {
+        let cities = [("olx.pl", "Warszawa"), ("olx.ua", "\u{41a}\u{438}\u{457}\u{432}"), ("olx.ro", "Bucure"), ("olx.bg", "\u{421}\u{43e}\u{444}\u{438}\u{44f}"), ("olx.pt", "Lisboa"), ("olx.kz", "\u{410}\u{43b}\u{43c}\u{430}"), ("olx.uz", "\u{422}\u{430}\u{448}")];
+        let c = OlxClient::new(None, None).unwrap();
+        for (d, city) in cities {
+            let pause = || tokio::time::sleep(Duration::from_millis(1000));
+            let found = c.search_cities(d, city).await.unwrap_or_else(|e| panic!("{d} cities: {e}"));
+            assert!(!found.is_empty(), "{d}: no cities for {city}");
+            pause().await;
+            let roots = c.root_categories(d).await.unwrap_or_else(|e| panic!("{d} categories: {e}"));
+            assert!(roots.len() >= 5 && roots.iter().all(|r| r.depth == 1), "{d}: {} roots", roots.len());
+            pause().await;
+            let base = Query { domain: d.into(), query: "iphone".into(), ..Default::default() };
+            // price ranges that make sense in each local currency
+            let (lo, hi) = match d {
+                "olx.uz" => (1_000_000.0, 20_000_000.0),
+                "olx.kz" => (30_000.0, 600_000.0),
+                "olx.ua" => (1_000.0, 30_000.0),
+                _ => (100.0, 1000.0),
+            };
+            let priced = c.search(&Query { min_price: Some(lo), max_price: Some(hi), ..base.clone() }, 0, 30).await.unwrap_or_else(|e| panic!("{d} price: {e}"));
+            assert!(!priced.is_empty(), "{d}: no priced results");
+            assert!(priced.iter().filter_map(|l| l.price_local).all(|p| (lo..=hi).contains(&p)), "{d}: price filter ignored");
+            pause().await;
+            let new = c.search(&Query { states: vec!["new".into()], ..base.clone() }, 0, 30).await.unwrap_or_else(|e| panic!("{d} state: {e}"));
+            assert!(new.iter().filter_map(|l| l.state.as_deref()).all(|s| s == "new"), "{d}: state filter ignored");
+            pause().await;
+            // seller type: every returned ad must match, whenever the market returns any
+            let biz = c.search(&Query { seller: Some("business".into()), ..base.clone() }, 0, 30).await.unwrap_or_else(|e| panic!("{d} seller: {e}"));
+            assert!(biz.iter().filter_map(|l| l.business).all(|b| b), "{d}: seller_type=business ignored");
+            pause().await;
+            let private = c.search(&Query { seller: Some("private".into()), ..base.clone() }, 0, 30).await.unwrap_or_else(|e| panic!("{d} seller: {e}"));
+            assert!(!private.is_empty() && private.iter().filter_map(|l| l.business).all(|b| !b), "{d}: seller_type=private ignored");
+            pause().await;
+            // city + radius must be accepted and return results
+            let near = c.search(&Query { city_id: Some(found[0].id), distance: Some(30), ..base.clone() }, 0, 30).await.unwrap_or_else(|e| panic!("{d} radius: {e}"));
+            assert!(!near.is_empty(), "{d}: city+radius returned nothing");
+            pause().await;
+            let region = found[0].region_id.map(|r| Query { region_id: Some(r), ..base.clone() });
+            if let Some(q) = region {
+                let r = c.search(&q, 0, 30).await.unwrap_or_else(|e| panic!("{d} region: {e}"));
+                assert!(!r.is_empty(), "{d}: region filter returned nothing");
+            }
+            pause().await;
+            eprintln!("{d}: ok ({} cities, {} root categories)", found.len(), roots.len());
+        }
+    }
+}

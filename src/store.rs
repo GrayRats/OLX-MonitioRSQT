@@ -1,0 +1,594 @@
+//! SQLite store: bots, chat targets, searches, listings (dedup per search), price history.
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use std::path::Path;
+use std::sync::Mutex;
+
+use crate::filters::Filters;
+use crate::olx::{Category, City, Listing};
+
+/// Ordered, append-only list. Never edit an applied migration: add a new file.
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("001_init", include_str!("../migrations/001_init.sql")),
+    ("002_multidomain", include_str!("../migrations/002_multidomain.sql")),
+    ("003_city_municipality", include_str!("../migrations/003_city_municipality.sql")),
+    ("004_listings_view", include_str!("../migrations/004_listings_view.sql")),
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Bot {
+    pub id: i64,
+    pub name: String,
+    pub username: Option<String>,
+    pub enabled: bool,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct Target {
+    pub id: i64,
+    pub bot_id: i64,
+    pub chat_id: i64,
+    pub title: String,
+    pub approved: bool,
+}
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Search {
+    pub id: i64,
+    pub name: String,
+    pub domain: String,
+    pub query: String,
+    pub min_price: Option<f64>,
+    pub max_price: Option<f64>,
+    pub city_id: Option<i64>,
+    pub city_name: Option<String>,
+    pub distance: Option<i64>,
+    pub category_id: Option<i64>,
+    pub sort: String,
+    pub exclude: String,
+    pub interval_s: i64,
+    pub notify_drops: bool,
+    pub active: bool,
+    pub target_id: Option<i64>,
+    pub seeded_at: Option<String>,
+    pub last_run: Option<String>,
+    pub last_error: Option<String>,
+    pub filters: Filters,
+    pub total_listings: i64,
+}
+/// `(listing_id, title, price, currency, url)`
+pub type RecentListing = (i64, String, Option<f64>, Option<String>, String);
+/// A new-listing / price-drop event awaiting delivery.
+#[derive(Debug, Clone)]
+pub struct Pending {
+    pub listing: Listing,
+    pub old_price: Option<f64>, // Some => price drop
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+/// Schema version stored in `PRAGMA user_version` (= number of applied migrations).
+pub fn schema_version(conn: &Connection) -> Result<usize> {
+    Ok(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? as usize)
+}
+
+/// Apply pending migrations, each in its own transaction. Before upgrading an existing
+/// database a consistent backup `<db>.bak-v<N>` (0600) is written, so user data is never at risk.
+pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<()> {
+    let current = schema_version(conn)?;
+    if current > MIGRATIONS.len() {
+        anyhow::bail!("database schema v{current} is newer than this build (v{})", MIGRATIONS.len());
+    }
+    if current == MIGRATIONS.len() {
+        return Ok(());
+    }
+    let has_data: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')", [], |r| r.get(0))?;
+    if let (Some(p), true) = (db_path, has_data) {
+        let bak = format!("{}.bak-v{current}", p.display());
+        if !Path::new(&bak).exists() {
+            conn.execute("VACUUM INTO ?1", [&bak])?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
+    for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(current) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql).map_err(|e| anyhow::anyhow!("migration {name}: {e}"))?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+        tracing::info!("applied migration {name}");
+    }
+    Ok(())
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+const SEARCH_COLS: &str = "id,name,domain,query,min_price,max_price,city_id,city_name,distance,category_id,sort,exclude,interval_s,notify_drops,active,target_id,seeded_at,last_run,last_error,filters,(SELECT COUNT(*) FROM listings l WHERE l.search_id=searches.id)";
+
+fn row_search(r: &rusqlite::Row) -> rusqlite::Result<Search> {
+    Ok(Search {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        domain: r.get(2)?,
+        query: r.get(3)?,
+        min_price: r.get(4)?,
+        max_price: r.get(5)?,
+        city_id: r.get(6)?,
+        city_name: r.get(7)?,
+        distance: r.get(8)?,
+        category_id: r.get(9)?,
+        sort: r.get(10)?,
+        exclude: r.get(11)?,
+        interval_s: r.get(12)?,
+        notify_drops: r.get::<_, i64>(13)? != 0,
+        active: r.get::<_, i64>(14)? != 0,
+        target_id: r.get(15)?,
+        seeded_at: r.get(16)?,
+        last_run: r.get(17)?,
+        last_error: r.get(18)?,
+        filters: serde_json::from_str(&r.get::<_, String>(19)?).unwrap_or_default(),
+        total_listings: r.get(20)?,
+    })
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let existed = path.exists();
+        if !existed {
+            // create with 0600 before sqlite touches it (tokens are stored inside)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+            }
+        }
+        let mut conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        migrate(&mut conn, Some(path))?;
+        Self::init(conn)
+    }
+    pub fn memory() -> Result<Self> {
+        let mut conn = Connection::open_in_memory()?;
+        migrate(&mut conn, None)?;
+        Self::init(conn)
+    }
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+    pub(crate) fn c(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // ---- bots ----
+    pub fn upsert_bot(&self, id: i64, name: &str, username: Option<&str>, token: &str) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO bots(id,name,username,token) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET name=?2, username=?3, token=?4",
+            params![id, name, username, token],
+        )?;
+        Ok(())
+    }
+    pub fn bots(&self) -> Result<Vec<Bot>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT id,name,username,enabled FROM bots ORDER BY id")?;
+        let v = s
+            .query_map([], |r| Ok(Bot { id: r.get(0)?, name: r.get(1)?, username: r.get(2)?, enabled: r.get::<_, i64>(3)? != 0 }))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+    pub fn bot_token(&self, id: i64) -> Result<Option<String>> {
+        Ok(self.c().query_row("SELECT token FROM bots WHERE id=?1", [id], |r| r.get(0)).optional()?)
+    }
+    pub fn enabled_bots(&self) -> Result<Vec<(i64, String)>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT id,token FROM bots WHERE enabled=1")?;
+        let v = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+    pub fn set_bot_enabled(&self, id: i64, on: bool) -> Result<()> {
+        self.c().execute("UPDATE bots SET enabled=?2 WHERE id=?1", params![id, on as i64])?;
+        Ok(())
+    }
+    pub fn delete_bot(&self, id: i64) -> Result<()> {
+        self.c().execute("DELETE FROM bots WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    // ---- targets (chats) ----
+    pub fn add_target(&self, bot_id: i64, chat_id: i64, title: &str, approved: bool) -> Result<i64> {
+        let c = self.c();
+        c.execute(
+            "INSERT INTO targets(bot_id,chat_id,title,approved) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(bot_id,chat_id) DO UPDATE SET title=CASE WHEN ?3<>'' THEN ?3 ELSE title END,
+               approved=MAX(approved,?4)",
+            params![bot_id, chat_id, title, approved as i64],
+        )?;
+        Ok(c.query_row("SELECT id FROM targets WHERE bot_id=?1 AND chat_id=?2", params![bot_id, chat_id], |r| r.get(0))?)
+    }
+    pub fn targets(&self) -> Result<Vec<Target>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT id,bot_id,chat_id,title,approved FROM targets ORDER BY id")?;
+        let v = s
+            .query_map([], |r| {
+                Ok(Target { id: r.get(0)?, bot_id: r.get(1)?, chat_id: r.get(2)?, title: r.get(3)?, approved: r.get::<_, i64>(4)? != 0 })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+    pub fn target(&self, bot_id: i64, chat_id: i64) -> Result<Option<Target>> {
+        Ok(self.targets()?.into_iter().find(|t| t.bot_id == bot_id && t.chat_id == chat_id))
+    }
+    pub fn target_by_id(&self, id: i64) -> Result<Option<Target>> {
+        Ok(self.targets()?.into_iter().find(|t| t.id == id))
+    }
+    pub fn approve_target(&self, id: i64, ok: bool) -> Result<()> {
+        self.c().execute("UPDATE targets SET approved=?2 WHERE id=?1", params![id, ok as i64])?;
+        Ok(())
+    }
+    pub fn delete_target(&self, id: i64) -> Result<()> {
+        self.c().execute("DELETE FROM targets WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    // ---- searches ----
+    pub fn add_search(&self, s: &Search) -> Result<i64> {
+        let c = self.c();
+        c.execute(
+            "INSERT INTO searches(name,domain,query,min_price,max_price,city_id,city_name,distance,category_id,sort,exclude,interval_s,notify_drops,active,target_id,filters)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            params![s.name, s.domain, s.query, s.min_price, s.max_price, s.city_id, s.city_name, s.distance, s.category_id, s.sort, s.exclude, s.interval_s.max(60), s.notify_drops as i64, s.active as i64, s.target_id, serde_json::to_string(&s.filters)?],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+    /// Changing what is fetched (query/filters) resets seeding so stale results never spam the chat;
+    /// cosmetic edits (name, interval, recipient) keep history.
+    pub fn update_search(&self, s: &Search) -> Result<()> {
+        let reset = match self.search(s.id)? {
+            Some(o) => {
+                (o.domain.as_str(), o.query.as_str(), o.min_price, o.max_price, o.city_id, o.distance, o.category_id, o.exclude.as_str(), &o.filters)
+                    != (s.domain.as_str(), s.query.as_str(), s.min_price, s.max_price, s.city_id, s.distance, s.category_id, s.exclude.as_str(), &s.filters)
+            }
+            None => true,
+        };
+        self.c().execute(
+            "UPDATE searches SET name=?2,domain=?3,query=?4,min_price=?5,max_price=?6,city_id=?7,city_name=?8,distance=?9,category_id=?10,sort=?11,exclude=?12,interval_s=?13,notify_drops=?14,target_id=?15,filters=?16,
+               last_error=NULL WHERE id=?1",
+            params![s.id, s.name, s.domain, s.query, s.min_price, s.max_price, s.city_id, s.city_name, s.distance, s.category_id, s.sort, s.exclude, s.interval_s.max(60), s.notify_drops as i64, s.target_id, serde_json::to_string(&s.filters)?],
+        )?;
+        if reset {
+            self.c().execute("UPDATE searches SET seeded_at=NULL WHERE id=?1", [s.id])?;
+            self.c().execute("DELETE FROM listings WHERE search_id=?1", [s.id])?;
+        }
+        Ok(())
+    }
+    pub fn searches(&self) -> Result<Vec<Search>> {
+        let c = self.c();
+        let mut st = c.prepare(&format!("SELECT {SEARCH_COLS} FROM searches ORDER BY id"))?;
+        let v = st.query_map([], row_search)?.collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+    pub fn search(&self, id: i64) -> Result<Option<Search>> {
+        Ok(self.c().query_row(&format!("SELECT {SEARCH_COLS} FROM searches WHERE id=?1"), [id], row_search).optional()?)
+    }
+    pub fn set_search_active(&self, id: i64, on: bool) -> Result<()> {
+        self.c().execute("UPDATE searches SET active=?2 WHERE id=?1", params![id, on as i64])?;
+        Ok(())
+    }
+    pub fn delete_search(&self, id: i64) -> Result<()> {
+        self.c().execute("DELETE FROM searches WHERE id=?1", [id])?;
+        Ok(())
+    }
+    pub fn mark_run(&self, id: i64, error: Option<&str>) -> Result<()> {
+        self.c().execute("UPDATE searches SET last_run=?2, last_error=?3 WHERE id=?1", params![id, now(), error])?;
+        Ok(())
+    }
+
+    // ---- reference data (per-domain caches) ----
+    pub fn save_cities(&self, domain: &str, cities: &[City]) -> Result<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        for x in cities {
+            tx.execute(
+                "INSERT INTO cities(domain,id,name,region_id,region,lat,lon,municipality) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(domain,id) DO UPDATE SET name=?3,region_id=?4,region=?5,lat=?6,lon=?7,municipality=?8",
+                params![domain, x.id, x.name, x.region_id, x.region, x.lat, x.lon, x.municipality],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn find_cities(&self, domain: &str, text: &str, limit: i64) -> Result<Vec<City>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT id,name,region_id,region,lat,lon,municipality FROM cities WHERE domain=?1 AND name LIKE ?2 ESCAPE '\\' COLLATE NOCASE ORDER BY name LIMIT ?3")?;
+        let like = format!("{}%", text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let v = s
+            .query_map(params![domain, like, limit], |r| Ok(City { id: r.get(0)?, name: r.get(1)?, region_id: r.get(2)?, region: r.get(3)?, lat: r.get(4)?, lon: r.get(5)?, municipality: r.get(6)? }))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+    pub fn city_known(&self, domain: &str, id: i64) -> Result<bool> {
+        Ok(self.c().query_row("SELECT EXISTS(SELECT 1 FROM cities WHERE domain=?1 AND id=?2)", params![domain, id], |r| r.get(0))?)
+    }
+    /// A city id already referenced by a saved search of this domain (e.g. from before the cache existed).
+    pub fn city_in_use(&self, domain: &str, id: i64) -> Result<bool> {
+        Ok(self.c().query_row("SELECT EXISTS(SELECT 1 FROM searches WHERE domain=?1 AND city_id=?2)", params![domain, id], |r| r.get(0))?)
+    }
+    pub fn replace_categories(&self, domain: &str, cats: &[Category]) -> Result<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM categories WHERE domain=?1", [domain])?;
+        for x in cats {
+            tx.execute("INSERT INTO categories(domain,id,parent_id,name,path,depth) VALUES(?1,?2,?3,?4,?5,?6)", params![domain, x.id, x.parent_id, x.name, x.path, x.depth])?;
+        }
+        tx.execute("INSERT INTO refs_meta(domain,kind,updated_at) VALUES(?1,'categories',?2) ON CONFLICT(domain,kind) DO UPDATE SET updated_at=?2", params![domain, now()])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn categories(&self, domain: &str, name_like: Option<&str>) -> Result<Vec<Category>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT id,parent_id,name,path,depth FROM categories WHERE domain=?1 AND (?2 IS NULL OR name LIKE '%'||?2||'%' COLLATE NOCASE) ORDER BY path")?;
+        let v = s
+            .query_map(params![domain, name_like], |r| Ok(Category { id: r.get(0)?, parent_id: r.get(1)?, name: r.get(2)?, path: r.get(3)?, depth: r.get(4)? }))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+    pub fn category_known(&self, domain: &str, id: i64) -> Result<bool> {
+        Ok(self.c().query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE domain=?1 AND id=?2)", params![domain, id], |r| r.get(0))?)
+    }
+    pub fn categories_loaded(&self, domain: &str) -> Result<bool> {
+        Ok(self.c().query_row("SELECT EXISTS(SELECT 1 FROM refs_meta WHERE domain=?1 AND kind='categories')", [domain], |r| r.get(0))?)
+    }
+
+    // ---- listings ----
+    /// First run: remember everything silently.
+    pub fn seed(&self, search_id: i64, items: &[Listing]) -> Result<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        for l in items {
+            insert_listing(&tx, search_id, l, true)?;
+        }
+        tx.execute("UPDATE searches SET seeded_at=?2 WHERE id=?1", params![search_id, now()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Diff against stored state. New items (by id, never by position) are inserted with
+    /// notified=0 and returned together with already-stored-but-unsent ones (retry after failure).
+    /// An item counts as new only if it was created after seeding, so old ads that merely
+    /// bubbled up after a refresh do not trigger alerts.
+    pub fn diff(&self, search: &Search, items: &[Listing]) -> Result<Vec<Pending>> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let seeded = search.seeded_at.clone().unwrap_or_default();
+        let mut pending = vec![];
+        for l in items {
+            let existing: Option<(Option<f64>, i64)> = tx
+                .query_row(
+                    "SELECT price,notified FROM listings WHERE search_id=?1 AND listing_id=?2",
+                    params![search.id, l.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match existing {
+                None => {
+                    let fresh = l.created.as_deref().map(|c| is_after(c, &seeded)).unwrap_or(true);
+                    insert_listing(&tx, search.id, l, !fresh)?;
+                    if fresh {
+                        pending.push(Pending { listing: l.clone(), old_price: None });
+                    }
+                }
+                Some((old, notified)) => {
+                    tx.execute("UPDATE listings SET last_seen=?3 WHERE search_id=?1 AND listing_id=?2", params![search.id, l.id, now()])?;
+                    if notified == 0 {
+                        pending.push(Pending { listing: l.clone(), old_price: None });
+                    } else if let (Some(o), Some(n)) = (old, l.price) {
+                        if n < o && search.notify_drops {
+                            // persisted by mark_delivered() only after Telegram accepted it
+                            pending.push(Pending { listing: l.clone(), old_price: Some(o) });
+                        } else if n != o {
+                            tx.execute("UPDATE listings SET price=?3 WHERE search_id=?1 AND listing_id=?2", params![search.id, l.id, n])?;
+                            tx.execute("INSERT INTO price_history VALUES(?1,?2,?3,?4)", params![search.id, l.id, n, now()])?;
+                        }
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(pending)
+    }
+
+    /// Only call after Telegram accepted the message.
+    pub fn mark_notified(&self, search_id: i64, listing_id: i64) -> Result<()> {
+        self.c().execute("UPDATE listings SET notified=1 WHERE search_id=?1 AND listing_id=?2", params![search_id, listing_id])?;
+        Ok(())
+    }
+
+    /// Record a delivered alert; for a price drop also stores the new price.
+    pub fn mark_delivered(&self, search_id: i64, p: &Pending) -> Result<()> {
+        self.mark_notified(search_id, p.listing.id)?;
+        if p.old_price.is_some() {
+            let c = self.c();
+            c.execute("UPDATE listings SET price=?3 WHERE search_id=?1 AND listing_id=?2", params![search_id, p.listing.id, p.listing.price])?;
+            c.execute("INSERT INTO price_history VALUES(?1,?2,?3,?4)", params![search_id, p.listing.id, p.listing.price, now()])?;
+        }
+        Ok(())
+    }
+
+    pub fn recent_listings(&self, search_id: i64, n: i64) -> Result<Vec<RecentListing>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT listing_id,title,price,currency,url FROM listings WHERE search_id=?1 ORDER BY first_seen DESC, listing_id DESC LIMIT ?2")?;
+        let v = s
+            .query_map(params![search_id, n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+}
+
+fn is_after(created: &str, seeded: &str) -> bool {
+    match (chrono::DateTime::parse_from_rfc3339(created), chrono::DateTime::parse_from_rfc3339(seeded)) {
+        (Ok(a), Ok(b)) => a >= b,
+        _ => true,
+    }
+}
+
+fn insert_listing(tx: &rusqlite::Transaction, search_id: i64, l: &Listing, notified: bool) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO listings(search_id,listing_id,title,url,price,currency,city,created,first_seen,notified,
+           domain,state,exchange,business,seller,description,photo,last_seen,price_local,photos)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT domain FROM searches WHERE id=?1),?11,?12,?13,?14,?15,?16,?9,?17,?18)",
+        params![search_id, l.id, l.title, l.url, l.price, l.currency, l.city, l.created, now(), notified as i64,
+                l.state, l.exchange, l.business, l.seller, l.description, l.photo, l.price_local, serde_json::to_string(&l.photos)?],
+    )?;
+    tx.execute("INSERT INTO price_history VALUES(?1,?2,?3,?4)", params![search_id, l.id, l.price, now()])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn l(id: i64, price: f64, created: &str) -> Listing {
+        Listing { id, title: format!("t{id}"), url: "u".into(), price: Some(price), currency: Some("PLN".into()), city: None, created: Some(created.into()), photo: None, promoted: false, ..Default::default() }
+    }
+    fn mk(st: &Store, name: &str) -> Search {
+        let id = st.add_search(&Search { name: name.into(), domain: "olx.pl".into(), query: "q".into(), sort: "newest".into(), interval_s: 300, notify_drops: true, active: true, ..Default::default() }).unwrap();
+        st.search(id).unwrap().unwrap()
+    }
+
+    #[test]
+    fn first_run_is_silent_then_new_by_id() {
+        let st = Store::memory().unwrap();
+        let s = mk(&st, "a");
+        st.seed(s.id, &[l(1, 10.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        let s = st.search(s.id).unwrap().unwrap();
+        assert!(s.seeded_at.is_some());
+        // same item again: nothing
+        assert!(st.diff(&s, &[l(1, 10.0, "2020-01-01T00:00:00+00:00")]).unwrap().is_empty());
+        // old ad that surfaces after refresh (created before seeding): silent
+        assert!(st.diff(&s, &[l(2, 5.0, "2020-01-02T00:00:00+00:00")]).unwrap().is_empty());
+        // truly new (created after seeding), regardless of position in list
+        let p = st.diff(&s, &[l(1, 10.0, "2020-01-01T00:00:00+00:00"), l(3, 7.0, "2999-01-01T00:00:00+00:00")]).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].listing.id, 3);
+    }
+
+    #[test]
+    fn unsent_is_retried_and_dedup_is_per_search() {
+        let st = Store::memory().unwrap();
+        let (a, b) = (mk(&st, "a"), mk(&st, "b"));
+        st.seed(a.id, &[]).unwrap();
+        st.seed(b.id, &[]).unwrap();
+        let (a, b) = (st.search(a.id).unwrap().unwrap(), st.search(b.id).unwrap().unwrap());
+        let it = l(9, 1.0, "2999-01-01T00:00:00+00:00");
+        assert_eq!(st.diff(&a, std::slice::from_ref(&it)).unwrap().len(), 1);
+        // not marked notified (send failed) -> returned again
+        assert_eq!(st.diff(&a, std::slice::from_ref(&it)).unwrap().len(), 1);
+        st.mark_notified(a.id, 9).unwrap();
+        assert!(st.diff(&a, std::slice::from_ref(&it)).unwrap().is_empty());
+        // search b has its own state for the same listing id
+        assert_eq!(st.diff(&b, &[it]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn price_drop_detected() {
+        let st = Store::memory().unwrap();
+        let s = mk(&st, "a");
+        st.seed(s.id, &[l(1, 100.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        let s = st.search(s.id).unwrap().unwrap();
+        let p = st.diff(&s, &[l(1, 80.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].old_price, Some(100.0));
+        // delivery failed -> the drop is reported again
+        assert_eq!(st.diff(&s, &[l(1, 80.0, "2020-01-01T00:00:00+00:00")]).unwrap().len(), 1);
+        st.mark_delivered(s.id, &p[0]).unwrap();
+        assert!(st.diff(&s, &[l(1, 80.0, "2020-01-01T00:00:00+00:00")]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cosmetic_edit_keeps_history_filter_edit_resets() {
+        let st = Store::memory().unwrap();
+        let s = mk(&st, "a");
+        st.seed(s.id, &[l(1, 1.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        let mut s = st.search(s.id).unwrap().unwrap();
+        s.name = "renamed".into();
+        st.update_search(&s).unwrap();
+        let s2 = st.search(s.id).unwrap().unwrap();
+        assert!(s2.seeded_at.is_some() && s2.total_listings == 1);
+        s.max_price = Some(5.0);
+        st.update_search(&s).unwrap();
+        let s3 = st.search(s.id).unwrap().unwrap();
+        assert!(s3.seeded_at.is_none() && s3.total_listings == 0);
+    }
+
+    #[test]
+    fn v01_database_migrates_without_data_loss_and_backs_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            // exactly what v0.1 created: schema 001, user_version 0
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(include_str!("../migrations/001_init.sql")).unwrap();
+            c.execute_batch(
+                "INSERT INTO bots(id,name,token) VALUES(1,'b','1:T');
+                 INSERT INTO targets(bot_id,chat_id,approved) VALUES(1,42,1);
+                 INSERT INTO searches(name,domain,query,target_id,seeded_at) VALUES('s','olx.pl','rower',1,'2020-01-01T00:00:00+00:00');
+                 INSERT INTO listings(search_id,listing_id,title,url,price,first_seen,notified) VALUES(1,77,'t','u',10,'2020-01-01T00:00:00+00:00',1);
+                 INSERT INTO price_history VALUES(1,77,10,'2020-01-01T00:00:00+00:00');",
+            )
+            .unwrap();
+            assert_eq!(schema_version(&c).unwrap(), 0);
+        }
+        let st = Store::open(&path).unwrap();
+        let s = st.search(1).unwrap().unwrap();
+        assert_eq!((s.query.as_str(), s.total_listings), ("rower", 1));
+        assert_eq!(s.filters, Filters::default());
+        assert_eq!(st.bot_token(1).unwrap().as_deref(), Some("1:T"));
+        assert_eq!(st.recent_listings(1, 5).unwrap()[0].0, 77);
+        {
+            let c = st.c();
+            assert_eq!(schema_version(&c).unwrap(), MIGRATIONS.len());
+            // listing got its domain backfilled from the search
+            let d: String = c.query_row("SELECT domain FROM listings WHERE listing_id=77", [], |r| r.get(0)).unwrap();
+            assert_eq!(d, "olx.pl");
+        }
+        drop(st);
+        let bak = dir.path().join("old.db.bak-v0");
+        assert!(bak.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // reopening is a no-op; a newer database is refused instead of corrupted
+        Store::open(&path).unwrap();
+        let mut c = Connection::open(&path).unwrap();
+        c.pragma_update(None, "user_version", 99i64).unwrap();
+        assert!(migrate(&mut c, Some(&path)).is_err());
+    }
+
+    #[test]
+    fn reference_ids_are_scoped_per_domain() {
+        let st = Store::memory().unwrap();
+        let c = City { id: 5, name: "Krak\u{f3}w".into(), region_id: Some(4), region: Some("M".into()), lat: None, lon: None, municipality: None };
+        st.save_cities("olx.pl", std::slice::from_ref(&c)).unwrap();
+        assert!(st.city_known("olx.pl", 5).unwrap());
+        assert!(!st.city_known("olx.kz", 5).unwrap(), "same id on another market is a different (unknown) city");
+        assert_eq!(st.find_cities("olx.pl", "krak", 10).unwrap().len(), 1);
+        assert!(st.find_cities("olx.kz", "krak", 10).unwrap().is_empty());
+        let cat = Category { id: 37, parent_id: None, name: "Electronics".into(), path: "/e".into(), depth: 1 };
+        st.replace_categories("olx.kz", &[cat]).unwrap();
+        assert!(st.category_known("olx.kz", 37).unwrap() && !st.category_known("olx.pl", 37).unwrap());
+        assert!(st.categories_loaded("olx.kz").unwrap() && !st.categories_loaded("olx.pl").unwrap());
+        assert_eq!(st.categories("olx.kz", Some("electr")).unwrap().len(), 1);
+    }
+}
