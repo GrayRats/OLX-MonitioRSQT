@@ -9,3 +9,5 @@ pub mod store;
 pub mod telegram;
 #[cfg(feature = "gui")]
 pub mod gui;
+#[cfg(feature = "gui")]
+pub mod gui_table;

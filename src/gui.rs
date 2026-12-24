@@ -20,6 +20,11 @@ impl Default for Backend {
     }
 }
 
+/// Shared engine for QML objects that are created by the QML engine itself (models).
+pub(crate) fn core() -> Arc<Core> {
+    CORE.get().expect("core initialised in gui::run").clone()
+}
+
 fn rt() -> &'static Runtime {
     RT.get().expect("runtime initialised in gui::run")
 }
@@ -49,6 +54,18 @@ impl Backend {
                 }
             }
         });
+    }
+
+    /// Persistent UI settings (table widths, columns…). Empty string when unset.
+    #[qslot]
+    fn get_setting(&self, key: String) -> String {
+        self.core.store.get_setting(&key).ok().flatten().unwrap_or_default()
+    }
+    #[qslot]
+    fn set_setting(&self, key: String, value: String) {
+        if let Err(e) = self.core.store.set_setting(&key, &value) {
+            tracing::warn!("set_setting {key}: {e}");
+        }
     }
 
     #[qslot]
@@ -199,5 +216,5 @@ pub fn run(core: Arc<Core>) {
     }
     let _ = RT.set(runtime);
     let _ = CORE.set(core);
-    QApp::new().register::<Backend>().load_qml(include_bytes!("Main.qml")).run();
+    QApp::new().register::<Backend>().register::<crate::gui_table::ListingsModel>().load_qml(include_bytes!("Main.qml")).run();
 }

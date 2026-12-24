@@ -633,4 +633,16 @@ mod tests {
         assert_eq!(strip_html("a&nbsp;b <br />x &amp; y<p>z</p>"), "a b\nx & y\nz");
         assert_eq!(group_thousands(1234567), "1\u{a0}234\u{a0}567");
     }
+
+    #[test]
+    fn formatting_helpers_edge_cases() {
+        assert_eq!(fmt_price(None, None), "—");
+        assert_eq!(fmt_price(Some(1234.5), Some("PLN")), "1234.50 PLN");
+        assert_eq!(fmt_price(Some(0.0), Some("EUR")), "0 EUR");
+        assert_eq!(state_label(Some("damaged")), "Повреждённый");
+        assert_eq!(state_label(None), "—");
+        assert_eq!(fmt_date(None), "—");
+        assert_eq!(fmt_date(Some("garbage")), "—");
+        assert_eq!(strip_html(""), "");
+    }
 }

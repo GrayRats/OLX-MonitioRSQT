@@ -1,0 +1,317 @@
+//! Rust-side table model for the "Найденные объявления" tab (Qt Bridge `QTableModel`).
+//! Sorting, filtering and statistics are done in SQL/Rust; QML only draws the cells.
+use crate::listings::{self, CellData, ListingFilter, Stats};
+use qtbridge::QModelItem;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+/// One table cell. Field names become the QML role names of the delegate.
+#[derive(Debug, Clone, Default, QModelItem)]
+pub struct Cell {
+    pub display: String,
+    pub tooltip: String,
+    pub tone: String,
+    pub key: String,
+}
+
+impl From<CellData> for Cell {
+    fn from(c: CellData) -> Self {
+        Cell { display: c.display, tooltip: c.tooltip, tone: c.tone, key: c.key }
+    }
+}
+
+const SETTING_COLUMNS: &str = "table.columns";
+const SETTING_SORT: &str = "table.sort";
+
+fn default_columns() -> Vec<String> {
+    listings::COLUMNS.iter().map(|c| c.0.to_string()).collect()
+}
+
+/// Keep only known keys, drop duplicates, never end up with zero columns.
+pub fn sanitize_columns(keys: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let out: Vec<String> = keys.into_iter().filter(|k| listings::COLUMNS.iter().any(|c| c.0 == k) && seen.insert(k.clone())).collect();
+    if out.is_empty() { default_columns() } else { out }
+}
+
+/// Text columns sort ascending first, numeric/date columns descending first.
+fn default_desc(key: &str) -> bool {
+    !matches!(key, "title" | "description" | "city" | "source" | "state" | "verdict" | "risks")
+}
+
+fn signature(rows: &[Vec<Cell>], columns: &[String]) -> u64 {
+    let mut h = DefaultHasher::new();
+    columns.hash(&mut h);
+    for r in rows {
+        for c in r {
+            c.display.hash(&mut h);
+            c.tooltip.hash(&mut h);
+            c.tone.hash(&mut h);
+            c.key.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+#[qtbridge::qobject(Base = QTableModel)]
+pub mod listings_model {
+    use super::*;
+    use crate::core::Core;
+    use qtbridge::{QTableModel, QTableModelBase};
+    use std::sync::Arc;
+
+    pub struct ListingsModel {
+        core: Arc<Core>,
+        columns: Vec<String>,
+        rows: Vec<Vec<Cell>>,
+        pending: Option<Vec<Vec<Cell>>>,
+        filter: ListingFilter,
+        stats: Stats,
+        signature: u64,
+        sort_key: String,
+        sort_desc: bool,
+    }
+
+    impl Default for ListingsModel {
+        fn default() -> Self {
+            let core = crate::gui::core();
+            let columns = core
+                .store
+                .get_setting(SETTING_COLUMNS)
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                .map(sanitize_columns)
+                .unwrap_or_else(default_columns);
+            let (sort_key, sort_desc) = core
+                .store
+                .get_setting(SETTING_SORT)
+                .ok()
+                .flatten()
+                .and_then(|s| s.split_once(':').map(|(k, d)| (k.to_string(), d == "desc")))
+                .unwrap_or_else(|| ("date".into(), true));
+            let mut m = Self {
+                core,
+                columns,
+                rows: vec![],
+                pending: None,
+                filter: ListingFilter::default(),
+                stats: Stats::default(),
+                signature: 0,
+                sort_key,
+                sort_desc,
+            };
+            m.run_query(true);
+            m
+        }
+    }
+
+    impl QTableModel for ListingsModel {
+        type Item = Cell;
+
+        fn row_count(&self) -> usize {
+            self.rows.len()
+        }
+        fn column_count(&self) -> usize {
+            self.columns.len()
+        }
+        fn get(&self, index: (usize, usize)) -> Option<&Cell> {
+            self.rows.get(index.0)?.get(index.1)
+        }
+        fn reset_unnotified(&mut self) {
+            if let Some(p) = self.pending.take() {
+                self.rows = p;
+            }
+        }
+    }
+
+    impl ListingsModel {
+        qproperty!("total", Read = get_total, Notify = stats_changed);
+        qproperty!("analyzed", Read = get_analyzed, Notify = stats_changed);
+        qproperty!("shortlist", Read = get_shortlist, Notify = stats_changed);
+        qproperty!("high_risk", Read = get_high_risk, Notify = stats_changed);
+        qproperty!("columns_json", Read = get_columns_json, Notify = columns_changed);
+        qproperty!("sort_key", Read = get_sort_key, Notify = sort_changed);
+        qproperty!("sort_desc", Read = get_sort_desc, Notify = sort_changed);
+
+        pub fn get_total(&self) -> i32 {
+            self.stats.total as i32
+        }
+        pub fn get_analyzed(&self) -> i32 {
+            self.stats.analyzed as i32
+        }
+        pub fn get_shortlist(&self) -> i32 {
+            self.stats.shortlist as i32
+        }
+        pub fn get_high_risk(&self) -> i32 {
+            self.stats.high_cost_risk as i32
+        }
+        pub fn get_sort_key(&self) -> String {
+            self.sort_key.clone()
+        }
+        pub fn get_sort_desc(&self) -> bool {
+            self.sort_desc
+        }
+        pub fn get_columns_json(&self) -> String {
+            let v: Vec<_> = self.columns.iter().map(|k| serde_json::json!({"key": k, "label": listings::column_label(k)})).collect();
+            serde_json::Value::Array(v).to_string()
+        }
+
+        #[qsignal]
+        pub fn stats_changed(&mut self);
+        #[qsignal]
+        pub fn columns_changed(&mut self);
+        #[qsignal]
+        pub fn sort_changed(&mut self);
+
+        /// Re-read the database; the view is only reset when something visible changed
+        /// (so a background poll does not wipe the user's selection).
+        fn run_query(&mut self, force: bool) {
+            self.filter.sort = self.sort_key.clone();
+            self.filter.desc = self.sort_desc;
+            let (rows, stats) = match self.core.store.query_listings(&self.filter) {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::warn!("listings query: {e}");
+                    return;
+                }
+            };
+            let cells: Vec<Vec<Cell>> = rows.iter().map(|r| self.columns.iter().map(|c| Cell::from(listings::cell(r, c))).collect()).collect();
+            let sig = signature(&cells, &self.columns);
+            let stats_same = stats == self.stats;
+            self.stats = stats;
+            if !stats_same {
+                self.stats_changed();
+            }
+            if !force && sig == self.signature {
+                return;
+            }
+            self.signature = sig;
+            self.pending = Some(cells);
+            self.reset();
+        }
+
+        #[qslot]
+        pub fn refresh(&mut self) {
+            self.run_query(false);
+        }
+
+        /// `ListingFilter` as JSON from the quick-filter bar.
+        #[qslot]
+        pub fn apply_filter(&mut self, json: String) {
+            match serde_json::from_str::<ListingFilter>(&json) {
+                Ok(f) => {
+                    self.filter = f;
+                    self.run_query(true);
+                }
+                Err(e) => tracing::warn!("bad filter json: {e}"),
+            }
+        }
+
+        /// Click on a header: same column toggles direction, another one starts with its natural direction.
+        #[qslot]
+        pub fn set_sort(&mut self, key: String) {
+            if key == self.sort_key {
+                self.sort_desc = !self.sort_desc;
+            } else {
+                self.sort_desc = default_desc(&key);
+                self.sort_key = key;
+            }
+            let _ = self.core.store.set_setting(SETTING_SORT, &format!("{}:{}", self.sort_key, if self.sort_desc { "desc" } else { "asc" }));
+            self.sort_changed();
+            self.run_query(true);
+        }
+
+        /// `[{key,label,visible}]`: visible columns in their order, then the hidden ones.
+        #[qslot]
+        pub fn all_columns(&self) -> String {
+            let mut v: Vec<serde_json::Value> = self.columns.iter().map(|k| serde_json::json!({"key": k, "label": listings::column_label(k), "visible": true})).collect();
+            for (k, label) in listings::COLUMNS {
+                if !self.columns.iter().any(|c| c == k) {
+                    v.push(serde_json::json!({"key": k, "label": label, "visible": false}));
+                }
+            }
+            serde_json::Value::Array(v).to_string()
+        }
+
+        /// Visible column keys in display order (JSON array of strings).
+        #[qslot]
+        pub fn set_columns(&mut self, json: String) {
+            let Ok(keys) = serde_json::from_str::<Vec<String>>(&json) else { return };
+            self.columns = sanitize_columns(keys);
+            let _ = self.core.store.set_setting(SETTING_COLUMNS, &serde_json::to_string(&self.columns).unwrap_or_default());
+            self.columns_changed();
+            self.run_query(true);
+        }
+
+        #[qslot]
+        pub fn row_key(&self, row: i32) -> String {
+            usize::try_from(row).ok().and_then(|r| self.rows.get(r)).and_then(|r| r.first()).map(|c| c.key.clone()).unwrap_or_default()
+        }
+
+        /// Full details of one listing for the card (JSON), empty string when it is gone.
+        #[qslot]
+        pub fn details(&self, key: String) -> String {
+            let Some((domain, id)) = key.rsplit_once(':').and_then(|(d, i)| Some((d, i.parse::<i64>().ok()?))) else { return String::new() };
+            match self.core.store.listing_details(domain, id) {
+                Ok(Some(d)) => serde_json::to_string(&d).unwrap_or_default(),
+                _ => String::new(),
+            }
+        }
+
+        /// Plain text for the clipboard: one block per selected listing (`keys_json` = JSON array of keys).
+        #[qslot]
+        pub fn copy_text(&self, keys_json: String) -> String {
+            let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
+            let (rows, _) = self.core.store.query_listings(&ListingFilter::default()).unwrap_or_default();
+            keys.iter()
+                .filter_map(|k| rows.iter().find(|r| &r.key() == k))
+                .map(|r| {
+                    let price = listings::fmt_price(r.price, r.currency.as_deref());
+                    let ai = r.ai.as_ref().map(|a| format!("\nAI: {} — {}", a.score, crate::verdict::Verdict::from_score(a.score).label_ru())).unwrap_or_default();
+                    format!("{}\n{} · {} · {}{}\n{}", r.title, price, r.city.clone().unwrap_or_default(), r.domain, ai, r.url)
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+
+        /// URLs of the given listings (JSON array in, JSON array out).
+        #[qslot]
+        pub fn urls(&self, keys_json: String) -> String {
+            let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
+            let (rows, _) = self.core.store.query_listings(&ListingFilter::default()).unwrap_or_default();
+            let urls: Vec<String> = keys.iter().filter_map(|k| rows.iter().find(|r| &r.key() == k)).map(|r| r.url.clone()).collect();
+            serde_json::to_string(&urls).unwrap_or_default()
+        }
+    }
+}
+
+pub use listings_model::ListingsModel;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_are_sanitized() {
+        assert_eq!(sanitize_columns(vec!["price".into(), "nope".into(), "price".into(), "ai".into()]), vec!["price", "ai"]);
+        assert_eq!(sanitize_columns(vec![]).len(), listings::COLUMNS.len());
+        assert_eq!(sanitize_columns(vec!["x".into()]).len(), listings::COLUMNS.len());
+    }
+
+    #[test]
+    fn natural_sort_directions() {
+        assert!(default_desc("date") && default_desc("ai") && default_desc("price"));
+        assert!(!default_desc("title") && !default_desc("city"));
+    }
+
+    #[test]
+    fn signature_changes_with_content_and_columns() {
+        let c = |t: &str| Cell { display: t.into(), ..Default::default() };
+        let cols = vec!["title".to_string()];
+        let a = signature(&[vec![c("a")]], &cols);
+        assert_eq!(a, signature(&[vec![c("a")]], &cols));
+        assert_ne!(a, signature(&[vec![c("b")]], &cols));
+        assert_ne!(a, signature(&[vec![c("a")]], &["price".to_string()]));
+    }
+}
