@@ -300,7 +300,7 @@ pub mod listings_model {
         pub fn details(&self, key: String) -> String {
             let Some((domain, id)) = key.rsplit_once(':').and_then(|(d, i)| Some((d, i.parse::<i64>().ok()?))) else { return String::new() };
             match self.core.store.listing_details(domain, id) {
-                Ok(Some(d)) => serde_json::to_string(&d).unwrap_or_default(),
+                Ok(Some(d)) => card_json(&d, &crate::images::ImageSettings::load(&self.core.store)),
                 _ => String::new(),
             }
         }
@@ -334,6 +334,18 @@ pub mod listings_model {
 
 pub use listings_model::ListingsModel;
 
+/// Card data as JSON. Picture addresses are included only when the user enabled them (`images`), and
+/// only the validated first two; the raw photo list never reaches the interface.
+pub fn card_json(d: &crate::listings::Details, images: &crate::images::ImageSettings) -> String {
+    let (enabled, urls) = crate::images::for_card(images, &d.photos);
+    let mut v = serde_json::to_value(d).unwrap_or_default();
+    v["photos"] = serde_json::json!([]);
+    v["row"]["photo"] = serde_json::Value::Null;
+    v["images"] = serde_json::json!(urls);
+    v["images_enabled"] = serde_json::json!(enabled);
+    v.to_string()
+}
+
 /// `file:///home/u/My%20Files/x` → `/home/u/My Files/x`; a missing extension is added.
 pub fn path_from_url(url: &str, format: crate::export::Format) -> std::path::PathBuf {
     let raw = url.strip_prefix("file://").unwrap_or(url);
@@ -360,6 +372,25 @@ mod tests {
         assert_eq!(sanitize_columns(vec!["price".into(), "nope".into(), "price".into(), "ai".into()]), vec!["price", "ai"]);
         assert_eq!(sanitize_columns(vec![]).len(), listings::COLUMNS.len());
         assert_eq!(sanitize_columns(vec!["x".into()]).len(), listings::COLUMNS.len());
+    }
+
+    #[test]
+    fn card_gets_two_validated_urls_or_none_when_switched_off() {
+        let row = crate::listings::Row { photo: Some("https://a.example.com/small.jpg".into()), ..Default::default() };
+        let d = crate::listings::Details {
+            row,
+            photos: vec!["file:///etc/passwd".into(), "https://a.example.com/1.jpg".into(), "https://a.example.com/2.jpg".into(), "https://a.example.com/3.jpg".into()],
+            history: vec![],
+            description_text: String::new(),
+        };
+        let on: serde_json::Value = serde_json::from_str(&card_json(&d, &crate::images::ImageSettings { card: true, telegram: false })).unwrap();
+        assert_eq!(on["images_enabled"], true);
+        assert_eq!(on["images"], serde_json::json!(["https://a.example.com/1.jpg", "https://a.example.com/2.jpg"]), "IMG 1 and IMG 2, the unsafe one skipped");
+        assert_eq!(on["photos"], serde_json::json!([]), "the raw list is not exposed");
+        assert!(on["row"]["photo"].is_null());
+        let off: serde_json::Value = serde_json::from_str(&card_json(&d, &crate::images::ImageSettings { card: false, telegram: true })).unwrap();
+        assert_eq!((off["images_enabled"].clone(), off["images"].clone()), (serde_json::json!(false), serde_json::json!([])));
+        assert!(!off.to_string().contains("a.example.com"), "switched off: no picture address anywhere in the card data");
     }
 
     #[test]

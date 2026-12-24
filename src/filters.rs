@@ -88,11 +88,11 @@ pub fn merge_unique(pages: Vec<Vec<Listing>>) -> Vec<Listing> {
 /// Local filters: exclude words always, the rest as configured. Unknown values (e.g. exchange not
 /// stated by the ad) are never used to drop a listing unless the filter explicitly asks for them.
 pub fn apply_client(items: Vec<Listing>, f: &Filters, exclude: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<Listing> {
-    let words: Vec<String> = exclude.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect();
+    let words: Vec<String> = exclude.split(',').map(|w| crate::text::fold(w.trim())).filter(|w| !w.is_empty()).collect();
     items
         .into_iter()
         .filter(|l| {
-            let t = l.title.to_lowercase();
+            let t = crate::text::fold(&l.title);
             if words.iter().any(|w| t.contains(w)) {
                 return false;
             }
@@ -146,6 +146,18 @@ mod tests {
         let r = Search { domain: "olx.pl".into(), filters: Filters { region_id: Some(4), ..Default::default() }, ..Default::default() };
         assert_eq!(build_queries(&r).unwrap()[0].region_id, Some(4));
         assert_eq!(merge_unique(vec![vec![l(1, "a"), l(2, "b")], vec![l(2, "b"), l(3, "c")]]).len(), 3);
+    }
+
+    #[test]
+    fn exclude_words_ignore_case_and_diacritics_in_every_market_language() {
+        let now = chrono::Utc::now();
+        let items = vec![l(1, "Rower USZKODZONY rama"), l(2, "Telefon stricată ecranul"), l(3, "Велосипед ёлка"), l(4, "Rower w dobrym stanie"), l(5, "Bicicletă bună")];
+        let kept = |ex: &str| apply_client(items.clone(), &Filters::default(), ex, now).into_iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(kept("uszkodzony"), vec![2, 3, 4, 5]);
+        assert_eq!(kept("STRICATA, defect"), vec![1, 3, 4, 5], "Romanian: «stricata» matches «stricată»");
+        assert_eq!(kept("елка"), vec![1, 2, 4, 5], "Russian ё/е");
+        assert_eq!(kept("bicicleta"), vec![1, 2, 3, 4], "«bicicleta» matches «Bicicletă»");
+        assert_eq!(kept("stanie, bună"), vec![1, 2, 3], "the word «bună» typed with its diacritic matches the same title, both sides are folded");
     }
 
     #[test]

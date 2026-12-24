@@ -36,12 +36,14 @@ ApplicationWindow {
             if (ok && op === "save_search") searchDlg.close()
             if (ok && op === "add_bot") tokenField.text = ""
             if (ok && op === "ai_settings") Qt.callLater(root.aiLoaded)
+            if (ok && op === "image_settings") { root.status = qsTr("Настройки изображений сохранены"); Qt.callLater(root.imagesLoaded) }
             if (ok && op === "notify_settings") { root.status = qsTr("Настройки уведомлений сохранены"); Qt.callLater(root.notifyLoaded) }
         }
     }
     // reference data answers (cities / categories) for the search dialog
     signal aiLoaded()
     signal notifyLoaded()
+    signal imagesLoaded()
     property var tableWidths: ({})
     property string savedWidths: ""
     function toneColor(t) { return t === "good" ? "#3fbf5a" : t === "info" ? "#5aa9ff" : t === "warn" ? "#e0a030" : t === "bad" ? "#ff6b6b" : palette.text }
@@ -816,6 +818,55 @@ ApplicationWindow {
                 }
 
                 GroupBox {
+                    id: imagesBox
+                    title: qsTr("Изображения объявлений")
+                    Layout.fillWidth: true
+                    Layout.margins: 12
+
+                    function load() {
+                        var s = root.appState.images || ({})
+                        imgCardCb.checked = s.card !== false
+                        imgTgCb.checked = s.telegram === true
+                    }
+
+                    Component.onCompleted: load()
+
+                    Connections {
+                        target: root
+                        function onImagesLoaded() {
+                            imagesBox.load()
+                        }
+                    }
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 8
+
+                        CheckBox {
+                            id: imgCardCb
+                            text: qsTr("Показывать изображения в карточке объявления (первое и второе)")
+                        }
+
+                        CheckBox {
+                            id: imgTgCb
+                            text: qsTr("Прикреплять изображения (до двух) к уведомлениям Telegram")
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            opacity: 0.7
+                            text: qsTr("Изображения не скачиваются и не сохраняются на диск: карточка загружает их напрямую по ссылке, а в Telegram отправляется только ссылка (картинку загружает сам Telegram). Если картинка недоступна, карточка и уведомление работают без неё. Настройка не влияет на сбор объявлений.")
+                        }
+
+                        Button {
+                            text: qsTr("Сохранить")
+                            onClicked: Backend.save_image_settings(JSON.stringify({ card: imgCardCb.checked, telegram: imgTgCb.checked }))
+                        }
+                    }
+                }
+
+                GroupBox {
                     title: qsTr("О программе");
                     Layout.fillWidth: true;
                     Layout.margins: 12
@@ -1404,14 +1455,75 @@ ApplicationWindow {
                 spacing: 8
                 visible: card.d !== null
 
-                ListView {
+                ColumnLayout {
+                    id: imageStrip
                     Layout.fillWidth: true
-                    Layout.preferredHeight: card.d && card.d.photos.length > 0 ? 200 : 0
-                    orientation: ListView.Horizontal
-                    spacing: 6
-                    clip: true
-                    model: card.d ? card.d.photos : []
-                    delegate: Image { required property string modelData; source: modelData; height: 200; fillMode: Image.PreserveAspectFit; asynchronous: true }
+                    spacing: 4
+
+                    property var urls: card.d ? card.d.images : []
+                    property bool shown: card.d ? card.d.images_enabled : true
+
+                    Label {
+                        visible: !imageStrip.shown
+                        opacity: 0.6
+                        text: qsTr("Изображения отключены в настройках")
+                    }
+
+                    Label {
+                        visible: imageStrip.shown && imageStrip.urls.length === 0
+                        opacity: 0.6
+                        text: qsTr("В объявлении нет изображений")
+                    }
+
+                    RowLayout {
+                        visible: imageStrip.shown && imageStrip.urls.length > 0
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Repeater {
+                            model: imageStrip.shown ? imageStrip.urls.slice(0, 2) : []
+                            delegate: Frame {
+                                required property string modelData
+                                required property int index
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 1
+                                Layout.preferredHeight: 230
+                                padding: 4
+
+                                Image {
+                                    id: img
+                                    anchors.fill: parent
+                                    source: modelData
+                                    fillMode: Image.PreserveAspectFit
+                                    asynchronous: true
+                                    cache: false
+                                    sourceSize.width: 800
+                                    sourceSize.height: 600
+                                }
+
+                                BusyIndicator {
+                                    anchors.centerIn: parent
+                                    running: img.status === Image.Loading
+                                    visible: running
+                                }
+
+                                Label {
+                                    anchors.centerIn: parent
+                                    visible: img.status === Image.Error || img.status === Image.Null
+                                    opacity: 0.7
+                                    text: qsTr("Изображение недоступно")
+                                }
+
+                                Label {
+                                    anchors.left: parent.left
+                                    anchors.bottom: parent.bottom
+                                    padding: 4
+                                    opacity: 0.8
+                                    text: "IMG " + (index + 1)
+                                }
+                            }
+                        }
+                    }
                 }
                 Label {
                     font.pixelSize: 22

@@ -156,6 +156,13 @@ impl Backend {
         self.spawn_refs("categories", async move { Ok(serde_json::to_string(&c.expand_category(&domain, id.parse()?).await?)?) });
     }
 
+    // ---- images (optional) ----
+    #[qslot]
+    fn save_image_settings(&mut self, json: String) {
+        let r = serde_json::from_str::<crate::images::ImageSettings>(&json).map_err(anyhow::Error::from).and_then(|s| s.save(&self.core.store));
+        self.sync_op("image_settings", r);
+    }
+
     // ---- favourites and notification settings ----
     #[qslot]
     fn toggle_favorite(&mut self, keys_json: String) {

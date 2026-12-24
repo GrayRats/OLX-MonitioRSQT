@@ -221,7 +221,7 @@ impl OlxClient {
         let reg = profile::registry();
         match reg.get(domain) {
             Some(p) => p.endpoint(kind(p), self.base_override.as_deref()),
-            None => bail!("площадка «{domain}» не поддерживается"),
+            None => bail!("{}", profile::domain_error(domain)),
         }
     }
 
@@ -420,6 +420,52 @@ mod live {
             }
             pause().await;
             eprintln!("{d}: ok ({} cities, {} root categories)", found.len(), roots.len());
+        }
+    }
+
+    /// Real listings, real CDN: IMG 1 / IMG 2 of a listing on each of olx.kz, ua, uz, pl and ro are valid, public,
+    /// reachable image URLs. Reachability is checked with HEAD only: no picture is downloaded.
+    /// `OLX_DEMO_DB=/path/demo.db cargo test live_images -- --ignored --nocapture` also writes a demo
+    /// database (those listings plus one with broken pictures) for a screenshot of the card.
+    #[tokio::test]
+    #[ignore]
+    async fn live_images() {
+        let c = OlxClient::new(None, None).unwrap();
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+        let demo = std::env::var("OLX_DEMO_DB").ok().map(|p| crate::store::Store::open(std::path::Path::new(&p)).unwrap());
+        let mut demo_rows: Vec<(String, Vec<Listing>)> = vec![];
+        // each market is searched in its own language
+        for (d, word) in [("olx.kz", "велосипед"), ("olx.ua", "велосипед"), ("olx.uz", "iphone"), ("olx.pl", "rower"), ("olx.ro", "bicicletă")] {
+            let q = Query { domain: d.into(), query: word.into(), ..Default::default() };
+            let items = c.search(&q, 0, 40).await.unwrap_or_else(|e| panic!("{d}: {e}"));
+            let with_two: Vec<&Listing> = items.iter().filter(|l| crate::images::pick(&l.photos).len() == 2).collect();
+            assert!(!with_two.is_empty(), "{d}: no listing with two usable pictures among {}", items.len());
+            let l = with_two[0];
+            eprintln!("[{d}] «{}» · {} · {} {}", l.title.chars().take(60).collect::<String>(), l.city.clone().unwrap_or_default(), l.price.map(|p| p.to_string()).unwrap_or_default(), l.currency.clone().unwrap_or_default());
+            for (i, u) in crate::images::pick(&l.photos).iter().enumerate() {
+                let r = http.head(u).send().await.unwrap_or_else(|e| panic!("{d} IMG {}: {}", i + 1, e.without_url()));
+                let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let len: Option<u64> = r.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+                eprintln!("  IMG {}: {u}\n         → HTTP {} · {ct} · {} bytes", i + 1, r.status().as_u16(), len.map(|n| n.to_string()).unwrap_or("?".into()));
+                assert!(r.status().is_success(), "{d} IMG {} not reachable: {}", i + 1, r.status());
+                assert!(ct.starts_with("image/"), "{d} IMG {}: content-type {ct}", i + 1);
+                assert!(len.is_none_or(|n| n <= 5 * 1024 * 1024), "{d} IMG {}: larger than Telegram's 5 MB limit for URL photos", i + 1);
+            }
+            demo_rows.push((d.into(), vec![l.clone()]));
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        // a listing whose pictures do not exist must still be harmless
+        let broken = Listing { id: 999_000_001, title: "Тест: картинки недоступны".into(), url: "https://www.olx.kz/d/test".into(), price: Some(1000.0), currency: Some("KZT".into()), city: Some("Алматы".into()), created: Some("2999-01-01T00:00:00+05:00".into()),
+            photos: vec!["https://frankfurt.apollo.olxcdn.com/v1/files/does-not-exist-KZ/image;s=800x600".into(), "https://no-such-host.invalid/x.jpg".into()], ..Default::default() };
+        let r = http.head(&broken.photos[0]).send().await.unwrap();
+        eprintln!("[broken] a missing CDN file answers HTTP {} (the card shows «Изображение недоступно»)", r.status().as_u16());
+        assert!(!r.status().is_success());
+        if let Some(st) = demo {
+            for (d, items) in demo_rows.into_iter().chain([("olx.kz".to_string(), vec![broken])]) {
+                let sid = st.add_search(&crate::store::Search { name: format!("demo {d}"), domain: d, query: "iphone".into(), sort: "newest".into(), interval_s: 300, ..Default::default() }).unwrap();
+                st.seed(sid, &items).unwrap();
+            }
+            eprintln!("demo database written");
         }
     }
 }

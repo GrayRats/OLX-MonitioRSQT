@@ -273,10 +273,10 @@ impl Store {
         drop(c);
 
         // Text search is done here: SQLite's LIKE is only case-insensitive for ASCII, not Cyrillic.
-        let t = f.text.trim().to_lowercase();
+        let t = crate::text::fold(f.text.trim());
         if !t.is_empty() {
             rows.retain(|r| {
-                r.title.to_lowercase().contains(&t) || r.description.to_lowercase().contains(&t) || r.city.as_deref().is_some_and(|c| c.to_lowercase().contains(&t))
+                crate::text::fold(&r.title).contains(&t) || crate::text::fold(&r.description).contains(&t) || r.city.as_deref().is_some_and(|c| crate::text::fold(c).contains(&t))
             });
         }
         let stats = Stats {
@@ -655,6 +655,10 @@ mod tests {
         assert_eq!(q(&st, ListingFilter { text: "ВЕЛОСИПЕД".into(), ..Default::default() }).0, vec![1]);
         assert_eq!(q(&st, ListingFilter { text: "алматы".into(), ..Default::default() }).0, vec![9]);
         assert_eq!(q(&st, ListingFilter { text: "ROWER".into(), ..Default::default() }).1.total, 2);
+        // diacritics: Polish city typed without them, and the other way round
+        assert_eq!(q(&st, ListingFilter { text: "lodz".into(), ..Default::default() }).1.total, 1, "«lodz» finds «Łódź»");
+        assert_eq!(q(&st, ListingFilter { text: "Łódź".into(), ..Default::default() }).1.total, 1);
+        assert_eq!(q(&st, ListingFilter { text: "dzieciecy".into(), ..Default::default() }).1.total, 1, "«dzieciecy» finds «dziecięcy»");
     }
 
     #[test]

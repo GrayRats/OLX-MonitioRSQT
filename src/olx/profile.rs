@@ -122,6 +122,24 @@ pub fn render(template: &str, ctx: &HashMap<&str, String>, encode: bool) -> Resu
     Ok(out)
 }
 
+/// Marketplaces that do not exist (or no longer work). They can never be used: not selectable, not
+/// accepted by the bot, and a user-supplied profile for them is ignored.
+pub const UNAVAILABLE: &[(&str, &str)] = &[("olx.by", "площадка olx.by недоступна: OLX в Беларуси не работает (домен не существует)")];
+
+/// Why a domain is blocked, if it is (also matches sub-domains such as `www.olx.by`).
+pub fn unavailable_reason(domain: &str) -> Option<&'static str> {
+    let d = domain.trim().trim_end_matches('.').to_lowercase();
+    UNAVAILABLE.iter().find(|(x, _)| d == *x || d.ends_with(&format!(".{x}"))).map(|(_, why)| *why)
+}
+
+/// Error text for a domain we cannot use: the specific reason when it is blocked.
+pub fn domain_error(domain: &str) -> String {
+    match unavailable_reason(domain) {
+        Some(why) => why.to_string(),
+        None => format!("площадка «{domain}» не поддерживается"),
+    }
+}
+
 /// Built-in profiles; extend by adding a file under `profiles/` and a line here
 /// (or just drop a file into the user profile directory — no rebuild needed).
 const EMBEDDED: &[(&str, &str)] = &[
@@ -153,6 +171,10 @@ impl Registry {
                     continue;
                 }
                 let p: Profile = toml::from_str(&std::fs::read_to_string(&path)?).with_context(|| format!("profile {}", path.display()))?;
+                if unavailable_reason(&p.domain).is_some() {
+                    tracing::warn!("profile {} ignored: {}", path.display(), domain_error(&p.domain));
+                    continue;
+                }
                 map.insert(p.domain.clone(), p);
             }
         }
@@ -162,7 +184,7 @@ impl Registry {
         self.map.get(domain)
     }
     pub fn require(&self, domain: &str) -> Result<&Profile> {
-        self.get(domain).ok_or_else(|| anyhow!("площадка «{domain}» не поддерживается"))
+        self.get(domain).ok_or_else(|| anyhow!("{}", domain_error(domain)))
     }
     pub fn domains(&self) -> Vec<String> {
         self.map.keys().cloned().collect()
@@ -207,6 +229,24 @@ mod tests {
         assert_eq!(url, "https://olx.kz/?q=%D0%B2%D0%B5%D0%BB%D0%BE%D1%81%D0%B8%D0%BF%D0%B5%D0%B4%20%26%20%D1%80%D0%B0%D0%BC%D0%B0&min=10000&c=");
         assert!(render("{NOPE}", &ctx, true).is_err());
         assert!(render("{QUERY", &ctx, true).is_err());
+    }
+
+    #[test]
+    fn olx_by_is_unavailable_even_if_a_profile_is_supplied() {
+        assert!(unavailable_reason("olx.by").is_some() && unavailable_reason("WWW.OLX.BY.").is_some() && unavailable_reason("m.olx.by").is_some());
+        assert!(unavailable_reason("olx.pl").is_none() && unavailable_reason("olx.by.example.com").is_none() && unavailable_reason("notolx.by").is_none());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("by.toml"),
+            "domain = \"olx.by\"\ncountry = \"by\"\nlanguage = \"ru\"\ncurrency = \"BYN\"\nsite = \"https://www.{DOMAIN}\"\napi_search = \"{SITE}/api/v1/offers\"\napi_meta = \"{SITE}/m\"\napi_cities = \"{SITE}/c\"\n",
+        )
+        .unwrap();
+        let r = Registry::load(Some(dir.path())).unwrap();
+        assert!(r.get("olx.by").is_none(), "a user profile cannot switch it back on");
+        assert_eq!(r.domains().len(), 7);
+        let e = r.require("olx.by").unwrap_err().to_string();
+        assert!(e.contains("недоступна") && e.contains("не работает"), "{e}");
+        assert_eq!(domain_error("olx.xx"), "площадка «olx.xx» не поддерживается");
     }
 
     #[test]

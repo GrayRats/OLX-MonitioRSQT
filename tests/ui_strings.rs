@@ -98,3 +98,26 @@ fn the_scanner_itself_works() {
     assert!(!needs_russian("Telegram: {0}"));
     assert_eq!(first_literal(r#"bail!("a \"b\" c", x)"#).as_deref(), Some("a \"b\" c"));
 }
+
+/// Words that mix Cyrillic and Latin letters ("настройSettings") are the fingerprint of a garbled
+/// machine-written string. Legitimate mixes (brands) are separated by a hyphen or space.
+fn mixed_script_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphabetic())
+        .filter(|w| {
+            let cyr = w.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+            let lat = w.chars().any(|c| c.is_ascii_alphabetic());
+            cyr && lat
+        })
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn qml_text_has_no_garbled_mixed_script_words() {
+    let qml = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/Main.qml")).unwrap();
+    let bad = mixed_script_words(&qml);
+    assert!(bad.is_empty(), "garbled words in Main.qml: {bad:?}");
+    // the detector itself
+    assert_eq!(mixed_script_words("Изображения отключены в настройSettings, AI-анализ, Excel (*.xlsx)"), vec!["настройSettings"]);
+    assert!(mixed_script_words("Telegram (боты и чаты) · XLSX · QT_SCALE_FACTOR").is_empty());
+}

@@ -45,6 +45,12 @@ pub struct AddSpec {
 pub fn parse_add(args: &str) -> Result<AddSpec, String> {
     let mut parts = args.split('|').map(str::trim);
     let first = parts.next().unwrap_or("");
+    // an explicitly named but blocked marketplace must be refused, not silently searched on olx.pl
+    if let Some((d, _)) = first.split_once(' ')
+        && let Some(why) = crate::olx::profile::unavailable_reason(&norm_domain(d))
+    {
+        return Err(why.to_string());
+    }
     let (domain, query) = match first.split_once(' ') {
         Some((d, rest)) if valid_domain(&norm_domain(d)) => (norm_domain(d), rest.trim()),
         _ => ("olx.pl".to_string(), first),
@@ -380,6 +386,11 @@ mod tests {
         assert_eq!((c.domain.as_str(), c.min, c.max), ("olx.ua", None, Some(2000.0)));
         assert!(parse_add("pl | 1-2").is_err() || parse_add("   ").is_err());
         assert!(parse_add("x | abc-2").is_err());
+        for line in ["by iphone", "olx.by iphone | 10-20", "BY телефон"] {
+            let e = parse_add(line).unwrap_err();
+            assert!(e.contains("недоступна") && e.contains("olx.by"), "{line}: {e}");
+        }
+        assert_eq!(parse_add("bystro rower").unwrap().domain, "olx.pl", "an ordinary first word that merely starts with «by» is a query");
     }
 
     // ------------------------------------------------------------ command behaviour (no network needed)

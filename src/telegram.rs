@@ -100,6 +100,36 @@ impl Telegram {
         }
     }
 
+    /// Attach up to two pictures **by URL** (nothing is downloaded here: Telegram fetches them itself).
+    /// One picture → `sendPhoto`, two → one album. Silent (no extra notification sound). If the album is
+    /// refused (typically one bad URL) each picture is tried on its own; `Ok` means at least one arrived,
+    /// so callers may treat an `Err` as "continue without images".
+    pub async fn send_photos(&self, token: &str, chat_id: i64, urls: &[String]) -> std::result::Result<(), SendError> {
+        let call = |method: &'static str, body: Value| async move {
+            match self.call(token, method, body.clone()).await {
+                Err(SendError::RateLimited(s)) => {
+                    tokio::time::sleep(Duration::from_secs(s.min(60) + 1)).await;
+                    self.call(token, method, body).await.map(|_| ())
+                }
+                r => r.map(|_| ()),
+            }
+        };
+        let single = |u: &String| json!({"chat_id": chat_id, "photo": u, "disable_notification": true});
+        match urls {
+            [] => Ok(()),
+            [one] => call("sendPhoto", single(one)).await,
+            [a, b, ..] => {
+                let media = json!([{"type": "photo", "media": a}, {"type": "photo", "media": b}]);
+                if call("sendMediaGroup", json!({"chat_id": chat_id, "media": media, "disable_notification": true})).await.is_ok() {
+                    return Ok(());
+                }
+                let first = call("sendPhoto", single(a)).await;
+                let second = call("sendPhoto", single(b)).await;
+                first.or(second)
+            }
+        }
+    }
+
     /// Acknowledge an inline-button press (stops the spinner on the button).
     pub async fn answer_callback(&self, token: &str, callback_id: &str, text: &str) -> std::result::Result<(), SendError> {
         self.call(token, "answerCallbackQuery", json!({"callback_query_id": callback_id, "text": text})).await.map(|_| ())
@@ -217,6 +247,48 @@ mod tests {
         assert_eq!((u[2].chat_id, u[2].update_id), (0, 12), "non-text messages are returned with chat 0: skipped, but the offset still advances");
         let sent: Value = serde_json::from_slice(&s.received_requests().await.unwrap()[0].body).unwrap();
         assert!(sent["allowed_updates"].as_array().unwrap().iter().any(|a| a == "callback_query"));
+    }
+
+    fn urls(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("https://img.example.com/{i}.jpg")).collect()
+    }
+    async fn methods(s: &MockServer) -> Vec<String> {
+        s.received_requests().await.unwrap().iter().map(|r| r.url.path().rsplit('/').next().unwrap().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn photos_go_out_by_url_as_photo_or_album() {
+        let s = MockServer::start().await;
+        Mock::given(path_regex(r"/bot1:T/(sendPhoto|sendMediaGroup)")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {}}))).mount(&s).await;
+        let t = Telegram::new(Some(s.uri())).unwrap();
+        t.send_photos("1:T", 5, &[]).await.unwrap();
+        assert!(methods(&s).await.is_empty(), "no images: no request at all");
+        t.send_photos("1:T", 5, &urls(1)).await.unwrap();
+        t.send_photos("1:T", 5, &urls(3)).await.unwrap();
+        assert_eq!(methods(&s).await, ["sendPhoto", "sendMediaGroup"], "one → photo, several → one album of the first two");
+        let reqs = s.received_requests().await.unwrap();
+        let photo: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!((photo["photo"].clone(), photo["disable_notification"].clone()), (json!("https://img.example.com/1.jpg"), json!(true)), "a URL, not file contents");
+        let album: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(album["media"].as_array().unwrap().len(), 2, "IMG 1 and IMG 2 only");
+        assert_eq!(album["media"][1]["media"], "https://img.example.com/2.jpg");
+        assert!(reqs[0].headers.get("content-type").unwrap().to_str().unwrap().starts_with("application/json"), "no multipart upload of image data");
+    }
+
+    #[tokio::test]
+    async fn a_refused_album_falls_back_to_single_photos_and_total_failure_is_reported() {
+        let s = MockServer::start().await;
+        let bad = ResponseTemplate::new(400).set_body_json(json!({"ok": false, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"}));
+        Mock::given(path("/bot1:T/sendMediaGroup")).respond_with(bad.clone()).mount(&s).await;
+        Mock::given(path("/bot1:T/sendPhoto")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {}}))).up_to_n_times(1).mount(&s).await;
+        Mock::given(path("/bot1:T/sendPhoto")).respond_with(bad.clone()).mount(&s).await;
+        let t = Telegram::new(Some(s.uri())).unwrap();
+        t.send_photos("1:T", 5, &urls(2)).await.expect("one of the two pictures arrived");
+        assert_eq!(methods(&s).await, ["sendMediaGroup", "sendPhoto", "sendPhoto"]);
+        // nothing works at all → an error the caller can ignore
+        let s2 = MockServer::start().await;
+        Mock::given(path_regex(r"/bot1:T/.*")).respond_with(bad).mount(&s2).await;
+        assert!(Telegram::new(Some(s2.uri())).unwrap().send_photos("1:T", 5, &urls(2)).await.is_err());
     }
 
     #[tokio::test]

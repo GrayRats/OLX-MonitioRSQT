@@ -5,11 +5,13 @@ pub mod core;
 pub mod errors;
 pub mod export;
 pub mod filters;
+pub mod images;
 pub mod listings;
 pub mod notify;
 pub mod verdict;
 pub mod olx;
 pub mod store;
+pub mod text;
 pub mod telegram;
 #[cfg(feature = "gui")]
 pub mod gui;

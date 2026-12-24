@@ -204,6 +204,7 @@ impl Core {
         let notify = NotifySettings::load(&self.store);
         let ai_cfg = crate::ai::AiSettings::load(&self.store);
         let ai_available = ai_cfg.enabled && ai_cfg.is_ready();
+        let images = crate::images::ImageSettings::load(&self.store);
         let mut sent = 0;
         // oldest first so the chat reads chronologically
         for p in pending.into_iter().rev() {
@@ -211,6 +212,16 @@ impl Core {
                 // switched off in the settings: remember it as handled so it is not re-evaluated forever
                 self.store.mark_delivered(s.id, &p)?;
                 continue;
+            }
+            // optional pictures (IMG 1, IMG 2) go first, by URL; any problem only means "no pictures"
+            if images.telegram {
+                let urls = crate::images::pick(&p.listing.photos);
+                if !urls.is_empty() {
+                    match self.tg.send_photos(&token, t.chat_id, &urls).await {
+                        Ok(()) => tokio::time::sleep(Duration::from_millis(1100)).await,
+                        Err(e) => tracing::debug!("notification without images ({}): {e}", p.listing.id),
+                    }
+                }
             }
             let row = self.store.listing_row(&s.domain, p.listing.id)?;
             let ai = row.as_ref().and_then(|r| r.ai.clone());
@@ -381,7 +392,7 @@ impl Core {
 
     pub async fn save_search(&self, i: SearchInput) -> Result<i64> {
         if !valid_domain(&i.domain) {
-            bail!("площадка {} не поддерживается (доступны: {})", i.domain, crate::olx::domains().join(", "));
+            bail!("{} (доступны: {})", crate::olx::profile::domain_error(&i.domain), crate::olx::domains().join(", "));
         }
         let mut filters = i.filters.clone();
         // ids from another marketplace must never leak into this one
@@ -538,6 +549,7 @@ impl Core {
             "ai": self.ai_state(),
             "checking": self.checking.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect::<Vec<_>>(),
             "notify": NotifySettings::load(&self.store),
+            "images": crate::images::ImageSettings::load(&self.store),
         })
     }
 }
@@ -753,5 +765,63 @@ mod tests {
         let b = bodies(&e).await;
         assert_eq!(b.len(), 3);
         assert!(b[2]["text"].as_str().unwrap().contains("по вашему запросу"));
+    }
+
+    // ---------------------------------------------------------------- optional images in notifications
+    fn with_photos(mut p: Pending, urls: &[&str]) -> Pending {
+        p.listing.photos = urls.iter().map(|u| u.to_string()).collect();
+        p
+    }
+    async fn calls(e: &Env) -> Vec<String> {
+        e.tg.received_requests().await.unwrap().iter().map(|r| r.url.path().rsplit('/').next().unwrap().to_string()).collect()
+    }
+    const IMG1: &str = "https://frankfurt.apollo.olxcdn.com:443/v1/files/aaa-KZ/image;s=800x600";
+    const IMG2: &str = "https://frankfurt.apollo.olxcdn.com:443/v1/files/bbb-KZ/image;s=800x600";
+
+    #[tokio::test]
+    async fn images_are_off_for_telegram_by_default() {
+        let e = env().await;
+        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
+        assert_eq!(calls(&e).await, ["sendMessage"], "no photo request unless the user switched the option on");
+    }
+
+    #[tokio::test]
+    async fn two_images_precede_the_text_and_never_replace_it() {
+        let e = env().await;
+        Mock::given(path("/bot1:T/sendMediaGroup")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": []}))).mount(&e.tg).await;
+        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2, "https://x.example.com/third.jpg"])]).await.unwrap();
+        assert_eq!(calls(&e).await, ["sendMediaGroup", "sendMessage"]);
+        let reqs = e.tg.received_requests().await.unwrap();
+        let album: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(album["media"].as_array().unwrap().len(), 2, "IMG 1 and IMG 2 only");
+        assert_eq!(album["media"][0]["media"], "https://frankfurt.apollo.olxcdn.com/v1/files/aaa-KZ/image;s=800x600", "normalised URL, no :443");
+        let text: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert!(text["text"].as_str().unwrap().contains("Rower 1") && text["reply_markup"].is_object(), "the notification itself is unchanged");
+    }
+
+    #[tokio::test]
+    async fn telegram_refusing_the_pictures_does_not_lose_the_notification() {
+        let e = env().await;
+        let refuse = ResponseTemplate::new(400).set_body_json(json!({"ok": false, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"}));
+        Mock::given(path_regex_photo()).respond_with(refuse).mount(&e.tg).await;
+        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        let sent = e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
+        assert_eq!(sent, 1, "text delivered");
+        assert_eq!(calls(&e).await.last().map(String::as_str), Some("sendMessage"));
+        let n: i64 = e.core.store.c().query_row("SELECT COUNT(*) FROM listings WHERE listing_id=1 AND notified=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "and remembered as delivered");
+    }
+
+    #[tokio::test]
+    async fn unusable_urls_are_never_sent_to_telegram() {
+        let e = env().await;
+        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &["file:///etc/passwd", "http://127.0.0.1/a.jpg", "javascript:alert(1)"])]).await.unwrap();
+        assert_eq!(calls(&e).await, ["sendMessage"], "nothing usable → plain notification");
+    }
+
+    fn path_regex_photo() -> wiremock::matchers::PathRegexMatcher {
+        wiremock::matchers::path_regex(r"/bot1:T/(sendPhoto|sendMediaGroup)")
     }
 }
