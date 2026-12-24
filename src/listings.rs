@@ -730,4 +730,35 @@ mod tests {
         assert_eq!(fmt_date(Some("garbage")), "—");
         assert_eq!(strip_html(""), "");
     }
+
+    /// The window re-queries after every poll: with the maximum number of rows it must stay interactive.
+    #[test]
+    fn large_database_stays_fast() {
+        let st = Store::memory().unwrap();
+        st.add_search(&Search { name: "s".into(), domain: "olx.pl".into(), query: "q".into(), sort: "newest".into(), interval_s: 300, active: true, ..Default::default() }).unwrap();
+        {
+            let c = st.c();
+            let tx = c.unchecked_transaction().unwrap();
+            for i in 0..20_000i64 {
+                tx.execute("INSERT INTO listings(search_id,listing_id,title,url,price,price_local,city,created,first_seen,notified,domain,description) VALUES(1,?1,?2,'u',?3,?3,'Kraków','2026-12-01T10:00:00+01:00','2026-12-01T10:00:00Z',1,'olx.pl','opis')", rusqlite::params![i, format!("Rower numer {i}"), (i % 5000) as f64]).unwrap();
+                for k in 0..3 {
+                    tx.execute("INSERT INTO price_history VALUES(1,?1,?2,?3)", rusqlite::params![i, 100.0 + k as f64, format!("2026-12-0{}T10:00:00Z", k + 1)]).unwrap();
+                }
+            }
+            for i in (0..20_000i64).step_by(3) {
+                tx.execute("INSERT INTO ai_analysis(domain,listing_id,score,verdict,analyzed_at) VALUES('olx.pl',?1,?2,'x','2026-12-05T00:00:00Z')", rusqlite::params![i, i % 100]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let t = std::time::Instant::now();
+        let (rows, stats) = st.query_listings(&ListingFilter { sort: "price".into(), desc: true, ..Default::default() }).unwrap();
+        let first = t.elapsed();
+        let t = std::time::Instant::now();
+        let (_, s2) = st.query_listings(&ListingFilter { text: "numer 19".into(), only_rated: true, ..Default::default() }).unwrap();
+        let second = t.elapsed();
+        eprintln!("20k rows: unfiltered {first:?}, text+rated filter {second:?}");
+        assert_eq!((rows.len(), stats.total), (MAX_ROWS, 20_000));
+        assert!(s2.total > 0);
+        assert!(first < std::time::Duration::from_secs(4) && second < std::time::Duration::from_secs(4), "too slow: {first:?} / {second:?}");
+    }
 }

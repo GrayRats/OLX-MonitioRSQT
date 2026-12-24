@@ -11,6 +11,9 @@ pub use refs::{Category, City};
 
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 
+/// Upper bound of result pages fetched for one search run.
+const MAX_PAGES: usize = 20;
+
 pub fn valid_domain(d: &str) -> bool {
     profile::registry().get(d).is_some()
 }
@@ -274,16 +277,24 @@ impl OlxClient {
     pub async fn search_many(&self, q: &Query, max: u32) -> Result<Vec<Listing>> {
         let mut out: Vec<Listing> = Vec::new();
         let mut offset = 0;
-        while (out.len() as u32) < max {
+        // hard stop as well: a server that ignores `offset` (or keeps returning promoted ads) must not trap us
+        for _ in 0..MAX_PAGES {
+            if (out.len() as u32) >= max {
+                break;
+            }
             let page = self.search(q, offset, 50).await?;
             if page.is_empty() {
                 break;
             }
             offset += page.len() as u32;
+            let before = out.len();
             for l in page {
                 if !out.iter().any(|x| x.id == l.id) {
                     out.push(l);
                 }
+            }
+            if out.len() == before {
+                break; // a whole page of already-seen listings: nothing more to learn
             }
             tokio::time::sleep(Duration::from_millis(700)).await;
         }
@@ -305,6 +316,25 @@ mod tests {
             assert!(l.iter().any(|x| x.price.is_some()), "{d} has no prices");
             assert!(l.iter().filter(|x| x.price.is_some()).all(|x| x.price_local.is_some()), "{d}: price_local missing");
         }
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn a_server_that_ignores_offset_cannot_trap_the_client() {
+        let srv = MockServer::start().await;
+        let page = serde_json::json!({"data": [
+            {"id": 1, "title": "a", "url": "u", "params": []}, {"id": 2, "title": "b", "url": "u", "params": []}], "metadata": {}});
+        Mock::given(path("/api/v1/offers")).respond_with(ResponseTemplate::new(200).set_body_json(page)).mount(&srv).await;
+        let c = OlxClient::new(None, Some(srv.uri())).unwrap();
+        let q = Query { domain: "olx.pl".into(), query: "q".into(), ..Default::default() };
+        let got = tokio::time::timeout(Duration::from_secs(20), c.search_many(&q, 100)).await.expect("must terminate").unwrap();
+        assert_eq!(got.len(), 2, "duplicates are not collected twice");
+        assert_eq!(srv.received_requests().await.unwrap().len(), 2, "stops after the first page that adds nothing new");
     }
 }
 
@@ -336,6 +366,10 @@ mod live {
         let r = c.search(&q, 0, 20).await.unwrap();
         assert!(!r.is_empty());
         assert!(r.iter().filter_map(|l| l.price).all(|p| (300.0..=800.0).contains(&p)));
+        // paged fetch used for the first (silent) run: more than one page, no duplicates, and it terminates
+        let many = c.search_many(&Query { domain: "olx.pl".into(), query: "rower".into(), ..Default::default() }, 60).await.unwrap();
+        let ids: std::collections::HashSet<i64> = many.iter().map(|l| l.id).collect();
+        assert!(many.len() > 50 && many.len() <= 60 && ids.len() == many.len(), "{} listings, {} unique", many.len(), ids.len());
     }
 
     /// Verifies the profile claims on every real marketplace: reference data and server-side

@@ -7,8 +7,9 @@ import olx_radar
 
 ApplicationWindow {
     id: root
-    width: 1280
-    height: 800
+    // never larger than the screen (a 1366×768 laptop must not get a window that sticks out)
+    width: Math.min(1280, Screen.desktopAvailableWidth * 0.96)
+    height: Math.min(800, Screen.desktopAvailableHeight * 0.92)
     visible: true
     title: qsTr("OLX Radar")
 
@@ -76,7 +77,7 @@ ApplicationWindow {
         // restore the window size and the tab the user left open
         try {
             const w = JSON.parse(Backend.get_setting("ui.window") || "{}")
-            if (w.w >= 900 && w.h >= 560) { width = w.w; height = w.h }
+            if (w.w >= 900 && w.h >= 560) { width = Math.min(w.w, Screen.desktopAvailableWidth); height = Math.min(w.h, Screen.desktopAvailableHeight) }
             if (w.tab >= 0 && w.tab < 5) tabs.currentIndex = w.tab
         } catch (e) { }
     }
@@ -499,7 +500,8 @@ ApplicationWindow {
 
                 ListView {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 180
+                    Layout.preferredHeight: root.aiState.jobs.length === 0 ? 0 : Math.min(180, root.aiState.jobs.length * 26)
+                    visible: root.aiState.jobs.length > 0
                     clip: true
                     spacing: 2
                     model: root.aiState.jobs
