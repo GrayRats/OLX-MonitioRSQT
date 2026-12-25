@@ -5,6 +5,7 @@ pub mod core;
 pub mod errors;
 pub mod export;
 pub mod filters;
+pub mod icons;
 pub mod images;
 pub mod listings;
 pub mod notify;

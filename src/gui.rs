@@ -64,6 +64,17 @@ impl Backend {
         });
     }
 
+    /// SVG path data of an interface icon as JSON (`{"d": "...", "fill": bool}`); empty for unknown names.
+    #[qslot]
+    fn icon(&self, name: String) -> String {
+        crate::icons::json(&name)
+    }
+    /// All icon names (JSON array).
+    #[qslot]
+    fn icon_names(&self) -> String {
+        serde_json::to_string(&crate::icons::names()).unwrap_or_default()
+    }
+
     /// Version and data location for the «О программе» block (JSON).
     #[qslot]
     fn app_info(&self) -> String {

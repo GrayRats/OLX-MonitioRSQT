@@ -1,3 +1,7 @@
 target/
 *.db
 *.db-*
+
+# graphify generated output (large, regenerable)
+graphify-out/graph.html
+graphify-out/cache/
