@@ -1,7 +1,7 @@
 //! "Compare AI": one request with several listings, answered in free text in the interface language.
 //! Uses the same providers as the scoring (`Kind::Compare` switches off the score schema and makes an
 //! MCP provider call its comparison tool). The answer is shown to the user, never stored as a score.
-use super::{AnalysisRequest, Kind, listing_payload};
+use super::{AnalysisRequest, Kind, answer_language, listing_payload};
 use crate::listings::Row;
 use crate::store::Store;
 use anyhow::{Result, bail};
@@ -12,14 +12,6 @@ pub const MAX_LISTINGS: usize = 6;
 /// Per-listing description limit: six full descriptions must still fit a small local model.
 const DESCRIPTION_CHARS: usize = 1200;
 
-fn answer_language(lang: &str) -> &'static str {
-    match lang {
-        "en" => "английском",
-        "uk" => "украинском",
-        "pl" => "польском",
-        _ => "русском",
-    }
-}
 
 pub const COMPARE_SYSTEM: &str = "Ты помогаешь покупателю выбрать между несколькими объявлениями с площадки OLX. \
 Сравнивай ТОЛЬКО переданные данные; ничего не ищи и не придумывай. Рыночную стоимость называй лишь как предположение и помечай это. \
@@ -29,7 +21,9 @@ pub const COMPARE_SYSTEM: &str = "Ты помогаешь покупателю �
 Называй объявления их номерами (№1, №2 …) и названиями. Если данных не хватает, скажи об этом.";
 
 /// Build the request for already loaded rows (their order is the numbering in the answer).
-pub fn build_request(rows: &[(Row, Vec<(String, Option<f64>)>)], lang: &str) -> Result<AnalysisRequest> {
+pub type RowWithHistory = (Row, Vec<(String, Option<f64>)>);
+
+pub fn build_request(rows: &[RowWithHistory], lang: &str) -> Result<AnalysisRequest> {
     if rows.len() < MIN_LISTINGS {
         bail!("{}", crate::i18n::trf("Для сравнения нужно минимум {0} объявления", &[&MIN_LISTINGS]));
     }
@@ -86,7 +80,7 @@ pub async fn compare(store: &Store, keys: &[String]) -> Result<String> {
 mod tests {
     use super::*;
 
-    fn row(i: i64) -> (Row, Vec<(String, Option<f64>)>) {
+    fn row(i: i64) -> RowWithHistory {
         (Row { title: format!("Rower {i}"), domain: "olx.pl".into(), listing_id: i, description: "x".repeat(5000), seller: Some("Secret Seller".into()), ..Default::default() }, vec![])
     }
 

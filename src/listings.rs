@@ -598,7 +598,7 @@ pub fn cell(r: &Row, col: &str) -> CellData {
         },
         "verdict" => {
             if let Some(a) = &r.ai {
-                c.display = Verdict::from_score(a.score).label().into();
+                c.display = Verdict::from_score(a.score).label();
                 c.tone = ai_tone(a.score).into();
                 c.tooltip = a.summary.clone();
             } else {
@@ -620,7 +620,7 @@ pub fn cell(r: &Row, col: &str) -> CellData {
         },
         "hidden_costs" => match &r.ai {
             Some(a) => {
-                c.display = cost_level_label(&a.cost_level).into();
+                c.display = cost_level_label(&a.cost_level);
                 c.tone = match a.cost_level.as_str() {
                     "high" => "bad",
                     "medium" => "warn",

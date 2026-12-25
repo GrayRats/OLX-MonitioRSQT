@@ -64,6 +64,10 @@ fn yes() -> bool {
 
 impl Core {
     pub fn new(store: Store, olx: OlxClient, tg: Telegram) -> Arc<Self> {
+        // the interface language also decides the language of Telegram messages, also in --headless
+        if let Some(l) = store.get_setting("ui.lang").ok().flatten() {
+            crate::i18n::set_lang(&l);
+        }
         let (changed, _) = broadcast::channel(16);
         let store = Arc::new(store);
         let tx = changed.clone();

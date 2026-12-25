@@ -46,6 +46,9 @@ impl Backend {
 
     #[qsignal]
     fn state_changed(&mut self);
+    /// Outcome of a bulk action: `action` + JSON (`ok`, `failed`, `summary`, `details`, `failures`, plus `text`/`urls` when the action produces them).
+    #[qsignal]
+    fn bulk_result(&mut self, action: String, json: String);
     #[qsignal]
     fn op_result(&mut self, op: String, ok: bool, message: String);
     /// Reference-data answer: kind = "cities" | "categories", json = list or error text.
@@ -75,12 +78,129 @@ impl Backend {
         serde_json::to_string(&crate::icons::names()).unwrap_or_default()
     }
 
+    // ---- language ----
+    /// `[{code, name}]` for the language selector.
+    #[qslot]
+    fn languages(&self) -> String {
+        serde_json::to_string(&crate::i18n::LANGUAGES.iter().map(|(c, n)| serde_json::json!({"code": c, "name": n})).collect::<Vec<_>>()).unwrap_or_default()
+    }
+    /// Language code currently in use.
+    #[qslot]
+    fn language(&self) -> String {
+        crate::i18n::lang().to_string()
+    }
+    /// Dictionary (`{russian text: translation}`) of a language for the QML `T()` function; `{}` for Russian.
+    #[qslot]
+    fn dictionary(&self, lang: String) -> String {
+        crate::i18n::raw(&lang).unwrap_or("{}").to_string()
+    }
+    /// Switch the language of the whole program at runtime and remember it.
+    #[qslot]
+    fn set_language(&mut self, lang: String) {
+        if !crate::i18n::supported(&lang) {
+            return;
+        }
+        crate::i18n::set_lang(&lang);
+        let _ = self.core.store.set_setting("ui.lang", &lang);
+        self.core.notify_changed();
+    }
+
+    // ---- bulk actions on listings (keys = JSON array of "domain:id") ----
+    fn spawn_bulk<F>(&self, action: &'static str, fut: F)
+    where
+        F: Future<Output = serde_json::Value> + Send + 'static,
+    {
+        let h = self.get_thread_handle();
+        self.get_thread_handle().invoke_mut(|b| b.bump_busy(1));
+        rt().spawn(async move {
+            let v = fut.await;
+            h.invoke_mut(move |b| {
+                b.bump_busy(-1);
+                b.bulk_result(action.to_string(), v.to_string());
+                b.state_changed();
+            });
+        });
+    }
+    /// A quick database action off the GUI thread.
+    fn bulk_db<F>(&self, action: &'static str, f: F)
+    where
+        F: FnOnce(&crate::store::Store) -> crate::bulk::Report + Send + 'static,
+    {
+        let store = self.core.store.clone();
+        self.spawn_bulk(action, async move {
+            let rep = tokio::task::spawn_blocking(move || f(&store)).await.unwrap_or_default();
+            rep.to_json()
+        });
+    }
+    #[qslot]
+    fn bulk_favorite(&self, keys_json: String, on: bool) {
+        let keys = parse_keys(&keys_json);
+        self.bulk_db(if on { "favorite_add" } else { "favorite_remove" }, move |st| crate::bulk::set_favorite(st, &keys, on));
+    }
+    #[qslot]
+    fn bulk_status(&self, keys_json: String, status: String) {
+        let keys = parse_keys(&keys_json);
+        self.bulk_db("status", move |st| crate::bulk::set_status(st, &keys, &status));
+    }
+    #[qslot]
+    fn bulk_delete(&self, keys_json: String) {
+        let keys = parse_keys(&keys_json);
+        self.bulk_db("delete", move |st| crate::bulk::exclude(st, &keys));
+    }
+    /// Links of the listings for "copy links" / "open links" (answer comes through `bulk_result`).
+    #[qslot]
+    fn bulk_links(&self, keys_json: String, action: String) {
+        let keys = parse_keys(&keys_json);
+        let store = self.core.store.clone();
+        let action: &'static str = if action == "open" { "open_links" } else { "copy_links" };
+        self.spawn_bulk(action, async move {
+            tokio::task::spawn_blocking(move || {
+                let (urls, rep) = crate::bulk::urls(&store, &keys);
+                let mut v = rep.to_json();
+                v["urls"] = serde_json::json!(urls);
+                v
+            })
+            .await
+            .unwrap_or_default()
+        });
+    }
+    #[qslot]
+    fn bulk_send_tg(&self, keys_json: String) {
+        let keys = parse_keys(&keys_json);
+        let c = self.core.clone();
+        self.spawn_bulk("send_tg", async move { c.bulk_send_tg(&keys).await.to_json() });
+    }
+    #[qslot]
+    fn bulk_compare(&self, keys_json: String) {
+        let keys = parse_keys(&keys_json);
+        let store = self.core.store.clone();
+        self.spawn_bulk("compare", async move {
+            match crate::ai::compare::compare(&store, &keys).await {
+                Ok(text) => serde_json::json!({"ok": keys.len(), "failed": 0, "summary": crate::i18n::tr("Сравнение готово"), "details": "", "failures": [], "text": text}),
+                Err(e) => serde_json::json!({"ok": 0, "failed": keys.len(), "summary": e.to_string(), "details": "", "failures": [], "text": ""}),
+            }
+        });
+    }
+    /// Bring back every listing deleted from the lists.
+    #[qslot]
+    fn restore_excluded(&self) {
+        self.bulk_db("restore", |st| {
+            let mut rep = crate::bulk::Report::default();
+            match st.restore_excluded() {
+                Ok(n) => rep.ok = (0..n).map(|i| i.to_string()).collect(),
+                Err(e) => rep.failed.push(("restore".into(), e.to_string())),
+            }
+            rep
+        });
+    }
+
     /// Version and data location for the «О программе» block (JSON).
     #[qslot]
     fn app_info(&self) -> String {
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "data_dir": crate::core::DATA_DIR.get().map(|p| p.display().to_string()).unwrap_or_default(),
+            "excluded": self.core.store.excluded_count().unwrap_or(0),
         })
         .to_string()
     }
@@ -295,6 +415,10 @@ impl Backend {
             Ok(crate::i18n::trf("Проверка завершена, отправлено уведомлений: {0}", &[&n]))
         });
     }
+}
+
+fn parse_keys(json: &str) -> Vec<String> {
+    serde_json::from_str(json).unwrap_or_default()
 }
 
 /// A usable scale factor from the saved setting (garbage and absurd values are ignored).

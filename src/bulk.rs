@@ -34,7 +34,7 @@ impl Report {
     }
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "ok": self.ok.len(), "failed": self.failed.len(), "summary": self.summary(), "details": self.details(),
+            "ok": self.ok.len(), "ok_keys": self.ok, "failed": self.failed.len(), "summary": self.summary(), "details": self.details(),
             "failures": self.failed.iter().map(|(k, e)| serde_json::json!({"key": k, "error": e})).collect::<Vec<_>>(),
         })
     }
