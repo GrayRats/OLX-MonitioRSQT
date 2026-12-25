@@ -1,116 +1,124 @@
-//! Tiny runtime localisation for the handful of strings Rust generates for the GUI
-//! (status messages, cell labels). The QML side keeps its own dictionary; both follow
-//! the same language code (`ru` default, `en`, `uk`, `pl`) stored in the `ui.lang` setting.
-//!
-//! An empty translation cell falls back to Russian, so a language can be filled in
-//! incrementally without showing blanks (see docs/TESTING.md for the review note).
-use std::sync::RwLock;
+//! Runtime localisation. Russian source text is the key; `assets/i18n/{en,uk,pl}.json` map it to the
+//! other languages. A missing entry falls back to the Russian text, so the UI never shows a blank or a
+//! raw identifier. The GUI loads the same dictionaries (`dictionary_json`), so QML and Rust agree.
+//! The active language is process-wide and follows the `ui.lang` setting.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 
-/// Language codes in dictionary order.
-const LANGS: [&str; 4] = ["ru", "en", "uk", "pl"];
+/// `(code, native name)` in the order shown in Settings.
+pub const LANGUAGES: &[(&str, &str)] = &[("ru", "Русский"), ("en", "English"), ("uk", "Українська"), ("pl", "Polski")];
 
-/// `(key, [ru, en, uk, pl])`
-const MESSAGES: &[(&str, [&str; 4])] = &[
-    // backend status messages
-    ("chat.added", ["Чат добавлен", "Chat added", "", ""]),
-    ("test.sent", ["Тестовое сообщение отправлено", "Test message sent", "", ""]),
-    ("search.saved", ["Поиск №{0} сохранён", "Search №{0} saved", "", ""]),
-    ("run.done", ["Проверка завершена, отправлено уведомлений: {0}", "Check finished, notifications sent: {0}", "", ""]),
-    ("ai.enqueued", ["В очередь AI поставлено объявлений: {0}", "Listings queued for AI: {0}", "", ""]),
-    ("export.bad", ["Некорректные параметры экспорта: {0}", "Invalid export parameters: {0}", "", ""]),
-    ("export.done", ["Экспортировано объявлений: {0} → {1}", "Listings exported: {0} → {1}", "", ""]),
-    ("export.failed", ["Экспорт не удался: {0}", "Export failed: {0}", "", ""]),
-    // bulk operations
-    ("bulk.done", ["Operación completada: {0}", "Done: {0}", "", ""]),
-    ("bulk.partial", ["Listo: {0}; con errores: {1}", "Done: {0}; with errors: {1}", "", ""]),
-    ("bulk.none", ["Sin cambios: {0} errores", "No changes: {0} errors", "", ""]),
-    // listing status
-    ("status.none", ["—", "—", "", ""]),
-    ("status.watch", ["В наблюдация", "Watching", "", ""]),
-    ("status.passed", ["Descartado", "Passed", "", ""]),
-    ("status.sold", ["Венido", "Sold", "", ""]),
-    // condition (state) labels
-    ("state.new", ["Новый", "New", "", ""]),
-    ("state.used", ["Б.У.", "Used", "", ""]),
-    ("state.damaged", ["Повреждённый", "Damaged", "", ""]),
-    ("state.refurbished", ["Восстановленный", "Refurbished", "", ""]),
-    ("yes", ["Да", "Yes", "", ""]),
-    ("no", ["Не", "No", "", ""]),
-    ("unknown", ["Неизвестно", "Unknown", "", ""]),
-    // verdict labels
-    ("verdict.very_good", ["Очень выгодное", "Very good deal", "", ""]),
-    ("verdict.good", ["Выгодное", "Good deal", "", ""]),
-    ("verdict.interesting", ["Потенциально interesante", "Potentially interesting", "", ""]),
-    ("verdict.neutral", ["Нейтральное", "Neutral", "", ""]),
-    ("verdict.doubtful", ["Сомнительное", "Doubtful", "", ""]),
-    ("verdict.high_risk", ["Высокий риск", "High risk", "", ""]),
-];
+type Dict = HashMap<String, String>;
 
-static LANG: RwLock<&'static str> = RwLock::new("ru");
+const EN: &str = include_str!("../assets/i18n/en.json");
+const UK: &str = include_str!("../assets/i18n/uk.json");
+const PL: &str = include_str!("../assets/i18n/pl.json");
 
-fn idx(lang: &str) -> usize {
-    LANGS.iter().position(|l| *l == lang).unwrap_or(0)
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+/// Raw JSON of a language (`ru` has none: the keys are the Russian text).
+pub fn raw(lang: &str) -> Option<&'static str> {
+    match lang {
+        "en" => Some(EN),
+        "uk" => Some(UK),
+        "pl" => Some(PL),
+        _ => None,
+    }
 }
 
-/// Accepted language codes.
+fn dict(lang: &str) -> Option<&'static Dict> {
+    static EN_D: OnceLock<Dict> = OnceLock::new();
+    static UK_D: OnceLock<Dict> = OnceLock::new();
+    static PL_D: OnceLock<Dict> = OnceLock::new();
+    let (cell, json) = match lang {
+        "en" => (&EN_D, EN),
+        "uk" => (&UK_D, UK),
+        "pl" => (&PL_D, PL),
+        _ => return None,
+    };
+    Some(cell.get_or_init(|| serde_json::from_str(json).unwrap_or_default()))
+}
+
 pub fn supported(lang: &str) -> bool {
-    LANGS.contains(&lang)
+    LANGUAGES.iter().any(|l| l.0 == lang)
 }
 
 pub fn set_lang(lang: &str) {
-    if let Some(l) = LANGS.iter().find(|l| **l == lang) {
-        *LANG.write().unwrap_or_else(|e| e.into_inner()) = l;
+    if let Some(i) = LANGUAGES.iter().position(|l| l.0 == lang) {
+        CURRENT.store(i as u8, Ordering::Relaxed);
     }
 }
 
 pub fn lang() -> &'static str {
-    *LANG.read().unwrap_or_else(|e| e.into_inner())
+    LANGUAGES.get(CURRENT.load(Ordering::Relaxed) as usize).map_or("ru", |l| l.0)
 }
 
-/// The raw four-language cell for `key`, falling back to Russian on empty cells.
-fn cell(key: &str) -> [&'static str; 4] {
-    let mut row = MESSAGES.iter().find(|m| m.0 == key).map(|m| m.1).unwrap_or(["", "", "", ""]);
-    if row[0].is_empty() {
-        row[0] = key;
-    }
-    for v in row.iter_mut() {
-        if v.is_empty() {
-            *v = row[0];
-        }
-    }
-    row
+/// Translate `ru` into the active language.
+pub fn tr(ru: &str) -> String {
+    tr_in(lang(), ru)
 }
 
-/// Translate `key`; unknown keys are returned unchanged (the Russian source text).
-pub fn t(key: &str) -> String {
-    cell(key)[idx(lang())].to_string()
+pub fn tr_in(lang: &str, ru: &str) -> String {
+    dict(lang).and_then(|d| d.get(ru)).cloned().unwrap_or_else(|| ru.to_string())
 }
 
-/// Like [`t`], replacing `{0}`, `{1}`, … with `args`.
-pub fn t_fmt(key: &str, args: &[&str]) -> String {
-    let mut s = t(key);
+/// Translate and substitute `{0}`, `{1}`, … with `args`.
+pub fn trf(ru: &str, args: &[&dyn std::fmt::Display]) -> String {
+    fill(&tr(ru), args)
+}
+
+pub fn fill(template: &str, args: &[&dyn std::fmt::Display]) -> String {
+    let mut s = template.to_string();
     for (i, a) in args.iter().enumerate() {
-        s = s.replace(&format!("{{{i}}}"), a);
+        s = s.replace(&format!("{{{i}}}"), &a.to_string());
     }
     s
+}
+
+/// Language name in its own language, for the Settings selector.
+pub fn language_names() -> Vec<(&'static str, &'static str)> {
+    LANGUAGES.to_vec()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn placeholders(s: &str) -> Vec<String> {
+        let mut v: Vec<String> = s.match_indices('{').filter_map(|(i, _)| s[i..].find('}').map(|j| s[i..=i + j].to_string())).filter(|p| p[1..p.len() - 1].chars().all(|c| c.is_ascii_digit())).collect();
+        v.sort();
+        v
+    }
+
     #[test]
-    fn translation_follows_the_language() {
-        set_lang("ru");
-        assert_eq!(t("chat.added"), "Чат добавлен");
-        set_lang("en");
-        assert_eq!(t("chat.added"), "Chat added");
-        set_lang("uk"); // empty uk cell falls back to Russian
-        assert_eq!(t("state.used"), "Б.У.");
-        set_lang("ru");
-        assert_eq!(t_fmt("search.saved", &["7"]), "Поиск №7 сохранён");
-        assert_eq!(t("no.such.key"), "no.such.key");
-        set_lang("zz"); // ignored
+    fn every_dictionary_is_valid_complete_and_keeps_placeholders() {
+        let en: Dict = serde_json::from_str(EN).unwrap();
+        for (code, json) in [("uk", UK), ("pl", PL)] {
+            let d: Dict = serde_json::from_str(json).unwrap();
+            assert_eq!(d.len(), en.len(), "{code} has a different number of entries than en");
+            for k in en.keys() {
+                assert!(d.contains_key(k), "{code} lacks {k:?}");
+            }
+        }
+        for (code, json) in [("en", EN), ("uk", UK), ("pl", PL)] {
+            let d: Dict = serde_json::from_str(json).unwrap();
+            for (k, v) in &d {
+                assert!(!v.trim().is_empty(), "{code}: empty translation of {k:?}");
+                assert_eq!(placeholders(k), placeholders(v), "{code}: placeholders differ in {k:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn translation_follows_language_and_falls_back_to_russian() {
+        assert_eq!(tr_in("ru", "Сохранить"), "Сохранить");
+        assert_eq!(tr_in("en", "Сохранить"), "Save");
+        assert_eq!(tr_in("pl", "Сохранить"), "Zapisz");
+        assert_eq!(tr_in("uk", "Сохранить"), "Зберегти");
+        assert_eq!(tr_in("en", "нет такого ключа"), "нет такого ключа");
+        assert_eq!(fill("Выбрано: {0} из {1}", &[&3, &10]), "Выбрано: 3 из 10");
+        set_lang("zz");
         assert_eq!(lang(), "ru");
     }
 }

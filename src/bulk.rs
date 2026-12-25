@@ -1,133 +1,174 @@
-//! Bulk actions on the selected listings, shared by the GUI (multi-select column and
-//! the bulk bar) and exercised in tests. Everything here works off listing keys
-//! (`"{domain}:{id}"`), the same identifiers the QML tables hand around.
-use crate::store::{Row, Store};
-use crate::{listings, telegram};
-use anyhow::{bail, Result};
+//! Bulk actions on listings picked in the table. Every action takes listing keys
+//! (`domain:listing_id`, the identity the table hands out) and returns a [`Report`]: one bad key never
+//! aborts the rest, and the caller gets exactly which listings failed and why.
+use crate::listings::Row;
+use crate::store::Store;
+use anyhow::{Result, anyhow};
 
-/// Outcome of a bulk operation: how many listings were affected and which ones failed.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Report {
-    pub done: usize,
+    pub ok: Vec<String>,
     pub failed: Vec<(String, String)>,
 }
 
 impl Report {
-    pub fn ok(&self) -> bool {
-        self.failed.is_empty() && self.done > 0
+    pub fn total(&self) -> usize {
+        self.ok.len() + self.failed.len()
     }
-
-    /// Human summary used for the GUI status line.
+    pub fn is_clean(&self) -> bool {
+        self.failed.is_empty()
+    }
+    /// One-line summary for the status bar.
     pub fn summary(&self) -> String {
-        if self.failed.is_empty() {
-            crate::i18n::t_fmt("bulk.done", &[&self.done.to_string()])
-        } else if self.done == 0 {
-            crate::i18n::t_fmt("bulk.none", &[&self.failed.len().to_string()])
-        } else {
-            crate::i18n::t_fmt(
-                "bulk.partial",
-                &[&self.done.to_string(), &self.failed.len().to_string()],
-            )
+        use crate::i18n::trf;
+        match (self.ok.len(), self.failed.len()) {
+            (0, 0) => crate::i18n::tr("Ничего не выбрано"),
+            (n, 0) => trf("Готово: {0}", &[&n]),
+            (0, f) => trf("Не удалось: {0}", &[&f]),
+            (n, f) => trf("Выполнено: {0}, с ошибками: {1}", &[&n, &f]),
         }
     }
-
-    /// Detail lines for the failing keys, for a tooltip or the log.
-    pub fn failures_text(&self) -> String {
-        self.failed
-            .iter()
-            .map(|(k, e)| format!("{k}: {e}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+    /// Multi-line detail of the failures (shown in the result dialog).
+    pub fn details(&self) -> String {
+        self.failed.iter().map(|(k, e)| format!("{k}: {e}")).collect::<Vec<_>>().join("\n")
+    }
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "ok": self.ok.len(), "failed": self.failed.len(), "summary": self.summary(), "details": self.details(),
+            "failures": self.failed.iter().map(|(k, e)| serde_json::json!({"key": k, "error": e})).collect::<Vec<_>>(),
+        })
+    }
+    pub fn push(&mut self, key: &str, r: Result<()>) {
+        match r {
+            Ok(()) => self.ok.push(key.to_string()),
+            Err(e) => self.failed.push((key.to_string(), format!("{e:#}"))),
+        }
     }
 }
 
-/// Split keys into `(domain, id)` pairs, reporting unparseable ones.
-pub fn split_keys(keys: &[String]) -> (Vec<(String, i64)>, Vec<(String, String)>) {
-    let mut ok = Vec::new();
-    let mut bad = Vec::new();
+/// `olx.pl:123` → `("olx.pl", 123)`. Domains contain dots, never colons, so the last colon splits.
+pub fn parse_key(key: &str) -> Result<(&str, i64)> {
+    let (d, id) = key.rsplit_once(':').ok_or_else(|| anyhow!("{}", crate::i18n::tr("Некорректный ключ объявления")))?;
+    let id = id.parse::<i64>().map_err(|_| anyhow!("{}", crate::i18n::tr("Некорректный ключ объявления")))?;
+    anyhow::ensure!(!d.is_empty(), "{}", crate::i18n::tr("Некорректный ключ объявления"));
+    Ok((d, id))
+}
+
+fn each(keys: &[String], mut f: impl FnMut(&str, i64) -> Result<()>) -> Report {
+    let mut rep = Report::default();
+    let mut seen = std::collections::HashSet::new();
     for k in keys {
-        match k.split_once(':') {
-            Some((d, id)) if !d.is_empty() => match id.parse() {
-                Ok(n) => ok.push((d.to_string(), n)),
-                Err(_) => bad.push((k.clone(), "identificador no vàlid".into())),
-            },
-            _ => bad.push((k.clone(), "clau no vàlida".into())),
+        if !seen.insert(k.as_str()) {
+            continue; // the same listing twice is one listing
         }
+        rep.push(k, parse_key(k).and_then(|(d, id)| f(d, id)));
     }
-    (ok, bad)
+    rep
 }
 
-/// Mark listings as favourite / unfavourite.
-pub fn set_favorite(store: &Store, keys: &[String], on: bool) -> Result<Report> {
-    let (ok, bad) = split_keys(keys);
-    let mut rep = Report {
-        done: 0,
-        failed: bad,
-    };
-    for (domain, id) in ok {
-        match store.set_favorite(&domain, id, on) {
-            Ok(()) => rep.done += 1,
-            Err(e) => rep.failed.push((format!("{domain}:{id}"), e.to_string())),
-        }
-    }
-    Ok(rep)
+pub fn set_favorite(store: &Store, keys: &[String], on: bool) -> Report {
+    each(keys, |d, id| {
+        anyhow::ensure!(store.listing_row(d, id)?.is_some(), "{}", crate::i18n::tr("Объявление не найдено"));
+        store.fav_set(d, id, on)
+    })
 }
 
-/// Set the workflow status (`none`/`watch`/`passed`/`sold`).
-pub fn set_status(store: &Store, keys: &[String], status: &str) -> Result<Report> {
-    if !["none", "watch", "passed", "sold"].contains(&status) {
-        bail!("estat desconegut: {status}");
-    }
-    let (ok, bad) = split_keys(keys);
-    let mut rep = Report {
-        done: 0,
-        failed: bad,
-    };
-    for (domain, id) in ok {
-        match store.set_status(&domain, id, status) {
-            Ok(()) => rep.done += 1,
-            Err(e) => rep.failed.push((format!("{domain}:{id}"), e.to_string())),
-        }
-    }
-    Ok(rep)
+pub fn set_status(store: &Store, keys: &[String], status: &str) -> Report {
+    each(keys, |d, id| store.set_status(d, id, status))
 }
 
-/// Soft-delete (hide) listings: they leave searches and the list, history stays.
-pub fn delete(store: &Store, keys: &[String]) -> Result<Report> {
-    let (ok, bad) = split_keys(keys);
-    let mut rep = Report {
-        done: 0,
-        failed: bad,
-    };
-    for (domain, id) in ok {
-        match store.set_hidden(&domain, id, true) {
-            Ok(()) => rep.done += 1,
-            Err(e) => rep.failed.push((format!("{domain}:{id}"), e.to_string())),
-        }
-    }
-    Ok(rep)
+/// "Delete": excluded listings disappear from lists and searches stop refreshing/alerting them.
+pub fn exclude(store: &Store, keys: &[String]) -> Report {
+    each(keys, |d, id| store.set_excluded(d, id, true))
 }
 
-/// Compact Telegram message for one listing: title, price, city, state and a link.
-pub fn message_for(r: &Row) -> String {
-    let price = listings::fmt_price(r.price, r.currency.as_deref());
-    let city = r
-        .city
-        .as_deref()
-        .filter(|c| !c.is_empty())
-        .map(|c| format!(" · {}", telegram::escape_html(c)))
-        .unwrap_or_default();
-    let state = if r.state.is_empty() {
-        String::new()
-    } else {
-        format!(" · {}", telegram::escape_html(&r.state))
-    };
-    format!(
-        "<b>{}</b>\n{}{}{}<a href=\"{}\">OLX</a>",
-        telegram::escape_html(&r.title),
-        telegram::escape_html(&price),
-        city,
-        state,
-        r.url
-    )
+/// Rows for the keys, in key order, plus a report entry for each key that cannot be resolved.
+pub fn rows(store: &Store, keys: &[String]) -> (Vec<Row>, Report) {
+    let mut out = vec![];
+    let rep = each(keys, |d, id| match store.listing_row(d, id)? {
+        Some(r) => {
+            out.push(r);
+            Ok(())
+        }
+        None => Err(anyhow!("{}", crate::i18n::tr("Объявление не найдено"))),
+    });
+    (out, rep)
+}
+
+/// Links of the listings, one per line, for "copy links" / "open links".
+pub fn urls(store: &Store, keys: &[String]) -> (Vec<String>, Report) {
+    let (rows, rep) = rows(store, keys);
+    (rows.into_iter().map(|r| r.url).filter(|u| u.starts_with("http")).collect(), rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listings::ListingFilter;
+
+    fn store() -> Store {
+        crate::listings::test_fixture()
+    }
+
+    fn keys(st: &Store) -> Vec<String> {
+        st.query_listings(&ListingFilter::default()).unwrap().0.iter().map(Row::key).collect()
+    }
+
+    #[test]
+    fn keys_parse_and_reject_garbage() {
+        assert_eq!(parse_key("olx.pl:12").unwrap(), ("olx.pl", 12));
+        for bad in ["", "olx.pl", ":5", "olx.pl:x", "olx.pl:"] {
+            assert!(parse_key(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn favorites_status_and_exclusion_are_global_and_partial_errors_are_reported() {
+        let st = store();
+        let all = keys(&st);
+        assert!(all.len() >= 3);
+        let mut ask = all[..2].to_vec();
+        ask.push("olx.pl:999999".into());
+        ask.push("garbage".into());
+        ask.push(all[0].clone()); // duplicate
+
+        let r = set_favorite(&st, &ask, true);
+        assert_eq!((r.ok.len(), r.failed.len()), (2, 2), "{r:?}");
+        assert!(st.query_listings(&ListingFilter { favorites_only: true, ..Default::default() }).unwrap().0.len() == 2);
+        let r = set_favorite(&st, &all[..1], false);
+        assert!(r.is_clean());
+        assert_eq!(st.query_listings(&ListingFilter { favorites_only: true, ..Default::default() }).unwrap().0.len(), 1);
+
+        let r = set_status(&st, &all[..2], "contacted");
+        assert!(r.is_clean());
+        let (rows, _) = st.query_listings(&ListingFilter { status: Some("contacted".into()), ..Default::default() }).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.status == "contacted"));
+        assert!(!set_status(&st, &all[..1], "bogus").is_clean(), "unknown status is refused");
+        assert_eq!(set_status(&st, &["olx.pl:999999".into()], "watch").failed.len(), 1, "no row for a missing listing");
+
+        let before = keys(&st).len();
+        let r = exclude(&st, &all[..1]);
+        assert!(r.is_clean());
+        assert_eq!(keys(&st).len(), before - 1);
+        assert!(!keys(&st).contains(&all[0]));
+        assert_eq!(st.excluded_count().unwrap(), 1);
+        assert_eq!(st.restore_excluded().unwrap(), 1);
+        assert_eq!(keys(&st).len(), before);
+    }
+
+    #[test]
+    fn urls_and_summary() {
+        let st = store();
+        let all = keys(&st);
+        let (u, rep) = urls(&st, &all);
+        assert_eq!(u.len(), all.len());
+        assert!(rep.is_clean());
+        assert_eq!(Report::default().summary(), "Ничего не выбрано");
+        let mut r = Report::default();
+        r.push("a", Ok(()));
+        r.push("b", Err(anyhow!("x")));
+        assert_eq!(r.summary(), "Выполнено: 1, с ошибками: 1");
+        assert_eq!(r.details(), "b: x");
+    }
 }

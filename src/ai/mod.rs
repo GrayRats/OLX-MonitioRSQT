@@ -1,6 +1,7 @@
 //! AI analysis of listings found by the monitor (never searches by itself).
 //! Optional: with AI disabled nothing here runs and monitoring is unaffected.
 pub mod analyzer;
+pub mod compare;
 pub mod mcp;
 pub mod provider;
 pub mod queue;
@@ -28,6 +29,8 @@ pub struct AiSettings {
     /// MCP over stdio: command line to spawn (takes precedence over `endpoint`).
     pub mcp_command: String,
     pub mcp_tool: String,
+    /// MCP tool used by "compare listings" (several listings in one request, free-text answer).
+    pub mcp_compare_tool: String,
     pub api_key_env: String,
     pub max_parallel: u32,
     pub requests_per_minute: u32,
@@ -48,6 +51,7 @@ impl Default for AiSettings {
             endpoint: String::new(),
             mcp_command: String::new(),
             mcp_tool: "analyze_listing".into(),
+            mcp_compare_tool: "compare_listings".into(),
             api_key_env: String::new(),
             max_parallel: 2,
             requests_per_minute: 20,
@@ -78,6 +82,9 @@ impl AiSettings {
         if self.mcp_tool.trim().is_empty() {
             self.mcp_tool = "analyze_listing".into();
         }
+        if self.mcp_compare_tool.trim().is_empty() {
+            self.mcp_compare_tool = "compare_listings".into();
+        }
         self.endpoint = self.endpoint.trim().trim_end_matches('/').to_string();
         self
     }
@@ -90,9 +97,18 @@ impl AiSettings {
     }
 }
 
-/// Everything a provider needs for one listing.
+/// What a request asks for: a score for one listing, or a free-text comparison of several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    #[default]
+    Score,
+    Compare,
+}
+
+/// Everything a provider needs for one request.
 #[derive(Debug, Clone)]
 pub struct AnalysisRequest {
+    pub kind: Kind,
     pub system: String,
     pub user: String,
     /// Structured listing data (also sent as MCP tool arguments).
@@ -155,7 +171,7 @@ pub fn build_request(listing: Value) -> AnalysisRequest {
         "Данные объявления (JSON):\n{}\n\nВАЖНО: ответь одним JSON-объектом, а все текстовые поля (summary, pros, risks, hidden_costs) напиши ТОЛЬКО на русском языке.",
         serde_json::to_string_pretty(&listing).unwrap_or_default()
     );
-    AnalysisRequest { system: SYSTEM_PROMPT.into(), user, listing }
+    AnalysisRequest { kind: Kind::Score, system: SYSTEM_PROMPT.into(), user, listing }
 }
 
 /// FNV-1a 64: stable across runs and Rust versions (unlike `DefaultHasher`), so cached analyses stay valid.

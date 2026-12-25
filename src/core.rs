@@ -266,6 +266,44 @@ impl Core {
         }
     }
 
+    /// Chat that should receive a listing shared by hand: the one its search reports to, otherwise the
+    /// only approved chat there is. `Err` explains why there is none.
+    fn share_target(&self, row: &crate::listings::Row, approved: &[crate::store::Target]) -> Result<crate::store::Target> {
+        let own = self.store.search(row.search_id)?.and_then(|s| s.target_id);
+        if let Some(t) = own.and_then(|id| approved.iter().find(|t| t.id == id)) {
+            return Ok(t.clone());
+        }
+        match approved {
+            [only] => Ok(only.clone()),
+            [] => bail!("{}", crate::i18n::tr("Нет подтверждённого Telegram-чата")),
+            _ => bail!("{}", crate::i18n::tr("У поиска нет чата, а подтверждённых чатов несколько")),
+        }
+    }
+
+    /// "Send to TG": every listing goes to its own search's chat; failures are reported per listing and
+    /// never stop the rest. Messages are spaced out to stay inside Telegram's per-chat limit.
+    pub async fn bulk_send_tg(&self, keys: &[String]) -> crate::bulk::Report {
+        let (rows, mut rep) = crate::bulk::rows(&self.store, keys);
+        let approved: Vec<_> = self.store.targets().unwrap_or_default().into_iter().filter(|t| t.approved).collect();
+        let mut rep_ok = crate::bulk::Report::default();
+        for (i, r) in rows.iter().enumerate() {
+            let res = async {
+                let t = self.share_target(r, &approved)?;
+                let token = self.store.bot_token(t.bot_id)?.ok_or_else(|| anyhow!("{}", crate::i18n::tr("Бот не найден")))?;
+                self.tg.send(&token, t.chat_id, &crate::notify::share_message(r)).await.map_err(|e| anyhow!("{e}"))
+            }
+            .await;
+            rep_ok.push(&r.key(), res);
+            if i + 1 < rows.len() {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+            }
+        }
+        // parse/lookup failures first, then the sending outcome
+        rep.ok = rep_ok.ok;
+        rep.failed.extend(rep_ok.failed);
+        rep
+    }
+
     /// Rate limit for Telegram exports: one per chat per minute.
     pub fn export_allowed(&self, target_id: i64) -> bool {
         let mut m = self.last_export.lock().unwrap_or_else(|e| e.into_inner());
@@ -819,6 +857,24 @@ mod tests {
         crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
         e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &["file:///etc/passwd", "http://127.0.0.1/a.jpg", "javascript:alert(1)"])]).await.unwrap();
         assert_eq!(calls(&e).await, ["sendMessage"], "nothing usable → plain notification");
+    }
+
+    #[tokio::test]
+    async fn bulk_send_goes_to_the_searchs_chat_and_reports_each_failure() {
+        let e = env().await;
+        ai_row(&e.core, 1, 92, "low");
+        let rep = e.core.bulk_send_tg(&["olx.pl:1".into(), "olx.pl:2".into(), "olx.pl:99".into(), "junk".into()]).await;
+        assert_eq!((rep.ok.len(), rep.failed.len()), (2, 2), "{rep:?}");
+        let b = bodies(&e).await;
+        assert_eq!(b.len(), 2);
+        assert!(b.iter().all(|m| m["chat_id"] == 42));
+        assert!(b[0]["text"].as_str().unwrap().contains("92/100") && b[0]["text"].as_str().unwrap().contains("pl:1"));
+        // a chat that is not approved receives nothing
+        let tid = e.core.store.targets().unwrap()[0].id;
+        e.core.store.approve_target(tid, false).unwrap();
+        let rep = e.core.bulk_send_tg(&["olx.pl:1".into()]).await;
+        assert_eq!((rep.ok.len(), rep.failed.len()), (0, 1));
+        assert_eq!(bodies(&e).await.len(), 2, "nothing more was sent");
     }
 
     fn path_regex_photo() -> wiremock::matchers::PathRegexMatcher {

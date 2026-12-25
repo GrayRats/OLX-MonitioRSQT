@@ -161,6 +161,28 @@ pub fn short_ref(domain: &str, id: i64) -> String {
     format!("{}:{id}", domain.strip_prefix("olx.").unwrap_or(domain))
 }
 
+/// A listing shared by hand ("send to Telegram" in the GUI): link, price, place, condition and the
+/// AI block when there is one.
+pub fn share_message(r: &Row) -> String {
+    let mut t = format!("📌 {}\n<b>{}</b>", link(&r.url, &r.title), escape_html(&fmt_price(r.price, r.currency.as_deref())));
+    let mut meta = vec![];
+    if let Some(c) = r.city.as_deref().filter(|c| !c.is_empty()) {
+        meta.push(format!("📍 {}", escape_html(c)));
+    }
+    let st = state_label(r.state.as_deref());
+    if st != "—" {
+        meta.push(st.to_string());
+    }
+    if !meta.is_empty() {
+        t += &format!("\n{}", meta.join(" · "));
+    }
+    if let Some(a) = &r.ai {
+        t += &format!("\n\n{}", ai_block(a));
+    }
+    t += &format!("\n<code>{}</code>", short_ref(&r.domain, r.listing_id));
+    clip(t)
+}
+
 /// Result of an analysis (follow-up message or an answer to `/ai`).
 pub fn ai_report(r: &Row, headline: &str) -> String {
     let mut t = format!("{headline}\n{}\n{}", link(&r.url, &r.title), escape_html(&fmt_price(r.price, r.currency.as_deref())));

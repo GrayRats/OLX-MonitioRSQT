@@ -16,6 +16,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("004_listings_view", include_str!("../migrations/004_listings_view.sql")),
     ("005_ai_queue", include_str!("../migrations/005_ai_queue.sql")),
     ("006_favorites_notify", include_str!("../migrations/006_favorites_notify.sql")),
+    ("007_listing_meta", include_str!("../migrations/007_listing_meta.sql")),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -410,6 +411,14 @@ impl Store {
         let seeded = search.seeded_at.clone().unwrap_or_default();
         let mut pending = vec![];
         for l in items {
+            let excluded: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM listing_meta WHERE domain IS (SELECT domain FROM searches WHERE id=?1) AND listing_id=?2 AND excluded=1)",
+                params![search.id, l.id],
+                |r| r.get::<_, i64>(0),
+            )? != 0;
+            if excluded {
+                continue; // deleted by the user: no refresh, no alert
+            }
             let existing: Option<(Option<f64>, i64, Option<String>)> = tx
                 .query_row(
                     "SELECT price,notified,last_seen FROM listings WHERE search_id=?1 AND listing_id=?2",
@@ -581,6 +590,22 @@ mod tests {
         assert_eq!(st.diff(&s, &[l(1, 80.0, "2020-01-01T00:00:00+00:00")]).unwrap().len(), 1);
         st.mark_delivered(s.id, &p[0]).unwrap();
         assert!(st.diff(&s, &[l(1, 80.0, "2020-01-01T00:00:00+00:00")]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn excluded_listings_are_ignored_by_searches_until_restored() {
+        let st = Store::memory().unwrap();
+        let s = mk(&st, "a");
+        st.seed(s.id, &[l(1, 100.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        let s = st.search(s.id).unwrap().unwrap();
+        st.set_excluded("olx.pl", 1, true).unwrap();
+        // a price drop of an excluded ad raises no alert and is not recorded; an excluded new ad is not even stored
+        assert!(st.diff(&s, &[l(1, 50.0, "2020-01-01T00:00:00+00:00"), l(2, 5.0, "2999-01-01T00:00:00+00:00")]).unwrap().len() == 1);
+        st.set_excluded("olx.pl", 2, true).unwrap();
+        assert!(st.diff(&s, &[l(2, 4.0, "2999-01-01T00:00:00+00:00")]).unwrap().is_empty());
+        assert_eq!(st.restore_excluded().unwrap(), 2);
+        let p = st.diff(&s, &[l(1, 40.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        assert_eq!(p[0].old_price, Some(100.0), "the stored price was left untouched while excluded");
     }
 
     #[test]

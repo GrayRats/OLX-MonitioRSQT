@@ -1,5 +1,5 @@
 //! Model back-ends. `AiProvider` returns the model's raw text; validation happens in `scoring`.
-use super::{mcp::McpProvider, scoring, AiSettings, AnalysisRequest};
+use super::{mcp::McpProvider, scoring, AiSettings, AnalysisRequest, Kind};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -64,7 +64,7 @@ impl OpenAiCompatible {
         if extras && self.no_think {
             body["chat_template_kwargs"] = json!({"enable_thinking": false});
         }
-        if structured {
+        if structured && req.kind == Kind::Score {
             body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "listing_assessment", "strict": true, "schema": scoring::response_schema()}});
         }
         let mut r = self.http.post(format!("{}/chat/completions", self.base)).json(&body);
@@ -131,9 +131,12 @@ impl AiProvider for Ollama {
     }
     async fn analyze(&self, req: &AnalysisRequest) -> Result<String> {
         let mut body = json!({
-            "model": self.model, "stream": false, "format": scoring::response_schema(),
+            "model": self.model, "stream": false,
             "system": req.system, "prompt": req.user, "options": {"temperature": 0, "num_predict": self.max_tokens},
         });
+        if req.kind == Kind::Score {
+            body["format"] = scoring::response_schema();
+        }
         if self.no_think {
             body["think"] = json!(false);
         }

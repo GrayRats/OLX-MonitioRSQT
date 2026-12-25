@@ -20,6 +20,7 @@ pub struct McpProvider {
     command: String,
     url: String,
     tool: String,
+    compare_tool: String,
     timeout: Duration,
     label: String,
     /// Connection is created lazily and dropped on any error so the next job reconnects.
@@ -59,7 +60,7 @@ impl McpProvider {
         } else {
             format!("mcp:{}", s.mcp_tool)
         };
-        Ok(Self { command: s.mcp_command.trim().into(), url: s.endpoint.clone(), tool: s.mcp_tool.clone(), timeout: Duration::from_secs(s.timeout_s), label, client: Mutex::new(None) })
+        Ok(Self { command: s.mcp_command.trim().into(), url: s.endpoint.clone(), tool: s.mcp_tool.clone(), compare_tool: s.mcp_compare_tool.clone(), timeout: Duration::from_secs(s.timeout_s), label, client: Mutex::new(None) })
     }
 
     async fn connect(&self) -> Result<Client> {
@@ -82,12 +83,14 @@ impl McpProvider {
 
     /// Call the analysis tool on an already connected client (also used by tests with an in-memory server).
     pub async fn call(client: &Client, tool: &str, req: &AnalysisRequest) -> Result<String> {
-        let args = json!({
+        let mut args = json!({
             "listing": req.listing,
             "instructions": req.system,
             "prompt": req.user,
-            "response_schema": super::scoring::response_schema(),
         });
+        if req.kind == super::Kind::Score {
+            args["response_schema"] = super::scoring::response_schema();
+        }
         let Value::Object(map) = args else { unreachable!() };
         let res = client.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(map)).await.map_err(|e| anyhow!("вызов MCP не удался: {e}"))?;
         result_text(&res)
@@ -121,7 +124,8 @@ impl AiProvider for McpProvider {
             *guard = Some(tokio::time::timeout(self.timeout, self.connect()).await.map_err(|_| anyhow!("тайм-аут подключения к MCP-серверу"))??);
         }
         let client = guard.as_ref().expect("connected above");
-        let out = tokio::time::timeout(self.timeout, Self::call(client, &self.tool, req)).await;
+        let tool = if req.kind == super::Kind::Compare { &self.compare_tool } else { &self.tool };
+        let out = tokio::time::timeout(self.timeout, Self::call(client, tool, req)).await;
         match out {
             Ok(Ok(text)) => Ok(text),
             Ok(Err(e)) => {
