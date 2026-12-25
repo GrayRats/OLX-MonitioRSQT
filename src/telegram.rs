@@ -58,18 +58,23 @@ impl Telegram {
 
     async fn call(&self, token: &str, method: &str, body: Value) -> std::result::Result<Value, SendError> {
         let url = format!("{}/bot{}/{}", self.api, token, method);
-        let resp = self
-            .http
-            .post(url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| SendError::Net(crate::errors::net_message(e)))?;
-        let v: Value = resp.json().await.map_err(|e| SendError::Net(crate::errors::net_message(e)))?;
+        let shown = format!("{}/bot***/{}", self.api, method);
+        let net = |e: reqwest::Error| {
+            let kind = crate::diag::net_kind(&e);
+            let msg = crate::errors::net_message(e);
+            crate::diag::report(crate::diag::Failure::net(crate::diag::Category::Telegram, "Telegram", method, &shown, kind, &msg));
+            SendError::Net(msg)
+        };
+        let resp = self.http.post(url).json(&body).send().await.map_err(net)?;
+        let http_status = resp.status().as_u16();
+        let raw = resp.text().await.map_err(net)?;
+        let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         if v["ok"].as_bool() == Some(true) {
             return Ok(v["result"].clone());
         }
-        if v["error_code"].as_i64() == Some(429) {
+        let code = v["error_code"].as_u64().map(|c| c as u16).unwrap_or(http_status);
+        crate::diag::report(crate::diag::Failure::http(crate::diag::Category::Telegram, "Telegram", method, &shown, code, &raw));
+        if code == 429 {
             return Err(SendError::RateLimited(v["parameters"]["retry_after"].as_u64().unwrap_or(5)));
         }
         Err(SendError::Api(crate::errors::tg_description(v["description"].as_str().unwrap_or("unknown error"))))
@@ -197,6 +202,26 @@ mod tests {
         assert_eq!(escape_html("a<b>&c"), "a&lt;b&gt;&amp;c");
         assert_eq!(bot_id_from_token("123456:ABC"), Some(123456));
         assert_eq!(bot_id_from_token("nope"), None);
+    }
+
+    #[tokio::test]
+    async fn api_failures_are_classified_with_a_masked_endpoint_and_the_real_reason() {
+        let srv = MockServer::start().await;
+        Mock::given(path("/bot1234567890:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/sendMessage"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({"ok": false, "error_code": 403, "description": "Forbidden: bot was blocked by the user"})))
+            .mount(&srv)
+            .await;
+        let tg = Telegram::new(Some(srv.uri())).unwrap();
+        let e = tg.send("1234567890:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 5, "hi").await.unwrap_err().to_string();
+        assert!(!e.contains("AAAAAAAAAA"), "{e}");
+        let ev = crate::diag::last_event().expect("the failure was recorded");
+        assert_eq!((ev.category.as_str(), ev.kind.as_str(), ev.status, ev.stage.as_str()), ("telegram", "tg_blocked", Some(403), "sendMessage"));
+        assert!(ev.endpoint.contains("/bot***/sendMessage") && !ev.endpoint.contains("AAAA"), "{}", ev.endpoint);
+        assert!(ev.response.contains("bot was blocked by the user") && ev.steps.len() >= 1);
+        // nothing is listening: a network failure, not an API one
+        let down = Telegram::new(Some("http://127.0.0.1:9".into())).unwrap();
+        assert!(down.send("1:TOKEN", 5, "hi").await.is_err());
+        assert_eq!(crate::diag::last_event().unwrap().kind, "tg_bot_down");
     }
 
     #[tokio::test]

@@ -17,6 +17,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("005_ai_queue", include_str!("../migrations/005_ai_queue.sql")),
     ("006_favorites_notify", include_str!("../migrations/006_favorites_notify.sql")),
     ("007_listing_meta", include_str!("../migrations/007_listing_meta.sql")),
+    ("008_diag_ai", include_str!("../migrations/008_diag_ai.sql")),
 ];
 
 #[derive(Debug, Clone, Serialize)]

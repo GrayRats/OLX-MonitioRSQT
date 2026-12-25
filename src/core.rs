@@ -71,6 +71,11 @@ impl Core {
         let (changed, _) = broadcast::channel(16);
         let store = Arc::new(store);
         let tx = changed.clone();
+        let tx_diag = changed.clone();
+        crate::diag::install(store.clone(), move || {
+            let _ = tx_diag.send(());
+        });
+        refresh_secrets(&store);
         let ai = crate::ai::analyzer::Engine::new(
             store.clone(),
             Arc::new(crate::ai::provider::build),
@@ -79,6 +84,10 @@ impl Core {
             }),
         );
         Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(Default::default()) })
+    }
+
+    pub fn refresh_secrets(&self) {
+        refresh_secrets(&self.store);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
@@ -199,9 +208,12 @@ impl Core {
         if pending.is_empty() {
             return Ok(0);
         }
-        let Some(tid) = s.target_id else { bail!("{}", crate::i18n::trf("не выбран чат Telegram, ждут отправки уведомлений: {0}", &[&pending.len()])) };
+        let Some(tid) = s.target_id else {
+            crate::diag::report(crate::diag::Failure::kind(crate::diag::Category::Telegram, "Telegram", "deliver", "", "tg_no_chat", &s.name));
+            bail!("{}", crate::i18n::trf("не выбран чат Telegram, ждут отправки уведомлений: {0}", &[&pending.len()])) };
         let Some(t) = self.store.target_by_id(tid)? else { bail!("{}", crate::i18n::tr("назначенный чат удалён")) };
         if !t.approved {
+            crate::diag::report(crate::diag::Failure::kind(crate::diag::Category::Telegram, "Telegram", "deliver", "", "tg_not_approved", &t.chat_id.to_string()));
             bail!("{}", crate::i18n::trf("чат {0} ещё не подтверждён", &[&t.chat_id]));
         }
         let Some(token) = self.store.bot_token(t.bot_id)? else { bail!("{}", crate::i18n::tr("бот удалён")) };
@@ -416,6 +428,7 @@ impl Core {
             bail!("{}", crate::i18n::tr("токен не соответствует ID бота"));
         }
         self.store.upsert_bot(me.id, &me.first_name, me.username.as_deref(), token)?;
+        self.refresh_secrets();
         self.notify_changed();
         Ok(crate::i18n::trf("Бот @{0} (ID {1}) добавлен", &[&me.username.unwrap_or_default(), &me.id]))
     }
@@ -546,6 +559,7 @@ impl Core {
             "settings": crate::ai::AiSettings::load(&self.store),
             "queued": queued, "running": running, "failed": failed,
             "jobs": self.store.ai_jobs(50).unwrap_or_default(),
+            "profile": crate::ai::setup::active_profile(&self.store),
         })
     }
 
@@ -567,6 +581,33 @@ impl Core {
         }
         self.notify_changed();
         Ok(n)
+    }
+
+    /// "Repeat" in the Diagnostics tab: run the cheapest real check for the category and report the outcome.
+    pub async fn diag_retry(&self, category: &str) -> (bool, String) {
+        self.refresh_secrets();
+        if category == "telegram" {
+            let bots = self.store.bots().unwrap_or_default();
+            if bots.is_empty() {
+                return (false, crate::i18n::tr("Боты не добавлены"));
+            }
+            let mut bad = vec![];
+            for b in &bots {
+                let Ok(Some(token)) = self.store.bot_token(b.id) else { continue };
+                if let Err(e) = self.tg.get_me(&token).await {
+                    bad.push(format!("{}: {e}", b.name));
+                }
+            }
+            self.notify_changed();
+            return if bad.is_empty() { (true, crate::i18n::trf("Боты отвечают: {0}", &[&bots.len()])) } else { (false, bad.join("; ")) };
+        }
+        let s = crate::ai::AiSettings::load(&self.store);
+        if !s.is_ready() {
+            return (false, crate::i18n::tr("AI не настроен: укажите провайдера, модель и адрес"));
+        }
+        let rep = crate::ai::setup::test_connection(&s).await;
+        self.notify_changed();
+        (rep.ok, rep.message)
     }
 
     /// One analysis of a built-in sample ad to check the connection and the answer format (stores nothing).
@@ -597,6 +638,13 @@ impl Core {
 }
 
 /// Exact name matches first, then prefix matches; duplicates (same id) removed.
+/// Tell the diagnostics which exact values are secret (bot tokens, the AI key) so they are masked everywhere.
+pub fn refresh_secrets(store: &Store) {
+    let mut v: Vec<String> = store.bots().unwrap_or_default().into_iter().filter_map(|b| store.bot_token(b.id).ok().flatten()).collect();
+    v.extend(crate::ai::AiSettings::load(store).api_key());
+    crate::diag::set_known_secrets(v);
+}
+
 pub fn rank_cities(mut v: Vec<crate::olx::City>, text: &str) -> Vec<crate::olx::City> {
     let t = text.trim().to_lowercase();
     let mut seen = std::collections::HashSet::new();

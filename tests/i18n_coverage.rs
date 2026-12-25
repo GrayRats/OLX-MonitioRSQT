@@ -75,6 +75,25 @@ fn dict(name: &str) -> BTreeMap<String, String> {
     serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
 }
 
+/// Every text of the help topics and of the model catalog (both are Russian source text, translated by the dictionaries).
+fn asset_strings() -> Vec<String> {
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let mut out = vec![];
+    let help: serde_json::Value = serde_json::from_str(&fs::read_to_string(assets.join("help.json")).unwrap()).unwrap();
+    for t in help["topics"].as_array().unwrap() {
+        out.push(t["title"].as_str().unwrap().to_string());
+        out.extend(t["body"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()));
+    }
+    let catalog: serde_json::Value = serde_json::from_str(&fs::read_to_string(assets.join("ai_models.json")).unwrap()).unwrap();
+    for f in catalog.as_array().unwrap() {
+        for k in ["family", "summary", "access"] {
+            out.push(f[k].as_str().unwrap().to_string());
+        }
+        out.extend(f["models"].as_array().unwrap().iter().map(|m| m["note"].as_str().unwrap().to_string()));
+    }
+    out
+}
+
 fn interface_literals() -> BTreeSet<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = vec![];
@@ -89,6 +108,7 @@ fn interface_literals() -> BTreeSet<String> {
         set.extend(cyrillic_literals(body));
     }
     set.extend(cyrillic_literals(&fs::read_to_string(root.join("Main.qml")).unwrap()));
+    set.extend(asset_strings());
     set.retain(|l| !NOT_INTERFACE.iter().any(|p| l.starts_with(p)) && !l.starts_with("Ты помогаешь") && !l.contains("Игнорируй") && !l.contains("Структура ответа"));
     set
 }
@@ -129,5 +149,24 @@ fn translations_are_not_left_in_russian() {
             let bad: Vec<_> = d.iter().filter(|(_, v)| v.chars().any(|c| "ёыэъїєґі".contains(c))).map(|(k, _)| k.clone()).collect();
             assert!(bad.is_empty(), "{n}: Cyrillic letters in {bad:?}");
         }
+    }
+}
+
+#[test]
+fn help_topics_link_only_to_existing_topics() {
+    let help: serde_json::Value = serde_json::from_str(&fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/help.json")).unwrap()).unwrap();
+    let ids: BTreeSet<&str> = help["topics"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), help["topics"].as_array().unwrap().len(), "duplicate topic ids");
+    for t in help["topics"].as_array().unwrap() {
+        for r in t["related"].as_array().unwrap() {
+            assert!(ids.contains(r.as_str().unwrap()), "{} links to unknown topic {r}", t["id"]);
+        }
+        assert!(!t["body"].as_array().unwrap().is_empty());
+    }
+    // every topic the QML opens exists
+    let qml = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/Main.qml")).unwrap();
+    for part in qml.split("topic: \"").skip(1) {
+        let id = part.split('"').next().unwrap();
+        assert!(ids.contains(id), "QML opens unknown help topic {id}");
     }
 }

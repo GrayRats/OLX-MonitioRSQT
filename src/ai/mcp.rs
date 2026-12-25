@@ -2,7 +2,8 @@
 //! MCP server (spawned over stdio, or reached over streamable HTTP). The server decides which model
 //! to use; it receives only the listing data collected by OLX Radar plus our prompt and schema.
 use super::{provider::AiProvider, AiSettings, AnalysisRequest};
-use anyhow::{anyhow, bail, Result};
+use crate::diag::{self, Category, Failure};
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use rmcp::{
     model::{CallToolRequestParams, CallToolResult},
@@ -16,7 +17,48 @@ use tokio::sync::Mutex;
 
 type Client = RunningService<RoleClient, ()>;
 
+/// Record an MCP failure of a known kind; returns the error with the same title and cause.
+pub(crate) fn mcp_fail(stage: &str, endpoint: &str, kind: &'static str, body: &str, message: &str) -> anyhow::Error {
+    let ev = diag::report(Failure::kind(Category::Mcp, "MCP", stage, endpoint, kind, message).with_body(body));
+    anyhow!("{}: {}", ev.title, ev.cause)
+}
+
+/// What to show as the endpoint of an MCP server: the program name only (arguments may hold secrets) or the URL.
+pub(crate) fn endpoint_label(command: &str, url: &str) -> String {
+    if command.trim().is_empty() { url.to_string() } else { format!("stdio: {}", split_command(command).first().cloned().unwrap_or_default()) }
+}
+
+/// Pick the failure kind of a tool call from the client error text.
+fn call_kind(e: &str) -> &'static str {
+    let l = e.to_lowercase();
+    if l.contains("-32602") || l.contains("invalid params") || l.contains("invalid argument") {
+        "mcp_bad_args"
+    } else if l.contains("-32601") || l.contains("unknown tool") || l.contains("tool not found") || l.contains("method not found") {
+        "mcp_tool_missing"
+    } else if l.contains("closed") || l.contains("disconnect") || l.contains("eof") || l.contains("broken pipe") {
+        "mcp_disconnected"
+    } else if l.contains("timeout") || l.contains("timed out") {
+        "mcp_timeout"
+    } else if l.contains("version") || l.contains("protocol") {
+        "mcp_protocol"
+    } else {
+        "mcp_tool_failed"
+    }
+}
+
+/// `NAME=value` lines → pairs (`NAME` alone, comments and blank lines are ignored: those variables are inherited).
+pub fn parse_env(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let (k, v) = l.split_once('=')?;
+            (!l.starts_with('#') && !k.trim().is_empty()).then(|| (k.trim().to_string(), v.trim().to_string()))
+        })
+        .collect()
+}
+
 pub struct McpProvider {
+    env: Vec<(String, String)>,
     command: String,
     url: String,
     tool: String,
@@ -60,24 +102,39 @@ impl McpProvider {
         } else {
             format!("mcp:{}", s.mcp_tool)
         };
-        Ok(Self { command: s.mcp_command.trim().into(), url: s.endpoint.clone(), tool: s.mcp_tool.clone(), compare_tool: s.mcp_compare_tool.clone(), timeout: Duration::from_secs(s.timeout_s), label, client: Mutex::new(None) })
+        Ok(Self { env: parse_env(&s.mcp_env), command: s.mcp_command.trim().into(), url: s.endpoint.clone(), tool: s.mcp_tool.clone(), compare_tool: s.mcp_compare_tool.clone(), timeout: Duration::from_secs(s.timeout_s), label, client: Mutex::new(None) })
     }
 
-    async fn connect(&self) -> Result<Client> {
+    pub(crate) fn endpoint(&self) -> String {
+        endpoint_label(&self.command, &self.url)
+    }
+
+    pub(crate) async fn connect(&self) -> Result<Client> {
+        let endpoint = self.endpoint();
         if !self.command.is_empty() {
             let parts = split_command(&self.command);
-            let (prog, args) = parts.split_first().ok_or_else(|| anyhow!("{}", crate::i18n::tr("пустая команда запуска MCP-сервера")))?;
+            let (prog, args) = parts.split_first().ok_or_else(|| mcp_fail("connect", &endpoint, "mcp_config", "", ""))?;
             let args = args.to_vec();
+            let env = self.env.clone();
             let cmd = CommandWrap::with_new(prog, move |c| {
                 c.args(&args);
+                for (k, v) in &env {
+                    c.env(k, v);
+                }
             });
-            let transport = TokioChildProcess::new(cmd).map_err(|e| anyhow!("{}", crate::i18n::trf("не удалось запустить MCP-сервер: {0}", &[&e])))?;
-            ().serve(transport).await.map_err(|e| anyhow!("{}", crate::i18n::trf("MCP-сервер не ответил на рукопожатие: {0}", &[&e])))
+            let transport = TokioChildProcess::new(cmd).map_err(|e| mcp_fail("connect", &endpoint, "mcp_not_started", "", &e.to_string()))?;
+            ().serve(transport).await.map_err(|e| {
+                let m = e.to_string();
+                mcp_fail("initialize", &endpoint, if call_kind(&m) == "mcp_protocol" { "mcp_protocol" } else { "mcp_init" }, "", &m)
+            })
         } else if !self.url.is_empty() {
             let transport = StreamableHttpClientTransport::from_uri(self.url.clone());
-            ().serve(transport).await.map_err(|e| anyhow!("{}", crate::i18n::trf("MCP-сервер не ответил на рукопожатие: {0}", &[&e])))
+            ().serve(transport).await.map_err(|e| {
+                let m = e.to_string();
+                mcp_fail("initialize", &endpoint, if call_kind(&m) == "mcp_protocol" { "mcp_protocol" } else { "mcp_connect" }, "", &m)
+            })
         } else {
-            bail!("{}", crate::i18n::tr("MCP-сервер не настроен (укажите команду или адрес)"))
+            Err(mcp_fail("connect", &endpoint, "mcp_config", "", ""))
         }
     }
 
@@ -92,22 +149,25 @@ impl McpProvider {
             args["response_schema"] = super::scoring::response_schema();
         }
         let Value::Object(map) = args else { unreachable!() };
-        let res = client.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(map)).await.map_err(|e| anyhow!("{}", crate::i18n::trf("вызов MCP не удался: {0}", &[&e])))?;
-        result_text(&res)
+        let res = client.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(map)).await.map_err(|e| {
+            let m = e.to_string();
+            mcp_fail("call_tool", &format!("tool: {tool}"), call_kind(&m), "", &m)
+        })?;
+        result_text(&res, tool)
     }
 }
 
 /// Text of a tool result: structured content when present, otherwise the text blocks.
-pub fn result_text(res: &CallToolResult) -> Result<String> {
+pub fn result_text(res: &CallToolResult, tool: &str) -> Result<String> {
     let text = res.content.iter().filter_map(|c| c.as_text().map(|t| t.text.as_str())).collect::<Vec<_>>().join("\n");
     if res.is_error == Some(true) {
-        bail!("{}", crate::i18n::trf("MCP-инструмент вернул ошибку: {0}", &[&text.chars().take(300).collect::<String>()]));
+        return Err(mcp_fail("call_tool", &format!("tool: {tool}"), "mcp_tool_failed", &text, ""));
     }
     if let Some(v) = &res.structured_content {
         return Ok(v.to_string());
     }
     if text.trim().is_empty() {
-        bail!("{}", crate::i18n::tr("MCP-инструмент не вернул содержимого"));
+        return Err(mcp_fail("call_tool", &format!("tool: {tool}"), "mcp_empty", "", ""));
     }
     Ok(text)
 }
@@ -121,7 +181,7 @@ impl AiProvider for McpProvider {
     async fn analyze(&self, req: &AnalysisRequest) -> Result<String> {
         let mut guard = self.client.lock().await;
         if guard.as_ref().is_none_or(|c| c.is_closed()) {
-            *guard = Some(tokio::time::timeout(self.timeout, self.connect()).await.map_err(|_| anyhow!("{}", crate::i18n::tr("тайм-аут подключения к MCP-серверу")))??);
+            *guard = Some(tokio::time::timeout(self.timeout, self.connect()).await.map_err(|_| mcp_fail("connect", &self.endpoint(), "mcp_timeout", "", ""))??);
         }
         let client = guard.as_ref().expect("connected above");
         let tool = if req.kind == super::Kind::Compare { &self.compare_tool } else { &self.tool };
@@ -134,7 +194,7 @@ impl AiProvider for McpProvider {
             }
             Err(_) => {
                 *guard = None;
-                Err(anyhow!("{}", crate::i18n::trf("тайм-аут вызова MCP ({0} с)", &[&self.timeout.as_secs()])))
+                Err(mcp_fail("call_tool", &self.endpoint(), "mcp_timeout", "", &crate::i18n::trf("{0} с", &[&self.timeout.as_secs()])))
             }
         }
     }
@@ -236,7 +296,7 @@ mod tests {
     async fn unconfigured_or_missing_server_is_a_clean_error() {
         let s = AiSettings { provider: "mcp".into(), ..Default::default() };
         let p = McpProvider::new(&s).unwrap();
-        assert!(p.analyze(&req()).await.unwrap_err().to_string().contains("не настроен"));
+        assert!(p.analyze(&req()).await.unwrap_err().to_string().contains("настройки MCP"));
         let s = AiSettings { provider: "mcp".into(), mcp_command: "/nonexistent/olx-radar-test-server".into(), timeout_s: 10, ..Default::default() };
         assert!(McpProvider::new(&s).unwrap().analyze(&req()).await.is_err());
     }

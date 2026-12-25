@@ -6,6 +6,7 @@ pub mod mcp;
 pub mod provider;
 pub mod queue;
 pub mod scoring;
+pub mod setup;
 
 use crate::listings::{strip_html, Row};
 use crate::store::Store;
@@ -40,6 +41,23 @@ pub struct AiSettings {
     pub max_tokens: u32,
     /// Ask the server not to let the model think first (`enable_thinking=false` / Ollama `think=false`).
     pub disable_thinking: bool,
+    /// Sampling temperature (0 = most deterministic). Not used by MCP (the server decides).
+    pub temperature: f64,
+    /// Nucleus sampling; `None` = server default.
+    pub top_p: Option<f64>,
+    /// Ollama `num_ctx`; 0 = the model's default.
+    pub context_window: u32,
+    /// Ask for the JSON schema (OpenAI `response_format`, Ollama `format`).
+    pub structured_output: bool,
+    /// Replacement for the built-in system prompt; empty = built-in.
+    pub system_prompt: String,
+    /// MCP server environment, one `NAME=value` per line, or just `NAME` to pass an inherited variable on.
+    pub mcp_env: String,
+    /// Known prices per million tokens (0 = unknown) to estimate costs in the statistics.
+    pub price_in: f64,
+    pub price_out: f64,
+    /// Attempts per job before it is marked failed (1–10).
+    pub retries: u32,
 }
 
 impl Default for AiSettings {
@@ -59,6 +77,15 @@ impl Default for AiSettings {
             analyze_on_price_drop: true,
             max_tokens: 2048,
             disable_thinking: false,
+            temperature: 0.0,
+            top_p: None,
+            context_window: 0,
+            structured_output: true,
+            system_prompt: String::new(),
+            mcp_env: String::new(),
+            price_in: 0.0,
+            price_out: 0.0,
+            retries: 3,
         }
     }
 }
@@ -76,6 +103,14 @@ impl AiSettings {
         self.requests_per_minute = self.requests_per_minute.clamp(1, 600);
         self.timeout_s = self.timeout_s.clamp(10, 600);
         self.max_tokens = self.max_tokens.clamp(256, 32768);
+        self.temperature = if self.temperature.is_finite() { self.temperature.clamp(0.0, 2.0) } else { 0.0 };
+        self.top_p = self.top_p.filter(|p| p.is_finite()).map(|p| p.clamp(0.01, 1.0));
+        if self.context_window != 0 {
+            self.context_window = self.context_window.clamp(512, 2_000_000);
+        }
+        self.retries = self.retries.clamp(1, 10);
+        self.price_in = if self.price_in.is_finite() { self.price_in.max(0.0) } else { 0.0 };
+        self.price_out = if self.price_out.is_finite() { self.price_out.max(0.0) } else { 0.0 };
         if !matches!(self.provider.as_str(), "mcp" | "openai" | "ollama") {
             self.provider = "openai".into();
         }
@@ -88,6 +123,32 @@ impl AiSettings {
         self.endpoint = self.endpoint.trim().trim_end_matches('/').to_string();
         self
     }
+    /// The API key from the environment variable named in the settings (never stored).
+    pub fn api_key(&self) -> Option<String> {
+        let name = self.api_key_env.trim();
+        (!name.is_empty()).then(|| std::env::var(name).ok()).flatten().filter(|k| !k.is_empty())
+    }
+
+    /// The system prompt actually used.
+    pub fn effective_prompt(&self) -> String {
+        if self.system_prompt.trim().is_empty() { SYSTEM_PROMPT.to_string() } else { self.system_prompt.clone() }
+    }
+
+    /// Does everything run on this computer or the local network? (Ollama / OpenAI-compatible server at a
+    /// private address; an MCP server is a separate program, so it is never claimed to be offline.)
+    pub fn is_local(&self) -> bool {
+        matches!(self.provider.as_str(), "ollama" | "openai") && crate::netinfo::is_local_endpoint(&self.endpoint)
+    }
+
+    /// Which model parameters this provider honours (the GUI shows only these).
+    pub fn capabilities(provider: &str) -> serde_json::Value {
+        match provider {
+            "mcp" => json!({"temperature": false, "top_p": false, "max_tokens": false, "context_window": false, "structured_output": false, "system_prompt": true, "thinking": false, "api_key": false, "discovery": "tools"}),
+            "ollama" => json!({"temperature": true, "top_p": true, "max_tokens": true, "context_window": true, "structured_output": true, "system_prompt": true, "thinking": true, "api_key": false, "discovery": "models"}),
+            _ => json!({"temperature": true, "top_p": true, "max_tokens": true, "context_window": false, "structured_output": true, "system_prompt": true, "thinking": true, "api_key": true, "discovery": "models"}),
+        }
+    }
+
     /// Enough configuration to make a request?
     pub fn is_ready(&self) -> bool {
         match self.provider.as_str() {
@@ -176,13 +237,18 @@ pub fn answer_language(lang: &str) -> &'static str {
 }
 
 pub fn build_request(listing: Value) -> AnalysisRequest {
+    build_request_for(&AiSettings::default(), listing)
+}
+
+/// Like [`build_request`] with the system prompt chosen in the settings.
+pub fn build_request_for(settings: &AiSettings, listing: Value) -> AnalysisRequest {
     // Small local models drift into other languages; repeat the requirement right next to the data.
     let user = format!(
         "Данные объявления (JSON):\n{}\n\nВАЖНО: ответь одним JSON-объектом, а все текстовые поля (summary, pros, risks, hidden_costs) напиши ТОЛЬКО на {} языке.",
         serde_json::to_string_pretty(&listing).unwrap_or_default(),
         answer_language(crate::i18n::lang())
     );
-    AnalysisRequest { kind: Kind::Score, system: SYSTEM_PROMPT.into(), user, listing }
+    AnalysisRequest { kind: Kind::Score, system: settings.effective_prompt(), user, listing }
 }
 
 /// FNV-1a 64: stable across runs and Rust versions (unlike `DefaultHasher`), so cached analyses stay valid.

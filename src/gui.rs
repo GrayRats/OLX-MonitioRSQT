@@ -49,6 +49,9 @@ impl Backend {
     /// Outcome of a bulk action: `action` + JSON (`ok`, `failed`, `summary`, `details`, `failures`, plus `text`/`urls` when the action produces them).
     #[qsignal]
     fn bulk_result(&mut self, action: String, json: String);
+    /// Answer of an AI Setup Center action: `kind` = connection | model | benchmark | retry, `json` = report.
+    #[qsignal]
+    fn setup_result(&mut self, kind: String, json: String);
     #[qsignal]
     fn op_result(&mut self, op: String, ok: bool, message: String);
     /// Reference-data answer: kind = "cities" | "categories", json = list or error text.
@@ -314,7 +317,146 @@ impl Backend {
     #[qslot]
     fn save_ai_settings(&mut self, json: String) {
         let r = serde_json::from_str::<crate::ai::AiSettings>(&json).map_err(anyhow::Error::from).and_then(|s| s.save(&self.core.store));
+        self.core.refresh_secrets();
         self.sync_op("ai_settings", r);
+    }
+
+    /// Run `fut` in the background and deliver its JSON to `setup_result(kind, …)`.
+    fn spawn_setup<F>(&self, kind: &'static str, fut: F)
+    where
+        F: Future<Output = serde_json::Value> + Send + 'static,
+    {
+        let h = self.get_thread_handle();
+        self.get_thread_handle().invoke_mut(|b| b.bump_busy(1));
+        rt().spawn(async move {
+            let v = fut.await;
+            h.invoke_mut(move |b| {
+                b.bump_busy(-1);
+                b.setup_result(kind.to_string(), v.to_string());
+                b.state_changed();
+            });
+        });
+    }
+    fn settings_from(json: &str) -> Result<crate::ai::AiSettings, serde_json::Value> {
+        serde_json::from_str::<crate::ai::AiSettings>(json).map(|s| s.sanitized()).map_err(|e| serde_json::json!({"ok": false, "message": e.to_string()}))
+    }
+    /// Test the provider with the settings currently in the form (saved or not). Lists models / MCP tools.
+    #[qslot]
+    fn ai_test_connection(&self, json: String) {
+        let c = self.core.clone();
+        self.spawn_setup("connection", async move {
+            c.refresh_secrets();
+            match Self::settings_from(&json) {
+                Ok(s) => serde_json::to_value(crate::ai::setup::test_connection(&s).await).unwrap_or_default(),
+                Err(v) => v,
+            }
+        });
+    }
+    /// One test request of the sample listing to the model (answer format is validated).
+    #[qslot]
+    fn ai_test_model(&self, json: String) {
+        let c = self.core.clone();
+        self.spawn_setup("model", async move {
+            match Self::settings_from(&json) {
+                Ok(s) => serde_json::to_value(crate::ai::setup::test_model(&c.store, &s, "test").await).unwrap_or_default(),
+                Err(v) => v,
+            }
+        });
+    }
+    /// Run the same sample listing through several models (`models_json` = JSON array of names).
+    #[qslot]
+    fn ai_benchmark(&self, json: String, models_json: String) {
+        let c = self.core.clone();
+        self.spawn_setup("benchmark", async move {
+            let models: Vec<String> = serde_json::from_str(&models_json).unwrap_or_default();
+            match Self::settings_from(&json) {
+                Ok(s) => serde_json::json!({"rows": crate::ai::setup::benchmark(&c.store, &s, &models).await}),
+                Err(v) => v,
+            }
+        });
+    }
+    #[qslot]
+    fn ai_capabilities(&self, provider: String) -> String {
+        crate::ai::AiSettings::capabilities(&provider).to_string()
+    }
+    #[qslot]
+    fn ai_default_prompt(&self) -> String {
+        crate::ai::SYSTEM_PROMPT.to_string()
+    }
+    /// Is the saved configuration fully local? (badge in the AI tab)
+    #[qslot]
+    fn ai_is_local(&self, json: String) -> bool {
+        Self::settings_from(&json).map(|s| s.is_local()).unwrap_or(false)
+    }
+    #[qslot]
+    fn ai_profiles(&self) -> String {
+        serde_json::to_string(&crate::ai::setup::profile_list(&self.core.store)).unwrap_or_default()
+    }
+    #[qslot]
+    fn ai_profile_save(&mut self, name: String) {
+        let r = crate::ai::setup::profile_save(&self.core.store, &name);
+        self.sync_op("ai_profile", r);
+    }
+    #[qslot]
+    fn ai_profile_activate(&mut self, name: String) {
+        let r = crate::ai::setup::profile_activate(&self.core.store, &name);
+        self.core.refresh_secrets();
+        self.sync_op("ai_settings", r);
+    }
+    #[qslot]
+    fn ai_profile_delete(&mut self, name: String) {
+        let r = crate::ai::setup::profile_delete(&self.core.store, &name);
+        self.sync_op("ai_profile", r);
+    }
+    #[qslot]
+    fn ai_stats(&self) -> String {
+        self.core.store.ai_usage_stats().map(|v| v.to_string()).unwrap_or_default()
+    }
+    #[qslot]
+    fn ai_stats_clear(&mut self) {
+        let r = self.core.store.ai_usage_clear().map(|_| ());
+        self.sync_op("ai_stats", r);
+    }
+    /// The built-in model catalog (families, example names, notes) as JSON.
+    #[qslot]
+    fn ai_catalog(&self) -> String {
+        include_str!("../assets/ai_models.json").to_string()
+    }
+    /// The built-in help (topics in Russian; the GUI translates them with the dictionary).
+    #[qslot]
+    fn help_topics(&self) -> String {
+        include_str!("../assets/help.json").to_string()
+    }
+
+    // ---- diagnostics ----
+    /// History as JSON: `category` = api | mcp | telegram | "" (all).
+    #[qslot]
+    fn diag_list(&self, category: String) -> String {
+        let cat = (!category.is_empty()).then_some(category.as_str());
+        serde_json::to_string(&self.core.store.diag_list(cat, 200).unwrap_or_default()).unwrap_or_default()
+    }
+    /// Plain-text report without secrets: one event (`id` > 0) or the whole filtered history.
+    #[qslot]
+    fn diag_report(&self, category: String, id: String) -> String {
+        let events = match id.parse::<i64>().ok().filter(|i| *i > 0) {
+            Some(i) => self.core.store.diag_get(i).ok().flatten().into_iter().collect(),
+            None => self.core.store.diag_list((!category.is_empty()).then_some(category.as_str()), 200).unwrap_or_default(),
+        };
+        crate::diag::report_text(&events)
+    }
+    #[qslot]
+    fn diag_clear(&mut self) {
+        let r = self.core.store.diag_clear().map(|_| ());
+        self.sync_op("diag", r);
+    }
+    /// Repeat the check behind an event: AI / MCP → connection test, Telegram → ask every bot "who are you".
+    #[qslot]
+    fn diag_retry(&self, category: String) {
+        let c = self.core.clone();
+        self.spawn_setup("retry", async move {
+            let (ok, message) = c.diag_retry(&category).await;
+            serde_json::json!({"ok": ok, "message": message})
+        });
     }
     #[qslot]
     fn test_ai(&self) {

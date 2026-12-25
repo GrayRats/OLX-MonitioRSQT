@@ -59,6 +59,16 @@ ApplicationWindow {
 
     // set by the pane that started a bulk action, so the answer lands in the right place
     property var bulkPane: null
+
+    // ------------------------------------------------ help, teaching hints, confirmation
+    property bool hintsOn: true
+    property string diagCategory: ""
+    property var diagEvents: []
+    function diagReload() { try { diagEvents = JSON.parse(Backend.diag_list(diagCategory)) } catch (e) { diagEvents = [] } }
+    property var helpTopics: []
+    function openHelp(id) { helpDlg.openAt(id) }
+    function setHints(on) { hintsOn = on; Backend.set_setting("ui.hints", on ? "1" : "0") }
+    function confirm(message, okText, action) { confirmDlg.ask(message, okText, action) }
     signal infoChanged()
     signal columnsApplied(string json)
     signal layoutReset()
@@ -150,14 +160,39 @@ ApplicationWindow {
     component IconTab: TabButton {
         id: it
         property string glyph: ""
+        property string tip: ""
         implicitHeight: 46
-        contentItem: RowLayout {
-            spacing: 8
-            Item { Layout.fillWidth: true }
-            SvgIcon { name: it.glyph; size: 20; color: it.checked ? it.palette.buttonText : Qt.alpha(it.palette.buttonText, 0.7); Layout.alignment: Qt.AlignVCenter }
-            Label { text: it.text; font.bold: it.checked; color: it.checked ? it.palette.buttonText : Qt.alpha(it.palette.buttonText, 0.8); Layout.alignment: Qt.AlignVCenter }
-            Item { Layout.fillWidth: true }
+        ToolTip.visible: hovered && tip !== ""
+        ToolTip.delay: 300
+        ToolTip.text: tip
+        contentItem: Item {
+            SvgIcon { anchors.centerIn: parent; name: it.glyph; size: 22; color: it.checked ? it.palette.buttonText : Qt.alpha(it.palette.buttonText, 0.65) }
         }
+    }
+
+    // "?" button: opens the help on a topic. Hidden when the user turned the teaching hints off.
+    component HelpButton: ToolButton {
+        id: hb
+        property string topic: "start"
+        visible: root.hintsOn
+        implicitWidth: 26
+        implicitHeight: 26
+        padding: 0
+        contentItem: Label { text: "?"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; font.bold: true; color: root.th.highlight }
+        background: Rectangle { radius: 13; color: hb.hovered ? Qt.alpha(root.th.highlight, 0.18) : "transparent"; border.color: root.th.highlight; border.width: 1 }
+        ToolTip.visible: hovered
+        ToolTip.delay: 300
+        ToolTip.text: root.tx("Справка: нажмите, чтобы открыть подробное описание")
+        onClicked: root.openHelp(topic)
+    }
+
+    // short explanation under a setting (hidden together with the "?" buttons)
+    component Hint: Label {
+        visible: root.hintsOn
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        opacity: 0.7
+        font.pixelSize: 12
     }
 
     // ------------------------------------------------ listings pane (one per tab: all listings or a single search)
@@ -165,6 +200,8 @@ ApplicationWindow {
         id: pane
         /// 0 = every search; otherwise the pane shows (and filters) this search only.
         property int searchId: 0
+        /// the Favorites tab: only starred listings, whatever the filter bar says
+        property bool favoritesOnly: false
         readonly property var listingModel: lm
         readonly property var defaultWidths: ({ title: 280, price: 110, state: 110, exchange: 100, ai: 60, verdict: 170, description: 260, risks: 220, hidden_costs: 140, city: 130, date: 130, price_history: 170, source: 90, status: 120 })
         readonly property var verdictKeys: [null, "very_good", "good", "interesting", "neutral", "doubtful", "high_risk"]
@@ -242,7 +279,7 @@ ApplicationWindow {
                 state: [null, "new", "used"][stateBox.currentIndex],
                 exchange_only: exchOnlyBox.checked,
                 high_cost_risk: riskBox.checked,
-                favorites_only: favBox.checked,
+                favorites_only: pane.favoritesOnly || favBox.checked,
                 min_price: num(minP.text), max_price: num(maxP.text)
             }))
             Qt.callLater(pane.recount)
@@ -253,7 +290,7 @@ ApplicationWindow {
             exchOnlyBox.checked = false; riskBox.checked = false; favBox.checked = false; minP.text = ""; maxP.text = ""
             applyNow()
         }
-        Component.onCompleted: { if (searchId > 0) applyNow(); recount() }
+        Component.onCompleted: { if (searchId > 0 || favoritesOnly) applyNow(); recount() }
         Timer { id: debounce; interval: 300; onTriggered: pane.applyNow() }
 
         // ---- bulk actions
@@ -285,12 +322,12 @@ ApplicationWindow {
             TCheck { id: ratedBox; text: tx("Показывать только рейтинговые объявления (AI ≥ 80)"); onToggled: pane.applyNow() }
             TCheck { id: exchOnlyBox; text: tx("Возможен обмен"); onToggled: pane.applyNow() }
             TCheck { id: riskBox; text: tx("Высокий риск затрат"); onToggled: pane.applyNow() }
-            TCheck { id: favBox; text: tx("Только избранные"); onToggled: pane.applyNow() }
+            TCheck { id: favBox; visible: !pane.favoritesOnly; text: tx("Только избранные"); onToggled: pane.applyNow() }
             TextField { implicitHeight: 36; id: minP; implicitWidth: 100; placeholderText: tx("цена от"); onTextChanged: debounce.restart() }
             TextField { implicitHeight: 36; id: maxP; implicitWidth: 100; placeholderText: tx("цена до"); onTextChanged: debounce.restart() }
-            IconButton { glyph: "undo"; text: tx("Сбросить"); onClicked: pane.resetFilters() }
-            IconButton { glyph: "columns"; text: tx("Столбцы…"); onClicked: colDlg.openIt(pane) }
-            IconButton { glyph: "download"; text: tx("Экспорт…"); onClicked: exportDlg.openIt(pane, false) }
+            IconButton { glyph: "undo"; text: ""; tip: tx("Сбросить все фильтры"); onClicked: pane.resetFilters() }
+            IconButton { glyph: "columns"; text: ""; tip: tx("Выбрать столбцы таблицы и их порядок"); onClicked: colDlg.openIt(pane) }
+            IconButton { glyph: "download"; text: ""; tip: tx("Экспортировать объявления в XLSX или CSV"); onClicked: exportDlg.openIt(pane, false) }
         }
 
         // bulk action bar: appears as soon as anything is ticked
@@ -311,16 +348,16 @@ ApplicationWindow {
                     text: tx("Выбрано") + ": " + pane.checkedCount
                         + (pane.checkedCount > pane.viewChecked ? "  (" + tx("скрыто фильтром") + ": " + (pane.checkedCount - pane.viewChecked) + ")" : "")
                 }
-                IconButton { glyph: "download"; text: tx("Экспорт"); tip: tx("Выгрузить выбранные в XLSX или CSV"); onClicked: exportDlg.openIt(pane, true) }
-                IconButton { glyph: "star-fill"; text: tx("В избранное"); tip: tx("Добавить выбранные в избранное"); onClicked: pane.issue("favorite_add") }
-                IconButton { glyph: "star"; text: tx("Из избранного"); tip: tx("Убрать выбранные из избранного"); onClicked: pane.issue("favorite_remove") }
-                IconButton { glyph: "pin"; text: tx("Статус"); tip: tx("Сменить статус выбранных"); onClicked: statusMenu.popup() }
-                IconButton { glyph: "copy"; text: tx("Копировать ссылки"); onClicked: pane.issue("copy_links") }
-                IconButton { glyph: "external"; text: tx("Открыть ссылки"); onClicked: pane.issue("open_links") }
-                IconButton { glyph: "sparkle"; text: tx("Сравнить AI"); tip: tx("AI сравнит выбранные объявления (от 2 до 6)"); enabled: pane.checkedCount >= 2 && pane.checkedCount <= 6; onClicked: pane.issue("compare") }
-                IconButton { glyph: "send"; text: tx("Отправить в TG"); tip: tx("Отправить выбранные в Telegram-чат поиска"); onClicked: pane.issue("send_tg") }
-                IconButton { glyph: "trash"; danger: true; text: tx("Удалить"); tip: tx("Исключить выбранные из поиска и списка"); onClicked: pane.askDelete() }
-                IconButton { glyph: "x"; text: tx("Снять выбор"); onClicked: pane.clearChecked() }
+                IconButton { glyph: "download"; text: tx("Экспорт"); tip: tx("Экспортировать выбранные объявления в XLSX или CSV"); onClicked: exportDlg.openIt(pane, true) }
+                IconButton { glyph: "star-fill"; text: ""; tip: tx("Добавить выбранные в избранное"); onClicked: pane.issue("favorite_add") }
+                IconButton { glyph: "star"; text: ""; tip: tx("Убрать выбранные из избранного"); onClicked: pane.issue("favorite_remove") }
+                IconButton { glyph: "pin"; text: tx("Статус"); tip: tx("Сменить статус выбранных объявлений"); onClicked: statusMenu.popup() }
+                IconButton { glyph: "copy"; text: ""; tip: tx("Скопировать ссылки выбранных объявлений"); onClicked: pane.issue("copy_links") }
+                IconButton { glyph: "external"; text: ""; tip: tx("Открыть ссылки выбранных объявлений в браузере"); onClicked: pane.issue("open_links") }
+                IconButton { glyph: "sparkle"; text: "AI"; tip: tx("AI сравнит выбранные объявления (от 2 до 6)"); enabled: pane.checkedCount >= 2 && pane.checkedCount <= 6; onClicked: pane.issue("compare") }
+                IconButton { glyph: "send"; text: "TG"; tip: tx("Отправить выбранные объявления в Telegram-чат их поиска"); onClicked: pane.issue("send_tg") }
+                IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Удалить выбранные: они исчезнут из списков и поисков (вернуть можно в Настройках)"); onClicked: pane.askDelete() }
+                IconButton { glyph: "x"; text: ""; tip: tx("Снять выбор со всех объявлений"); onClicked: pane.clearChecked() }
             }
             Menu {
                 id: statusMenu
@@ -507,7 +544,7 @@ ApplicationWindow {
 
     // ------------------------------------------------ one tab per opened search (saved in ui.open_searches)
     property var openSearches: []
-    readonly property var pageKeys: ["searches", "all"].concat(openSearches.map(i => "s:" + i), ["ai", "tg", "settings"])
+    readonly property var pageKeys: ["searches", "all", "fav"].concat(openSearches.map(i => "s:" + i), ["ai", "diag", "tg", "settings"])
     function setOpenSearches(list) {
         const current = pageKeys[tabs.currentIndex]
         openSearches = list
@@ -570,6 +607,14 @@ ApplicationWindow {
             if (r.failed > 0 && action !== "compare") resultDlg.openWith(r)
         }
     }
+    Connections {
+        target: Backend
+        function onSetup_result(kind, json) {
+            const r = JSON.parse(json)
+            if (kind === "retry") { root.statusOk = r.ok; root.status = r.message; root.diagReload() }
+            else aiTab.onSetup(kind, r)
+        }
+    }
     // reference data answers (cities / categories) for the search dialog
     signal aiLoaded()
     signal notifyLoaded()
@@ -608,6 +653,8 @@ ApplicationWindow {
         // language and theme first: everything below is drawn with them
         root.dict = JSON.parse(Backend.dictionary(Backend.language()))
         root.lang = Backend.language()
+        root.hintsOn = Backend.get_setting("ui.hints") !== "0"
+        try { root.helpTopics = JSON.parse(Backend.help_topics()).topics } catch (e) { root.helpTopics = [] }
         const savedTheme = Backend.get_setting("ui.theme")
         if (themes[savedTheme]) themeKey = savedTheme
         reload()
@@ -628,8 +675,9 @@ ApplicationWindow {
 
     header: TabBar {
         id: tabs
-        IconTab { glyph: "search"; text: tx("Поиски") }
-        IconTab { glyph: "list"; text: tx("Найденные объявления") }
+        IconTab { glyph: "search"; tip: tx("Поиски: список и управление поисками") }
+        IconTab { glyph: "list"; tip: tx("Найденные объявления: все поиски вместе") }
+        IconTab { glyph: "star-fill"; tip: tx("Избранное: объявления, отмеченные звездой") }
         Repeater {
             model: root.openSearches
             delegate: TabButton {
@@ -651,9 +699,10 @@ ApplicationWindow {
                 }
             }
         }
-        IconTab { glyph: "sparkle"; text: tx("AI-анализ") }
-        IconTab { glyph: "send"; text: tx("Telegram (боты и чаты)") }
-        IconTab { glyph: "sliders"; text: tx("Настройки") }
+        IconTab { glyph: "sparkle"; tip: tx("AI-анализ: подключение, модели и результаты") }
+        IconTab { glyph: "alert"; tip: tx("Диагностика: ошибки API, MCP и Telegram") }
+        IconTab { glyph: "send"; tip: tx("Telegram: боты и чаты") }
+        IconTab { glyph: "sliders"; tip: tx("Настройки") }
     }
 
     // what the app is busy with right now: operations, polling OLX, AI analysis
@@ -718,13 +767,14 @@ ApplicationWindow {
                             Label { visible: root.appState.checking.indexOf(modelData.id) >= 0; text: tx("⟳ проверяется…"); color: root.th.info }
                             Item { Layout.fillWidth: true }
                             IconButton { glyph: "list"; highlighted: true; text: tx("Результаты"); tip: tx("Открыть результаты этого поиска в отдельной вкладке"); onClicked: root.openSearch(modelData.id) }
-                            IconButton { glyph: "refresh"; text: tx("Проверить"); onClicked: Backend.run_search(String(modelData.id)) }
+                            IconButton { glyph: "refresh"; text: ""; tip: tx("Проверить этот поиск сейчас"); onClicked: Backend.run_search(String(modelData.id)) }
                             IconButton { glyph: modelData.active ? "pause" : "play";
-                                text: modelData.active ? tx("Пауза") : tx("Старт")
+                                text: ""
+                                tip: modelData.active ? tx("Поставить поиск на паузу") : tx("Запустить поиск")
                                 onClicked: Backend.set_search_active(String(modelData.id), !modelData.active)
                             }
-                            IconButton { glyph: "edit"; text: tx("Править"); onClicked: searchDlg.openEdit(modelData) }
-                            IconButton { glyph: "trash"; danger: true; text: tx("Удалить"); onClicked: Backend.delete_search(String(modelData.id)) }
+                            IconButton { glyph: "edit"; text: ""; tip: tx("Править настройки поиска"); onClicked: searchDlg.openEdit(modelData) }
+                            IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Удалить поиск вместе с найденными объявлениями (необратимо)"); onClicked: root.confirm(tx("Удалить поиск и все его найденные объявления?") + " «" + modelData.name + "»", tx("Удалить"), function () { Backend.delete_search(String(modelData.id)) }) }
                         }
                         Label {
                             Layout.fillWidth: true
@@ -761,12 +811,13 @@ ApplicationWindow {
 
         // ------------------------------------------------ all listings + one pane per opened search
         ListingsPane { searchId: 0 }
+        ListingsPane { searchId: 0; favoritesOnly: true }
         Repeater {
             model: root.openSearches
             delegate: ListingsPane { required property int modelData; searchId: modelData }
         }
 
-        // ------------------------------------------------ AI analysis
+        // ------------------------------------------------ AI Setup Center
         ScrollView {
             id: aiScroll
             contentWidth: availableWidth
@@ -775,141 +826,644 @@ ApplicationWindow {
             ColumnLayout {
                 id: aiTab
                 width: aiScroll.availableWidth
-                spacing: 12
+                spacing: 10
 
                 readonly property var providerKeys: ["mcp", "openai", "ollama"]
+                readonly property string provider: providerKeys[Math.max(0, provBox.currentIndex)]
+                readonly property var caps: JSON.parse(Backend.ai_capabilities(provider))
+                property var discovered: []
+                property var connRep: null
+                property var modelRep: null
+                property var benchRep: null
+                property bool busyConn: false
+                property bool busyModel: false
+                property bool busyBench: false
+                property bool custom: false
+                property var stats: ({ usage: {}, tests: {}, by_model: [] })
+                property var profiles: []
+                property bool localMode: false
+                property string defaultPrompt: Backend.ai_default_prompt()
+
+                function setModelText(t) { modelBox.editText = t; modelBox.currentIndex = discovered.indexOf(t) }
                 function load() {
                     const s = root.aiState.settings || {}
                     enabledSw.checked = !!s.enabled
                     provBox.currentIndex = Math.max(0, providerKeys.indexOf(s.provider))
-                    modelF.text = s.model || ""; endpointF.text = s.endpoint || ""
-                    cmdF.text = s.mcp_command || ""; toolF.text = s.mcp_tool || "analyze_listing"
+                    setModelText(s.model || ""); endpointF.text = s.endpoint || ""
+                    cmdF.text = s.mcp_command || ""; toolF.text = s.mcp_tool || "analyze_listing"; compareToolF.text = s.mcp_compare_tool || "compare_listings"
+                    envF.text = s.mcp_env || ""
                     keyEnvF.text = s.api_key_env || ""
                     tokSb.value = s.max_tokens || 2048; thinkCb.checked = !!s.disable_thinking
                     parSb.value = s.max_parallel || 2; rpmSb.value = s.requests_per_minute || 20; toSb.value = s.timeout_s || 90
+                    retrySb.value = s.retries || 3
                     dropCb.checked = s.analyze_on_price_drop !== false
+                    tempSl.value = s.temperature !== undefined ? s.temperature : 0
+                    topPCb.checked = s.top_p !== null && s.top_p !== undefined
+                    topPSl.value = topPCb.checked ? s.top_p : 1
+                    ctxSb.value = s.context_window || 0
+                    structCb.checked = s.structured_output !== false
+                    promptF.text = (s.system_prompt && s.system_prompt.trim() !== "") ? s.system_prompt : defaultPrompt
+                    priceInF.text = s.price_in ? String(s.price_in) : ""; priceOutF.text = s.price_out ? String(s.price_out) : ""
+                    refreshLocal(); reloadProfiles(); reloadStats()
                 }
+                function num(t) { const v = parseFloat(String(t).replace(",", ".")); return isNaN(v) ? 0 : v }
                 function collect() {
+                    const prompt = promptF.text.trim() === defaultPrompt.trim() ? "" : promptF.text
                     return JSON.stringify({
-                        enabled: enabledSw.checked, provider: providerKeys[provBox.currentIndex], model: modelF.text,
-                        endpoint: endpointF.text, mcp_command: cmdF.text, mcp_tool: toolF.text, api_key_env: keyEnvF.text,
-                        max_tokens: tokSb.value, disable_thinking: thinkCb.checked, max_parallel: parSb.value, requests_per_minute: rpmSb.value, timeout_s: toSb.value, analyze_on_price_drop: dropCb.checked
+                        enabled: enabledSw.checked, provider: provider, model: modelBox.editText.trim(),
+                        endpoint: endpointF.text, mcp_command: cmdF.text, mcp_tool: toolF.text, mcp_compare_tool: compareToolF.text, mcp_env: envF.text,
+                        api_key_env: keyEnvF.text, max_tokens: tokSb.value, disable_thinking: thinkCb.checked,
+                        max_parallel: parSb.value, requests_per_minute: rpmSb.value, timeout_s: toSb.value, retries: retrySb.value,
+                        analyze_on_price_drop: dropCb.checked, temperature: tempSl.value, top_p: topPCb.checked ? topPSl.value : null,
+                        context_window: ctxSb.value, structured_output: structCb.checked, system_prompt: prompt,
+                        price_in: num(priceInF.text), price_out: num(priceOutF.text)
                     })
                 }
+                function refreshLocal() { localMode = Backend.ai_is_local(collect()) }
+                function reloadProfiles() { profiles = JSON.parse(Backend.ai_profiles()) }
+                function reloadStats() { try { stats = JSON.parse(Backend.ai_stats()) } catch (e) { } }
+                function onSetup(kind, r) {
+                    if (kind === "connection") {
+                        busyConn = false; connRep = r
+                        if (r.models && r.models.length > 0) { const cur = modelBox.editText; discovered = r.models; setModelText(cur) }
+                    } else if (kind === "model") { busyModel = false; modelRep = r; reloadStats() }
+                    else if (kind === "benchmark") { busyBench = false; benchRep = r.rows || []; reloadStats() }
+                }
+                function saveNow() { Backend.save_ai_settings(collect()) }
                 Component.onCompleted: load()
                 Connections { target: root; function onAiLoaded() { aiTab.load() } }
+                Connections { target: root; function onLangChanged() { aiTab.defaultPrompt = Backend.ai_default_prompt() } }
 
-                GroupBox {
-                    title: tx("Подключение к модели")
-                    Layout.fillWidth: true
-                    Layout.margins: 12
-                    GridLayout {
-                        anchors.fill: parent
-                        columns: 2
-                        columnSpacing: 12
-                        rowSpacing: 8
-
-                        Label { text: tx("AI-анализ") }
-                        Switch { id: enabledSw; text: checked ? tx("включён") : tx("выключен (мониторинг работает без него)") }
-                        Label { text: tx("Провайдер") }
-                        ComboBox { implicitHeight: 36; id: provBox; Layout.fillWidth: true; model: [tx("MCP-сервер"), tx("OpenAI-совместимый API"), tx("Ollama")] }
-                        Label { text: provBox.currentIndex === 0 ? tx("Адрес MCP (HTTP)") : provBox.currentIndex === 1 ? tx("URL API (…/v1)") : tx("URL Ollama") }
-                        TextField { implicitHeight: 36; id: endpointF; Layout.fillWidth: true; placeholderText: provBox.currentIndex === 0 ? "http://127.0.0.1:8000/mcp" : provBox.currentIndex === 1 ? "http://127.0.0.1:1234/v1" : "http://127.0.0.1:11434" }
-                        Label { text: tx("Модель"); opacity: provBox.currentIndex === 0 ? 0.6 : 1 }
-                        TextField { implicitHeight: 36; id: modelF; Layout.fillWidth: true; placeholderText: provBox.currentIndex === 0 ? tx("(необязательно, только подпись)") : tx("название модели") }
-                        Label { text: tx("Команда MCP (stdio)"); visible: provBox.currentIndex === 0 }
-                        TextField { implicitHeight: 36; id: cmdF; Layout.fillWidth: true; visible: provBox.currentIndex === 0; placeholderText: tx("например: npx -y my-mcp-server (вместо адреса)") }
-                        Label { text: tx("Инструмент MCP"); visible: provBox.currentIndex === 0 }
-                        TextField { implicitHeight: 36; id: toolF; Layout.fillWidth: true; visible: provBox.currentIndex === 0 }
-                        Label { text: tx("Переменная с API-ключом"); visible: provBox.currentIndex === 1 }
-                        TextField { implicitHeight: 36; id: keyEnvF; Layout.fillWidth: true; visible: provBox.currentIndex === 1; placeholderText: tx("имя переменной окружения, например OPENAI_API_KEY (сам ключ не хранится)") }
-                        Label { text: tx("Макс. токенов ответа") }
-                        SpinBox { implicitHeight: 36; id: tokSb; from: 256; to: 32768; stepSize: 256; value: 2048; editable: true }
-                        Label { text: tx("Режим размышлений"); visible: provBox.currentIndex !== 0 }
-                        TCheck { id: thinkCb; visible: provBox.currentIndex !== 0; text: tx("отключить (для моделей с thinking, например Qwen3)") }
-                        Label { text: tx("Параллельных задач") }
-                        SpinBox { implicitHeight: 36; id: parSb; from: 1; to: 8; value: 2; editable: true }
-                        Label { text: tx("Запросов в минуту") }
-                        SpinBox { implicitHeight: 36; id: rpmSb; from: 1; to: 600; value: 20; editable: true }
-                        Label { text: tx("Тайм-аут, сек") }
-                        SpinBox { implicitHeight: 36; id: toSb; from: 10; to: 600; value: 90; editable: true }
-                        Label { text: tx("При снижении цены") }
-                        TCheck { id: dropCb; checked: true; text: tx("анализировать повторно") }
-
-                        Item { Layout.preferredHeight: 1 }
-                        RowLayout {
-                            IconButton { highlighted: true; glyph: "save"; text: tx("Сохранить"); onClicked: Backend.save_ai_settings(aiTab.collect()) }
-                            IconButton { glyph: "check"; text: tx("Проверить подключение"); onClicked: { Backend.save_ai_settings(aiTab.collect()); Backend.test_ai() } }
-                        }
-                    }
-                }
-
-                GroupBox {
-                    title: tx("Очередь и ошибки")
-                    Layout.fillWidth: true
-                    Layout.margins: 12
-            ColumnLayout {
-                id: queueView
-                Layout.fillWidth: true
-
-                Label {
-                    font.bold: true
-                    text: tx("Очередь анализа: в очереди ") + root.aiState.queued
-                          + tx(", в работе ") + root.aiState.running
-                          + tx(", с ошибкой ") + root.aiState.failed
-                }
-
-                ListView {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: root.aiState.jobs.length === 0 ? 0 : Math.min(180, root.aiState.jobs.length * 26)
-                    visible: root.aiState.jobs.length > 0
-                    clip: true
-                    spacing: 2
-                    model: root.aiState.jobs
-                    ScrollBar.vertical: ScrollBar {}
-                    delegate: RowLayout {
-                        required property var modelData
-                        width: ListView.view.width
-                        Label {
-                            Layout.preferredWidth: 90
-                            text: modelData.status === "running" ? tx("▶ в работе")
-                                : modelData.status === "failed" ? tx("✖ ошибка")
-                                : tx("⏳ ожидает")
-                            color: modelData.status === "failed" ? root.th.bad : palette.text
-                        }
-                        Label {
-                            Layout.fillWidth: true
-                            elide: Text.ElideRight
-                            text: (modelData.title ? modelData.title : (modelData.domain + " #" + modelData.listing_id))
-                                  + (modelData.error ? "  —  " + modelData.error : "")
-                        }
-                        Label {
-                            opacity: 0.6
-                            text: "×" + modelData.attempts
-                        }
-                    }
-                }
-
-                Label {
-                    opacity: 0.6
-                    visible: root.aiState.jobs.length === 0
-                    text: tx("Очередь пуста")
-                }
-
+                // ---- header
                 RowLayout {
-                    IconButton { glyph: "refresh";
-                        text: tx("Повторить ошибочные")
-                        enabled: root.aiState.failed > 0
-                        onClicked: Backend.ai_retry_failed()
+                    Layout.fillWidth: true
+                    Layout.margins: 12
+                    spacing: 10
+                    Label { text: tx("AI-анализ"); font.bold: true; font.pixelSize: 18 }
+                    HelpButton { topic: "ai_overview" }
+                    Rectangle {
+                        visible: aiTab.localMode
+                        radius: 10
+                        color: Qt.alpha(root.th.good, 0.18)
+                        border.color: root.th.good
+                        implicitWidth: lbl.implicitWidth + 20
+                        implicitHeight: 24
+                        Label { id: lbl; anchors.centerIn: parent; text: "● " + tx("локально"); color: root.th.good; font.pixelSize: 12; font.bold: true }
+                        ToolTip.visible: ma.containsMouse
+                        ToolTip.text: tx("Автономный режим: сервер на этом компьютере или в локальной сети, текст объявлений не уходит в интернет")
+                        MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true }
                     }
-                    IconButton { glyph: "trash"; danger: true;
-                        text: tx("Очистить ошибки")
-                        enabled: root.aiState.failed > 0
-                        onClicked: Backend.ai_clear_failed()
+                    Label { visible: aiScroll.visible && root.appState.ai && root.appState.ai.profile; text: tx("Профиль") + ": " + (root.appState.ai ? root.appState.ai.profile : ""); opacity: 0.7 }
+                    Item { Layout.fillWidth: true }
+                    Switch { id: enabledSw; text: checked ? tx("включён") : tx("выключен (мониторинг работает без него)") }
+                }
+
+                TabBar {
+                    id: aiSections
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 12
+                    Layout.rightMargin: 12
+                    TabButton { text: tx("Подключение") }
+                    TabButton { text: tx("Модель") }
+                    TabButton { text: tx("Профили") }
+                    TabButton { text: tx("Промпт") }
+                    TabButton { text: tx("Сравнение") }
+                    TabButton { text: tx("Статистика") }
+                    TabButton { text: tx("Каталог") }
+                    TabButton { text: tx("Очередь") }
+                }
+
+                StackLayout {
+                    id: aiStack
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 12
+                    Layout.rightMargin: 12
+                    Layout.preferredHeight: aiStack.children[aiStack.currentIndex] ? aiStack.children[aiStack.currentIndex].implicitHeight : 0
+                    currentIndex: aiSections.currentIndex
+
+                    // ======== 1. connection
+                    ColumnLayout {
+                        spacing: 8
+                        RowLayout {
+                            Label { text: tx("Тип провайдера"); font.bold: true }
+                            HelpButton { topic: "ai_providers" }
+                        }
+                        ComboBox {
+                            id: provBox
+                            implicitHeight: 36
+                            Layout.fillWidth: true
+                            model: [tx("MCP-сервер"), tx("OpenAI-совместимый API"), tx("Ollama")]
+                            onActivated: { aiTab.discovered = []; aiTab.connRep = null; aiTab.refreshLocal() }
+                        }
+                        Hint { text: aiTab.provider === "mcp" ? tx("Приложение вызывает инструмент на вашем MCP-сервере; модель и ключи настраиваются на стороне сервера.") : aiTab.provider === "openai" ? tx("Прямой запрос к OpenAI или совместимому серверу (LM Studio, llama.cpp, vLLM, OpenRouter).") : tx("Локальный сервер Ollama: данные не покидают компьютер, ключ не нужен.") }
+
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: 2
+                            columnSpacing: 12
+                            rowSpacing: 8
+
+                            Label { text: aiTab.provider === "mcp" ? tx("Адрес MCP (HTTP)") : aiTab.provider === "openai" ? tx("URL API (…/v1)") : tx("URL Ollama") }
+                            TextField {
+                                id: endpointF
+                                implicitHeight: 36
+                                Layout.fillWidth: true
+                                onTextChanged: aiTab.refreshLocal()
+                                placeholderText: aiTab.provider === "mcp" ? "http://127.0.0.1:8000/mcp" : aiTab.provider === "openai" ? "http://127.0.0.1:1234/v1" : "http://127.0.0.1:11434"
+                            }
+                            Label { text: tx("Команда MCP (stdio)"); visible: aiTab.provider === "mcp" }
+                            TextField { id: cmdF; implicitHeight: 36; Layout.fillWidth: true; visible: aiTab.provider === "mcp"; placeholderText: tx("например: npx -y my-mcp-server (вместо адреса)") }
+                            Label { text: tx("Окружение MCP"); visible: aiTab.provider === "mcp"; Layout.alignment: Qt.AlignTop }
+                            ColumnLayout {
+                                visible: aiTab.provider === "mcp"
+                                Layout.fillWidth: true
+                                TextArea { id: envF; Layout.fillWidth: true; implicitHeight: 64; placeholderText: tx("по строке: NAME=значение (секреты лучше передавать через окружение запуска)"); wrapMode: TextEdit.Wrap }
+                                Hint { text: tx("Строка NAME без значения передаёт переменную из окружения приложения. Значения не показываются в диагностике.") }
+                            }
+                            Label { text: tx("Инструмент MCP"); visible: aiTab.provider === "mcp" }
+                            TextField { id: toolF; implicitHeight: 36; Layout.fillWidth: true; visible: aiTab.provider === "mcp" }
+                            Label { text: tx("Инструмент сравнения"); visible: aiTab.provider === "mcp" }
+                            TextField { id: compareToolF; implicitHeight: 36; Layout.fillWidth: true; visible: aiTab.provider === "mcp" }
+                            Label { text: tx("Переменная с API-ключом"); visible: aiTab.caps.api_key }
+                            TextField { id: keyEnvF; implicitHeight: 36; Layout.fillWidth: true; visible: aiTab.caps.api_key; placeholderText: tx("имя переменной окружения, например OPENAI_API_KEY (сам ключ не хранится)") }
+                        }
+                        Hint { visible: aiTab.caps.api_key; text: tx("Сам ключ нигде не сохраняется: приложение читает его из переменной окружения при каждом запросе.") }
+
+                        RowLayout {
+                            spacing: 8
+                            IconButton {
+                                glyph: "refresh"; highlighted: true
+                                text: aiTab.busyConn ? tx("Проверка…") : tx("Проверить")
+                                enabled: !aiTab.busyConn
+                                tip: tx("Проверка подключения: связь с провайдером, список моделей или инструментов MCP")
+                                onClicked: { aiTab.busyConn = true; aiTab.connRep = null; Backend.ai_test_connection(aiTab.collect()) }
+                            }
+                            IconButton { glyph: "save"; text: tx("Сохранить"); tip: tx("Сохранить настройки AI"); onClicked: aiTab.saveNow() }
+                            BusyIndicator { running: aiTab.busyConn; visible: aiTab.busyConn; implicitWidth: 24; implicitHeight: 24 }
+                        }
+
+                        Frame {
+                            visible: aiTab.connRep !== null
+                            Layout.fillWidth: true
+                            ColumnLayout {
+                                anchors.fill: parent
+                                spacing: 4
+                                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; font.bold: true; color: aiTab.connRep && aiTab.connRep.ok ? root.th.good : root.th.bad; text: (aiTab.connRep && aiTab.connRep.ok ? "✔ " : "✖ ") + (aiTab.connRep ? aiTab.connRep.message : "") }
+                                Label { visible: aiTab.connRep !== null; opacity: 0.7; text: aiTab.connRep ? aiTab.connRep.ms + " " + tx("мс") + (aiTab.connRep.local ? "  ·  " + tx("локально") : "") : "" }
+                                Label { visible: aiTab.connRep && aiTab.connRep.model_present === false; color: root.th.warn; Layout.fillWidth: true; wrapMode: Text.Wrap; text: tx("Выбранной модели нет в списке сервера: выберите модель из списка на вкладке «Модель»") }
+                                Label { visible: aiTab.connRep && !aiTab.connRep.ok && aiTab.connRep.steps && aiTab.connRep.steps.length > 0; font.bold: true; text: tx("Как исправить") }
+                                Repeater { model: aiTab.connRep && !aiTab.connRep.ok ? aiTab.connRep.steps : []; delegate: Label { required property string modelData; required property int index; Layout.fillWidth: true; wrapMode: Text.Wrap; text: (index + 1) + ". " + modelData } }
+                                RowLayout {
+                                    visible: aiTab.connRep && !aiTab.connRep.ok
+                                    IconButton { glyph: "alert"; text: tx("Подробнее"); tip: tx("Открыть в Диагностике"); onClicked: { root.diagCategory = aiTab.provider === "mcp" ? "mcp" : "api"; tabs.currentIndex = root.pageKeys.indexOf("diag") } }
+                                }
+                                Label { visible: aiTab.connRep && aiTab.connRep.tools && aiTab.connRep.tools.length > 0; font.bold: true; text: tx("Инструменты MCP") }
+                                Repeater {
+                                    model: aiTab.connRep && aiTab.connRep.tools ? aiTab.connRep.tools : []
+                                    delegate: Label { required property var modelData; Layout.fillWidth: true; wrapMode: Text.Wrap; text: "• " + modelData[0] + (modelData[1] ? " — " + modelData[1] : "") }
+                                }
+                            }
+                        }
+                    }
+
+                    // ======== 2. model and parameters
+                    ColumnLayout {
+                        spacing: 8
+                        RowLayout {
+                            Label { text: tx("Модель"); font.bold: true }
+                            HelpButton { topic: "ai_models" }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            ComboBox {
+                                id: modelBox
+                                implicitHeight: 36
+                                Layout.fillWidth: true
+                                editable: true
+                                model: aiTab.discovered
+                                onActivated: editText = currentText
+                            }
+                            IconButton {
+                                glyph: "list"
+                                text: ""
+                                tip: aiTab.provider === "mcp" ? tx("Показать инструменты MCP сервера") : tx("Получить список моделей у провайдера")
+                                enabled: !aiTab.busyConn
+                                onClicked: { aiTab.busyConn = true; Backend.ai_test_connection(aiTab.collect()); aiSections.currentIndex = 0 }
+                            }
+                        }
+                        Hint { text: aiTab.provider === "mcp" ? tx("Для MCP имя модели необязательно: это только подпись, модель выбирает сервер.") : tx("Выберите модель из списка или введите имя вручную. Доступность модели зависит от провайдера и тарифа: проверьте её кнопкой «Проверить модель».") }
+                        Label { visible: aiTab.connRep && aiTab.connRep.model_present === false; color: root.th.warn; Layout.fillWidth: true; wrapMode: Text.Wrap; text: tx("Выбранной модели нет в списке сервера") }
+                        RowLayout {
+                            spacing: 8
+                            IconButton {
+                                glyph: "sparkle"; highlighted: true
+                                text: aiTab.busyModel ? tx("Запрос…") : tx("Проверить модель")
+                                enabled: !aiTab.busyModel
+                                tip: tx("Тестовый запрос к модели: оценка встроенного объявления и проверка формата ответа")
+                                onClicked: { aiTab.busyModel = true; aiTab.modelRep = null; Backend.ai_test_model(aiTab.collect()) }
+                            }
+                            IconButton { glyph: "save"; text: tx("Сохранить"); tip: tx("Сохранить настройки AI"); onClicked: aiTab.saveNow() }
+                            BusyIndicator { running: aiTab.busyModel; visible: aiTab.busyModel; implicitWidth: 24; implicitHeight: 24 }
+                        }
+                        Frame {
+                            visible: aiTab.modelRep !== null
+                            Layout.fillWidth: true
+                            ColumnLayout {
+                                anchors.fill: parent
+                                spacing: 4
+                                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; font.bold: true; color: aiTab.modelRep && aiTab.modelRep.ok ? root.th.good : root.th.bad
+                                    text: aiTab.modelRep ? (aiTab.modelRep.ok ? "✔ " + tx("Оценка тестового объявления") + ": " + aiTab.modelRep.score + " — " + aiTab.modelRep.verdict : "✖ " + aiTab.modelRep.message) : "" }
+                                Label { visible: aiTab.modelRep && aiTab.modelRep.ok; Layout.fillWidth: true; wrapMode: Text.Wrap; text: aiTab.modelRep ? aiTab.modelRep.summary : "" }
+                                Label { opacity: 0.7; Layout.fillWidth: true; wrapMode: Text.Wrap
+                                    text: aiTab.modelRep ? aiTab.modelRep.model + " · " + aiTab.modelRep.ms + " " + tx("мс")
+                                        + (aiTab.modelRep.prompt_tokens !== null ? " · " + tx("токены") + ": " + aiTab.modelRep.prompt_tokens + " + " + aiTab.modelRep.completion_tokens : "")
+                                        + (aiTab.modelRep.cost !== null ? " · " + tx("стоимость") + ": " + aiTab.modelRep.cost.toFixed(5) : "") : "" }
+                                Repeater { model: aiTab.modelRep && !aiTab.modelRep.ok ? aiTab.modelRep.steps : []; delegate: Label { required property string modelData; required property int index; Layout.fillWidth: true; wrapMode: Text.Wrap; text: (index + 1) + ". " + modelData } }
+                            }
+                        }
+
+                        Rectangle { Layout.fillWidth: true; height: 1; color: root.th.mid }
+                        RowLayout {
+                            Label { text: tx("Параметры модели"); font.bold: true }
+                            HelpButton { topic: "ai_params" }
+                        }
+                        Hint { visible: !aiTab.caps.temperature; text: tx("У MCP-сервера параметры генерации задаёт сам сервер, поэтому здесь они не показываются.") }
+
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: 2
+                            columnSpacing: 12
+                            rowSpacing: 8
+                            // model parameters: only those the provider honours
+                            Label { visible: aiTab.caps.temperature; text: tx("Температура") }
+                            RowLayout {
+                                visible: aiTab.caps.temperature
+                                Slider { id: tempSl; Layout.fillWidth: true; from: 0; to: 2; stepSize: 0.05; ToolTip.visible: hovered; ToolTip.text: tx("Температура: чем ниже, тем стабильнее ответ. Для оценок рекомендуется 0–0,3") }
+                                Label { text: tempSl.value.toFixed(2); Layout.preferredWidth: 40 }
+                            }
+                            Label { visible: aiTab.caps.top_p; text: "Top P" }
+                            RowLayout {
+                                visible: aiTab.caps.top_p
+                                TCheck { id: topPCb; text: tx("задать"); ToolTip.visible: hovered; ToolTip.text: tx("Top P: доля вероятных слов, из которых выбирается ответ. Обычно меняют либо температуру, либо Top P") }
+                                Slider { id: topPSl; enabled: topPCb.checked; Layout.fillWidth: true; from: 0.05; to: 1; stepSize: 0.05 }
+                                Label { text: topPSl.value.toFixed(2); Layout.preferredWidth: 40; opacity: topPCb.checked ? 1 : 0.4 }
+                            }
+                            Label { visible: aiTab.caps.max_tokens; text: tx("Макс. токенов ответа") }
+                            SpinBox { id: tokSb; visible: aiTab.caps.max_tokens; implicitHeight: 36; from: 256; to: 32768; stepSize: 256; value: 2048; editable: true; ToolTip.visible: hovered; ToolTip.text: tx("Предел длины ответа. Слишком малое значение обрывает ответ; моделям с размышлениями нужен запас") }
+                            Label { visible: aiTab.caps.context_window; text: tx("Контекстное окно") }
+                            SpinBox { id: ctxSb; visible: aiTab.caps.context_window; implicitHeight: 36; from: 0; to: 1000000; stepSize: 1024; value: 0; editable: true; ToolTip.visible: hovered; ToolTip.text: tx("Сколько токенов модель обрабатывает за запрос (Ollama num_ctx). 0 — значение по умолчанию модели") }
+                            Label { visible: aiTab.caps.structured_output; text: tx("Структурированный ответ") }
+                            TCheck { id: structCb; visible: aiTab.caps.structured_output; checked: true; text: tx("требовать JSON по схеме"); ToolTip.visible: hovered; ToolTip.text: tx("Просит сервер вернуть JSON по схеме. Отключите, если сервер не поддерживает эту функцию: ответ всё равно проверяется") }
+                            Label { visible: aiTab.caps.thinking; text: tx("Режим размышлений") }
+                            TCheck { id: thinkCb; visible: aiTab.caps.thinking; text: tx("отключить (для моделей с thinking, например Qwen3)") }
+                        }
+
+                        Rectangle { Layout.fillWidth: true; height: 1; color: root.th.mid }
+                        Label { text: tx("Параметры провайдера и анализа"); font.bold: true }
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: 2
+                            columnSpacing: 12
+                            rowSpacing: 8
+                            Label { text: tx("Тайм-аут, сек") }
+                            SpinBox { id: toSb; implicitHeight: 36; from: 10; to: 600; value: 90; editable: true; ToolTip.visible: hovered; ToolTip.text: tx("Сколько ждать ответ провайдера. Локальным моделям нужно больше времени") }
+                            Label { text: tx("Повторов на задание") }
+                            SpinBox { id: retrySb; implicitHeight: 36; from: 1; to: 10; value: 3; editable: true; ToolTip.visible: hovered; ToolTip.text: tx("Сколько раз пробовать задание, прежде чем пометить его ошибочным") }
+                            Label { text: tx("Параллельных задач") }
+                            SpinBox { id: parSb; implicitHeight: 36; from: 1; to: 8; value: 2; editable: true; ToolTip.visible: hovered; ToolTip.text: tx("Одновременных запросов к провайдеру") }
+                            Label { text: tx("Запросов в минуту") }
+                            SpinBox { id: rpmSb; implicitHeight: 36; from: 1; to: 600; value: 20; editable: true; ToolTip.visible: hovered; ToolTip.text: tx("Предел частоты запросов: защита от лимитов и лишних расходов") }
+                            Label { text: tx("При снижении цены") }
+                            TCheck { id: dropCb; checked: true; text: tx("анализировать повторно") }
+                            Label { text: tx("Цена за 1 млн токенов, вход") }
+                            TextField { id: priceInF; implicitHeight: 36; implicitWidth: 120; placeholderText: tx("неизвестно"); ToolTip.visible: hovered; ToolTip.text: tx("Необязательно: нужна только для оценки расходов в статистике и сравнении") }
+                            Label { text: tx("Цена за 1 млн токенов, выход") }
+                            TextField { id: priceOutF; implicitHeight: 36; implicitWidth: 120; placeholderText: tx("неизвестно") }
+                        }
+                        IconButton { glyph: "save"; highlighted: true; text: tx("Сохранить"); onClicked: aiTab.saveNow() }
+                    }
+
+                    // ======== 3. profiles
+                    ColumnLayout {
+                        spacing: 8
+                        RowLayout {
+                            Label { text: tx("Профили конфигурации"); font.bold: true }
+                            HelpButton { topic: "ai_profiles" }
+                        }
+                        Hint { text: tx("Профиль — сохранённый набор настроек AI. Переключайтесь между локальной и облачной моделью одним щелчком. Ключи в профили не попадают.") }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            TextField { id: profNameF; implicitHeight: 36; Layout.fillWidth: true; placeholderText: tx("имя профиля, например «локальный»") }
+                            IconButton { glyph: "save"; text: tx("Сохранить как"); enabled: profNameF.text.trim().length > 0; tip: tx("Сохранить текущие настройки как профиль"); onClicked: { aiTab.saveNow(); Backend.ai_profile_save(profNameF.text); profNameF.text = ""; Qt.callLater(aiTab.reloadProfiles) } }
+                        }
+                        Label { visible: aiTab.profiles.length === 0; opacity: 0.6; text: tx("Профилей пока нет") }
+                        Repeater {
+                            model: aiTab.profiles
+                            delegate: Frame {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                RowLayout {
+                                    anchors.fill: parent
+                                    Label { text: (modelData.active ? "● " : "") + modelData.name; font.bold: true }
+                                    Label { Layout.fillWidth: true; elide: Text.ElideRight; opacity: 0.7; text: modelData.provider + " · " + modelData.model }
+                                    Label { visible: modelData.local; color: root.th.good; text: tx("локально") }
+                                    IconButton { glyph: "check"; text: ""; enabled: !modelData.active; tip: tx("Переключиться на этот профиль"); onClicked: { Backend.ai_profile_activate(modelData.name); Qt.callLater(aiTab.reloadProfiles) } }
+                                    IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Удалить профиль (сами настройки остаются)"); onClicked: root.confirm(tx("Удалить профиль?") + " «" + modelData.name + "»", tx("Удалить"), function () { Backend.ai_profile_delete(modelData.name); Qt.callLater(aiTab.reloadProfiles) }) }
+                                }
+                            }
+                        }
+                    }
+
+                    // ======== 4. prompt
+                    ColumnLayout {
+                        spacing: 8
+                        RowLayout {
+                            Label { text: tx("Системный промпт"); font.bold: true }
+                            HelpButton { topic: "ai_prompt" }
+                            Label { visible: promptF.text.trim() !== aiTab.defaultPrompt.trim(); color: root.th.warn; text: "● " + tx("изменён") }
+                        }
+                        Hint { text: tx("Инструкция модели. Ответ должен оставаться одним JSON-объектом с полями score, summary, pros, risks, hidden_costs, cost_level, confidence. Язык ответа задаётся отдельно и совпадает с языком интерфейса.") }
+                        TextArea {
+                            id: promptF
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 300
+                            wrapMode: TextEdit.Wrap
+                            selectByMouse: true
+                            font.family: "monospace"
+                            background: Rectangle { color: root.th.base; border.color: root.th.mid; radius: 4 }
+                        }
+                        RowLayout {
+                            IconButton { glyph: "save"; highlighted: true; text: tx("Сохранить"); onClicked: aiTab.saveNow() }
+                            IconButton { glyph: "undo"; text: tx("Стандартный"); tip: tx("Восстановить встроенный системный промпт (ваша версия будет потеряна)"); enabled: promptF.text.trim() !== aiTab.defaultPrompt.trim(); onClicked: root.confirm(tx("Заменить ваш промпт встроенным?"), tx("Восстановить"), function () { promptF.text = aiTab.defaultPrompt; aiTab.saveNow() }) }
+                        }
+                    }
+
+                    // ======== 5. benchmark
+                    ColumnLayout {
+                        spacing: 8
+                        RowLayout {
+                            Label { text: tx("Сравнение моделей"); font.bold: true }
+                            HelpButton { topic: "ai_profiles" }
+                        }
+                        Hint { text: tx("Одно и то же тестовое объявление отправляется каждой модели из списка (по одной в строке, до 8). Сравниваются корректность ответа, оценка, скорость и стоимость, если известны цены.") }
+                        TextArea { id: benchF; Layout.fillWidth: true; implicitHeight: 100; wrapMode: TextEdit.Wrap; placeholderText: tx("по одной модели в строке"); background: Rectangle { color: root.th.base; border.color: root.th.mid; radius: 4 } }
+                        RowLayout {
+                            IconButton { glyph: "list"; text: tx("Из списка"); tip: tx("Подставить найденные модели (первые 4)"); enabled: aiTab.discovered.length > 0; onClicked: benchF.text = aiTab.discovered.slice(0, 4).join("\n") }
+                            IconButton {
+                                glyph: "play"; highlighted: true
+                                text: aiTab.busyBench ? tx("Идёт…") : tx("Сравнить")
+                                enabled: !aiTab.busyBench && benchF.text.trim().length > 0
+                                tip: tx("Запустить сравнение: запросы выполняются по очереди")
+                                onClicked: { aiTab.busyBench = true; aiTab.benchRep = null; Backend.ai_benchmark(aiTab.collect(), JSON.stringify(benchF.text.split("\n").map(x => x.trim()).filter(x => x !== ""))) }
+                            }
+                            BusyIndicator { running: aiTab.busyBench; visible: aiTab.busyBench; implicitWidth: 24; implicitHeight: 24 }
+                        }
+                        Repeater {
+                            model: aiTab.benchRep ? aiTab.benchRep : []
+                            delegate: Frame {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                ColumnLayout {
+                                    anchors.fill: parent
+                                    spacing: 2
+                                    RowLayout {
+                                        Label { text: modelData.model; font.bold: true }
+                                        Label { text: modelData.ok ? "✔" : "✖"; color: modelData.ok ? root.th.good : root.th.bad }
+                                        Item { Layout.fillWidth: true }
+                                        Label { text: modelData.ms + " " + root.tx("мс"); opacity: 0.8 }
+                                    }
+                                    Label { visible: modelData.ok; Layout.fillWidth: true; wrapMode: Text.Wrap; text: root.tx("Оценка") + ": " + modelData.score + " — " + modelData.verdict
+                                        + (modelData.prompt_tokens !== null ? " · " + root.tx("токены") + ": " + modelData.prompt_tokens + " + " + modelData.completion_tokens : "")
+                                        + (modelData.cost !== null ? " · " + root.tx("стоимость") + ": " + modelData.cost.toFixed(5) : " · " + root.tx("стоимость неизвестна")) }
+                                    Label { visible: !modelData.ok; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.bad; text: modelData.message }
+                                }
+                            }
+                        }
+                    }
+
+                    // ======== 6. statistics
+                    ColumnLayout {
+                        spacing: 8
+                        RowLayout {
+                            Label { text: tx("Статистика использования"); font.bold: true }
+                            HelpButton { topic: "ai_stats" }
+                            Item { Layout.fillWidth: true }
+                            IconButton { glyph: "refresh"; text: ""; tip: tx("Обновить"); onClicked: aiTab.reloadStats() }
+                            IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Очистить статистику (необратимо)"); onClicked: root.confirm(tx("Очистить статистику использования AI?"), tx("Очистить"), function () { Backend.ai_stats_clear(); Qt.callLater(aiTab.reloadStats) }) }
+                        }
+                        GridLayout {
+                            columns: 2
+                            columnSpacing: 20
+                            rowSpacing: 4
+                            Label { text: tx("Запросов") }
+                            Label { font.bold: true; text: aiTab.stats.usage.requests !== undefined ? aiTab.stats.usage.requests : 0 }
+                            Label { text: tx("Успешных") }
+                            Label { font.bold: true; text: aiTab.stats.usage.ok !== undefined ? aiTab.stats.usage.ok : 0 }
+                            Label { text: tx("Неуспешных") }
+                            Label { font.bold: true; text: aiTab.stats.usage.requests !== undefined ? aiTab.stats.usage.requests - aiTab.stats.usage.ok : 0 }
+                            Label { text: tx("Среднее время успешного запроса") }
+                            Label { font.bold: true; text: (aiTab.stats.usage.avg_ms || 0) + " " + tx("мс") }
+                            Label { text: tx("Токены (вход + выход)") }
+                            Label { font.bold: true; text: (aiTab.stats.usage.prompt_tokens || 0) + " + " + (aiTab.stats.usage.completion_tokens || 0) }
+                            Label { text: tx("Расходы") }
+                            Label { font.bold: true; text: aiTab.stats.usage.cost !== null && aiTab.stats.usage.cost !== undefined ? aiTab.stats.usage.cost.toFixed(4) : tx("неизвестно (укажите цены в настройках модели)") }
+                            Label { text: tx("Тестовых запросов (не в счёт)") }
+                            Label { text: aiTab.stats.tests.requests || 0 }
+                        }
+                        Label { visible: aiTab.stats.by_model && aiTab.stats.by_model.length > 0; font.bold: true; text: tx("По моделям") }
+                        Repeater {
+                            model: aiTab.stats.by_model || []
+                            delegate: Label { required property var modelData; text: "• " + modelData.model + " (" + modelData.provider + "): " + modelData.ok + "/" + modelData.requests + " · " + modelData.avg_ms + " " + root.tx("мс") }
+                        }
+                    }
+
+                    // ======== 7. catalog
+                    ColumnLayout {
+                        spacing: 8
+                        RowLayout {
+                            Label { text: tx("Каталог моделей"); font.bold: true }
+                            HelpButton { topic: "ai_models" }
+                        }
+                        Hint { text: tx("Примеры названий по семействам. Это подсказка, а не гарантия: наличие модели у вашего провайдера проверяйте кнопкой получения списка моделей.") }
+                        Repeater {
+                            model: JSON.parse(Backend.ai_catalog())
+                            delegate: Frame {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                ColumnLayout {
+                                    anchors.fill: parent
+                                    spacing: 3
+                                    Label { text: root.tx(modelData.family); font.bold: true; font.pixelSize: 15 }
+                                    Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: root.tx(modelData.summary) }
+                                    Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.75; text: root.tx("Где взять") + ": " + root.tx(modelData.access) }
+                                    Repeater {
+                                        model: modelData.models
+                                        delegate: RowLayout {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            Label { text: modelData.id; font.family: "monospace"; Layout.preferredWidth: 190 }
+                                            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.85; text: root.tx(modelData.note) }
+                                            IconButton { glyph: "check"; text: ""; tip: root.tx("Подставить это имя в поле модели"); onClicked: { aiTab.setModelText(modelData.id); aiSections.currentIndex = 1 } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ======== 8. queue
+                    ColumnLayout {
+                        id: queueView
+                        spacing: 8
+                        Label {
+                            font.bold: true
+                            text: tx("Очередь анализа: в очереди ") + root.aiState.queued + tx(", в работе ") + root.aiState.running + tx(", с ошибкой ") + root.aiState.failed
+                        }
+                        ListView {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: root.aiState.jobs.length === 0 ? 0 : Math.min(240, root.aiState.jobs.length * 26)
+                            visible: root.aiState.jobs.length > 0
+                            clip: true
+                            spacing: 2
+                            model: root.aiState.jobs
+                            ScrollBar.vertical: ScrollBar {}
+                            delegate: RowLayout {
+                                required property var modelData
+                                width: ListView.view.width
+                                Label {
+                                    Layout.preferredWidth: 90
+                                    text: modelData.status === "running" ? tx("▶ в работе") : modelData.status === "failed" ? tx("✖ ошибка") : tx("⏳ ожидает")
+                                    color: modelData.status === "failed" ? root.th.bad : palette.text
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    text: (modelData.title ? modelData.title : (modelData.domain + " #" + modelData.listing_id)) + (modelData.error ? "  —  " + modelData.error : "")
+                                }
+                                Label { opacity: 0.6; text: "×" + modelData.attempts }
+                            }
+                        }
+                        Label { opacity: 0.6; visible: root.aiState.jobs.length === 0; text: tx("Очередь пуста") }
+                        RowLayout {
+                            IconButton { glyph: "refresh"; text: tx("Повторить"); tip: tx("Повторить задания, завершившиеся ошибкой"); enabled: root.aiState.failed > 0; onClicked: Backend.ai_retry_failed() }
+                            IconButton { glyph: "trash"; danger: true; text: tx("Очистить"); tip: tx("Удалить задания с ошибками из очереди (необратимо)"); enabled: root.aiState.failed > 0; onClicked: root.confirm(tx("Удалить из очереди все задания с ошибками?"), tx("Очистить"), function () { Backend.ai_clear_failed() }) }
+                        }
                     }
                 }
+                Item { Layout.preferredHeight: 12 }
             }
+        }
+
+        // ------------------------------------------------ diagnostics
+        ColumnLayout {
+            id: diagTab
+            spacing: 6
+            readonly property var cats: [["", "Все"], ["api", "API"], ["mcp", "MCP"], ["telegram", "Telegram"]]
+            property int expandedId: 0
+            onVisibleChanged: if (visible) root.diagReload()
+            Connections { target: Backend; function onState_changed() { if (diagTab.visible) Qt.callLater(root.diagReload) } }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.margins: 10
+                spacing: 8
+                Label { text: tx("Диагностика"); font.bold: true; font.pixelSize: 18 }
+                HelpButton { topic: "diag_overview" }
+                Item { width: 12 }
+                Repeater {
+                    model: diagTab.cats
+                    delegate: IconButton {
+                        required property var modelData
+                        text: modelData[1] === "Все" ? root.tx("Все") : modelData[1]
+                        highlighted: root.diagCategory === modelData[0]
+                        onClicked: { root.diagCategory = modelData[0]; root.diagReload() }
+                    }
                 }
+                Item { Layout.fillWidth: true }
+                IconButton { glyph: "copy"; text: ""; tip: tx("Скопировать диагностический отчёт (без секретов)"); onClicked: { root.copyToClipboard(Backend.diag_report(root.diagCategory, "0")) } }
+                IconButton { glyph: "refresh"; text: ""; tip: tx("Повторить проверку подключения"); onClicked: Backend.diag_retry(root.diagCategory === "telegram" ? "telegram" : "api") }
+                IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Очистить историю ошибок (необратимо)"); enabled: root.diagEvents.length > 0; onClicked: root.confirm(tx("Очистить всю историю ошибок?"), tx("Очистить"), function () { Backend.diag_clear() }) }
+            }
+            Hint { Layout.leftMargin: 12; Layout.rightMargin: 12; text: tx("Здесь собраны ошибки AI-провайдера, MCP и Telegram с причиной и шагами исправления. Ключи и токены маскируются.") }
+
+            ListView {
+                id: diagList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.margins: 10
+                clip: true
+                spacing: 8
+                model: root.diagEvents
+                ScrollBar.vertical: ScrollBar {}
+                delegate: Frame {
+                    id: card2
+                    required property var modelData
+                    readonly property bool open: diagTab.expandedId === modelData.id
+                    width: ListView.view.width - 14
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 4
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Rectangle {
+                                radius: 3
+                                color: modelData.category === "api" ? Qt.alpha(root.th.info, 0.2) : modelData.category === "mcp" ? Qt.alpha(root.th.warn, 0.2) : Qt.alpha(root.th.good, 0.2)
+                                implicitWidth: cat.implicitWidth + 12
+                                implicitHeight: 22
+                                Label { id: cat; anchors.centerIn: parent; font.pixelSize: 11; font.bold: true; text: modelData.category === "telegram" ? "Telegram" : modelData.category.toUpperCase() }
+                            }
+                            Label { Layout.fillWidth: true; elide: Text.ElideRight; font.bold: true; color: root.th.bad; text: modelData.title }
+                            Label { visible: modelData.count > 1; font.bold: true; text: "×" + modelData.count; color: root.th.warn }
+                            Label { opacity: 0.6; text: modelData.last_at.substring(0, 19).replace("T", " ") + " UTC" }
+                        }
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: modelData.cause }
+                        RowLayout {
+                            spacing: 6
+                            IconButton { glyph: card2.open ? "chevron-up" : "chevron-down"; text: tx("Подробнее"); tip: tx("Шаги исправления и технические подробности"); onClicked: diagTab.expandedId = card2.open ? 0 : modelData.id }
+                            IconButton { glyph: "refresh"; text: tx("Повторить"); tip: tx("Повторить проверку: тест подключения (Telegram — опрос ботов)"); onClicked: Backend.diag_retry(modelData.category === "telegram" ? "telegram" : "api") }
+                            IconButton { glyph: "copy"; text: ""; tip: tx("Скопировать технические сведения для обращения в поддержку"); onClicked: root.copyToClipboard(Backend.diag_report("", String(modelData.id))) }
+                        }
+                        ColumnLayout {
+                            visible: card2.open
+                            Layout.fillWidth: true
+                            spacing: 3
+                            Label { font.bold: true; text: tx("Как исправить") }
+                            Repeater { model: modelData.steps; delegate: Label { required property string modelData; required property int index; Layout.fillWidth: true; wrapMode: Text.Wrap; text: (index + 1) + ". " + modelData } }
+                            Label { font.bold: true; text: tx("Технические подробности") }
+                            GridLayout {
+                                columns: 2
+                                columnSpacing: 12
+                                rowSpacing: 2
+                                Label { opacity: 0.7; text: tx("Сервис и этап") }
+                                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: modelData.service + " / " + modelData.stage }
+                                Label { opacity: 0.7; visible: modelData.endpoint !== ""; text: "Endpoint" }
+                                Label { visible: modelData.endpoint !== ""; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere; text: modelData.endpoint }
+                                Label { opacity: 0.7; visible: modelData.status !== null; text: "HTTP" }
+                                Label { visible: modelData.status !== null; text: modelData.status }
+                                Label { opacity: 0.7; visible: modelData.code !== ""; text: tx("Код") }
+                                Label { visible: modelData.code !== ""; text: modelData.code }
+                                Label { opacity: 0.7; text: tx("Первое появление") }
+                                Label { text: modelData.first_at.substring(0, 19).replace("T", " ") + " UTC" }
+                                Label { opacity: 0.7; text: tx("Повторений") }
+                                Label { text: modelData.count }
+                            }
+                            Label { visible: modelData.response !== ""; font.bold: true; text: tx("Ответ сервера") }
+                            TextArea {
+                                visible: modelData.response !== ""
+                                Layout.fillWidth: true
+                                readOnly: true
+                                selectByMouse: true
+                                wrapMode: TextEdit.WrapAnywhere
+                                font.family: "monospace"
+                                font.pixelSize: 12
+                                text: modelData.response
+                                background: Rectangle { color: root.th.base; border.color: root.th.mid; radius: 4 }
+                            }
+                        }
+                    }
+                }
+                Label { anchors.centerIn: parent; visible: root.diagEvents.length === 0; opacity: 0.55; text: tx("Ошибок нет") }
             }
         }
 
@@ -921,6 +1475,12 @@ ApplicationWindow {
                 width: tgScroll.availableWidth
                 spacing: 12
                 anchors.margins: 12
+
+                RowLayout {
+                    Layout.margins: 12
+                    Label { text: tx("Telegram: боты и чаты"); font.bold: true; font.pixelSize: 18 }
+                    HelpButton { topic: "diag_telegram" }
+                }
 
                 GroupBox {
                     title: tx("Боты (нужен токен от @BotFather; ID бота определяется по токену)")
@@ -952,7 +1512,7 @@ ApplicationWindow {
                                     text: tx("приём команд")
                                     onToggled: Backend.set_bot_enabled(String(modelData.id), checked)
                                 }
-                                IconButton { glyph: "trash"; danger: true; text: tx("Удалить"); onClicked: Backend.delete_bot(String(modelData.id)) }
+                                IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Удалить бота (поиски, использующие его чаты, перестанут получать уведомления)"); onClicked: root.confirm(tx("Удалить бота?") + " " + modelData.name, tx("Удалить"), function () { Backend.delete_bot(String(modelData.id)) }) }
                             }
                         }
                     }
@@ -1085,7 +1645,7 @@ ApplicationWindow {
                                 Label { text: modelData.approved ? tx("✔ подтверждён") : tx("⏳ ожидает"); color: modelData.approved ? root.th.good : root.th.warn }
                                 IconButton { highlighted: true; glyph: "check"; visible: !modelData.approved; text: tx("Подтвердить"); onClicked: Backend.approve_target(String(modelData.id), true) }
                                 IconButton { glyph: "send"; visible: modelData.approved; text: tx("Тест"); onClicked: Backend.test_target(String(modelData.id)) }
-                                IconButton { glyph: "trash"; danger: true; text: tx("Удалить"); onClicked: Backend.delete_target(String(modelData.id)) }
+                                IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Удалить чат из списка получателей"); onClicked: root.confirm(tx("Удалить чат из списка получателей?"), tx("Удалить"), function () { Backend.delete_target(String(modelData.id)) }) }
                             }
                         }
                     }
@@ -1141,6 +1701,12 @@ ApplicationWindow {
                             Rectangle { implicitWidth: 22; implicitHeight: 22; radius: 4; color: root.th.window; border.color: root.th.mid }
                             Rectangle { implicitWidth: 22; implicitHeight: 22; radius: 4; color: root.th.highlight; border.color: root.th.mid }
                             Rectangle { implicitWidth: 22; implicitHeight: 22; radius: 4; color: root.th.good; border.color: root.th.mid }
+                        }
+                        RowLayout {
+                            spacing: 12
+                            Label { text: tx("Обучающие подсказки"); Layout.preferredWidth: 160 }
+                            TCheck { checked: root.hintsOn; text: tx("значки «?» и пояснения под настройками"); onToggled: root.setHints(checked) }
+                            HelpButton { topic: "hints" }
                         }
                         RowLayout {
                             spacing: 12
@@ -1227,7 +1793,7 @@ ApplicationWindow {
                         }
                         RowLayout {
                             Label { text: tx("Сейчас скрыто объявлений") + ": " + (settingsTab.info.excluded || 0) }
-                            IconButton { glyph: "undo"; text: tx("Вернуть все"); enabled: (settingsTab.info.excluded || 0) > 0; onClicked: { root.bulkPane = null; Backend.restore_excluded() } }
+                            IconButton { glyph: "undo"; text: tx("Вернуть все"); enabled: (settingsTab.info.excluded || 0) > 0; onClicked: root.confirm(tx("Вернуть все удалённые объявления в списки?"), tx("Вернуть"), function () { root.bulkPane = null; Backend.restore_excluded() }) }
                         }
                     }
                 }
@@ -1868,6 +2434,7 @@ ApplicationWindow {
         property var d: null
         property var pane: null
         title: d ? d.row.title : ""
+        readonly property var meta: { try { return d && d.row.ai && d.row.ai.meta ? JSON.parse(d.row.ai.meta) : null } catch (e) { return null } }
 
         function openFor(p, key) {
             pane = p
@@ -2016,6 +2583,31 @@ ApplicationWindow {
                         Label { font.bold: true; text: card.d && card.d.row.ai ? tx("Скрытые затраты: ") + root.costRu(card.d.row.ai.cost_level) : "" }
                         Label { visible: card.d && card.d.row.ai && card.d.row.ai.hidden_costs.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.row.ai ? "• " + card.d.row.ai.hidden_costs.join("\n• ") : "" }
                         Label { opacity: 0.6; text: card.d && card.d.row.ai ? tx("Уверенность модели: ") + Math.round(card.d.row.ai.confidence * 100) + "%  ·  " + card.d.row.ai.model : "" }
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.6; font.pixelSize: 12; text: tx("Оценка AI — рекомендация модели по тексту объявления, а не гарантия качества товара или честности продавца.") }
+                        RowLayout {
+                            visible: card.meta !== null
+                            Label { font.bold: true; text: tx("Как получен результат") }
+                            HelpButton { topic: "ai_result" }
+                        }
+                        GridLayout {
+                            visible: card.meta !== null
+                            columns: 2
+                            columnSpacing: 12
+                            rowSpacing: 1
+                            Label { opacity: 0.7; text: tx("Провайдер") }
+                            Label { text: card.meta ? ({ mcp: "MCP", openai: "OpenAI-compatible", ollama: "Ollama" })[card.meta.provider] + (card.meta.local ? " · " + tx("локально") : "") : "" }
+                            Label { opacity: 0.7; visible: card.meta && card.meta.profile !== ""; text: tx("Профиль") }
+                            Label { visible: card.meta && card.meta.profile !== ""; text: card.meta ? card.meta.profile : "" }
+                            Label { opacity: 0.7; text: tx("Модель") }
+                            Label { text: card.meta ? card.meta.model : "" }
+                            Label { opacity: 0.7; text: tx("Время анализа") }
+                            Label { text: card.meta ? card.meta.ms + " " + tx("мс") + " · " + card.d.row.ai.analyzed_at.substring(0, 19).replace("T", " ") + " UTC" : "" }
+                            Label { opacity: 0.7; visible: card.meta && card.meta.temperature !== undefined; text: tx("Параметры запроса") }
+                            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; visible: card.meta && card.meta.temperature !== undefined
+                                text: card.meta && card.meta.temperature !== undefined ? tx("температура") + " " + card.meta.temperature + (card.meta.top_p ? ", top_p " + card.meta.top_p : "") + ", " + tx("макс. токенов") + " " + card.meta.max_tokens + (card.meta.context_window ? ", " + tx("контекст") + " " + card.meta.context_window : "") + (card.meta.custom_prompt ? ", " + tx("свой промпт") : "") : "" }
+                            Label { opacity: 0.7; visible: card.meta && card.meta.prompt_tokens !== null; text: tx("токены") }
+                            Label { visible: card.meta && card.meta.prompt_tokens !== null; text: card.meta ? card.meta.prompt_tokens + " + " + card.meta.completion_tokens : "" }
+                        }
                     }
                 }
 
@@ -2119,6 +2711,106 @@ ApplicationWindow {
         }
         contentItem: ColumnLayout {
             Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: tx("Будет открыто ссылок в браузере") + ": " + Math.min(openLinksDlg.urls.length, openLinksDlg.limit) + (openLinksDlg.urls.length > openLinksDlg.limit ? " (" + tx("максимум за раз") + ": " + openLinksDlg.limit + ")" : "") }
+        }
+    }
+
+    // ------------------------------------------------ confirmation of dangerous actions
+    Dialog {
+        id: confirmDlg
+        title: tx("Подтверждение")
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(480, root.width - 40)
+        property string message: ""
+        property string okText: ""
+        property var action: null
+        function ask(msg, ok, act) { message = msg; okText = ok; action = act; open() }
+        footer: DialogButtonBox {
+            IconButton { glyph: "trash"; danger: true; text: confirmDlg.okText; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole; onClicked: { const a = confirmDlg.action; confirmDlg.close(); if (a) a() } }
+            IconButton { glyph: "x"; text: tx("Отмена"); DialogButtonBox.buttonRole: DialogButtonBox.RejectRole; onClicked: confirmDlg.close() }
+        }
+        contentItem: Label { wrapMode: Text.Wrap; text: confirmDlg.message }
+    }
+
+    // ------------------------------------------------ help: searchable topics with links between them
+    Dialog {
+        id: helpDlg
+        title: tx("Справка")
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(940, root.width - 40)
+        height: Math.min(660, root.height - 40)
+        property string current: "start"
+        property string query: ""
+        function openAt(id) { current = id; helpSearch.text = ""; query = ""; open() }
+        function topic(id) { for (const t of root.helpTopics) if (t.id === id) return t; return null }
+        function matches(t) {
+            const q = query.trim().toLowerCase()
+            if (q === "") return true
+            return (root.tx(t.title) + " " + t.body.map(x => root.tx(x)).join(" ")).toLowerCase().indexOf(q) >= 0
+        }
+        readonly property var shown: root.lang !== undefined && root.dict !== undefined ? root.helpTopics.filter(t => helpDlg.matches(t)) : []
+        footer: DialogButtonBox {
+            IconButton { glyph: "check"; highlighted: true; text: tx("Закрыть"); DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole; onClicked: helpDlg.close() }
+        }
+        contentItem: RowLayout {
+            spacing: 12
+            ColumnLayout {
+                Layout.preferredWidth: 270
+                Layout.fillHeight: true
+                TextField { id: helpSearch; implicitHeight: 36; Layout.fillWidth: true; placeholderText: tx("Поиск по справке"); onTextChanged: helpDlg.query = text }
+                ListView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    model: helpDlg.shown
+                    ScrollBar.vertical: ScrollBar {}
+                    delegate: ItemDelegate {
+                        required property var modelData
+                        width: ListView.view.width
+                        text: root.tx(modelData.title)
+                        highlighted: modelData.id === helpDlg.current
+                        onClicked: helpDlg.current = modelData.id
+                    }
+                    Label { anchors.centerIn: parent; visible: helpDlg.shown.length === 0; opacity: 0.6; text: tx("Ничего не найдено") }
+                }
+            }
+            ScrollView {
+                id: helpScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: availableWidth
+                clip: true
+                ColumnLayout {
+                    id: helpBody
+                    width: helpScroll.availableWidth
+                    spacing: 10
+                    readonly property var t: helpDlg.topic(helpDlg.current)
+                    Label { Layout.fillWidth: true; wrapMode: Text.Wrap; font.bold: true; font.pixelSize: 20; text: helpBody.t ? root.tx(helpBody.t.title) : "" }
+                    Repeater {
+                        model: helpBody.t ? helpBody.t.body : []
+                        delegate: Label { required property string modelData; Layout.fillWidth: true; wrapMode: Text.Wrap; text: root.tx(modelData) }
+                    }
+                    Label { visible: helpBody.t && helpBody.t.related.length > 0; font.bold: true; text: tx("См. также") }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Repeater {
+                            model: helpBody.t ? helpBody.t.related : []
+                            delegate: IconButton {
+                                required property string modelData
+                                glyph: "chevron-down"
+                                iconSize: 14
+                                implicitHeight: 30
+                                text: helpDlg.topic(modelData) ? root.tx(helpDlg.topic(modelData).title) : modelData
+                                onClicked: helpDlg.current = modelData
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

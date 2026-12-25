@@ -86,10 +86,11 @@ impl Store {
 
     /// Record a failure: back to the queue with a delay, or `failed` once attempts are exhausted.
     pub fn ai_fail(&self, job_id: i64, error: &str) -> Result<()> {
+        let max_attempts = i64::from(super::AiSettings::load(self).retries); // read before locking: the store has one connection
         let c = self.c();
         let attempts: i64 = c.query_row("SELECT attempts FROM ai_queue WHERE id=?1", [job_id], |r| r.get(0))?;
         let error: String = error.chars().take(400).collect();
-        if attempts >= MAX_ATTEMPTS {
+        if attempts >= max_attempts {
             c.execute("UPDATE ai_queue SET status='failed', error=?2 WHERE id=?1", params![job_id, error])?;
         } else {
             let nb = (chrono::Utc::now() + chrono::Duration::seconds(backoff_secs(attempts))).to_rfc3339();
@@ -140,6 +141,12 @@ impl Store {
                 content_hash
             ],
         )?;
+        Ok(())
+    }
+
+    /// What produced the stored analysis (provider, profile, parameters, duration) as JSON.
+    pub fn ai_set_meta(&self, domain: &str, listing_id: i64, meta: &str) -> Result<()> {
+        self.c().execute("UPDATE ai_analysis SET meta=?3 WHERE domain=?1 AND listing_id=?2", params![domain, listing_id, meta])?;
         Ok(())
     }
 

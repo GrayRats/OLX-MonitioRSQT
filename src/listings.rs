@@ -64,6 +64,8 @@ pub struct Ai {
     pub confidence: f64,
     pub analyzed_at: String,
     pub model: String,
+    /// What produced the analysis (JSON: provider, profile, parameters, duration); empty for old analyses.
+    pub meta: String,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -168,7 +170,8 @@ const SELECT: &str = "SELECT l.domain, l.listing_id, l.search_id, l.title, l.url
     (SELECT COUNT(*) FROM price_history ph WHERE ph.search_id=l.search_id AND ph.listing_id=l.listing_id AND ph.price IS NOT NULL) AS hn,
     a.score, a.verdict, a.summary, a.pros, a.risks, a.hidden_costs, a.cost_level, a.confidence, a.analyzed_at, a.model,
     EXISTS(SELECT 1 FROM favorites fv WHERE fv.domain IS l.domain AND fv.listing_id = l.listing_id) AS fav,
-    COALESCE((SELECT m.status FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id = l.listing_id), 'new') AS st
+    COALESCE((SELECT m.status FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id = l.listing_id), 'new') AS st,
+    a.meta
   FROM listings l
   LEFT JOIN ai_analysis a ON a.domain IS l.domain AND a.listing_id = l.listing_id";
 
@@ -190,6 +193,7 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
             confidence: r.get(26)?,
             analyzed_at: r.get(27)?,
             model: r.get(28)?,
+            meta: r.get::<_, Option<String>>(31)?.unwrap_or_default(),
         }),
         None => None,
     };
