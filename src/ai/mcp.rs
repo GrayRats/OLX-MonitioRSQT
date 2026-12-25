@@ -66,18 +66,18 @@ impl McpProvider {
     async fn connect(&self) -> Result<Client> {
         if !self.command.is_empty() {
             let parts = split_command(&self.command);
-            let (prog, args) = parts.split_first().ok_or_else(|| anyhow!("пустая команда запуска MCP-сервера"))?;
+            let (prog, args) = parts.split_first().ok_or_else(|| anyhow!("{}", crate::i18n::tr("пустая команда запуска MCP-сервера")))?;
             let args = args.to_vec();
             let cmd = CommandWrap::with_new(prog, move |c| {
                 c.args(&args);
             });
-            let transport = TokioChildProcess::new(cmd).map_err(|e| anyhow!("не удалось запустить MCP-сервер: {e}"))?;
-            ().serve(transport).await.map_err(|e| anyhow!("MCP-сервер не ответил на рукопожатие: {e}"))
+            let transport = TokioChildProcess::new(cmd).map_err(|e| anyhow!("{}", crate::i18n::trf("не удалось запустить MCP-сервер: {0}", &[&e])))?;
+            ().serve(transport).await.map_err(|e| anyhow!("{}", crate::i18n::trf("MCP-сервер не ответил на рукопожатие: {0}", &[&e])))
         } else if !self.url.is_empty() {
             let transport = StreamableHttpClientTransport::from_uri(self.url.clone());
-            ().serve(transport).await.map_err(|e| anyhow!("MCP-сервер не ответил на рукопожатие: {e}"))
+            ().serve(transport).await.map_err(|e| anyhow!("{}", crate::i18n::trf("MCP-сервер не ответил на рукопожатие: {0}", &[&e])))
         } else {
-            bail!("MCP-сервер не настроен (укажите команду или адрес)")
+            bail!("{}", crate::i18n::tr("MCP-сервер не настроен (укажите команду или адрес)"))
         }
     }
 
@@ -92,7 +92,7 @@ impl McpProvider {
             args["response_schema"] = super::scoring::response_schema();
         }
         let Value::Object(map) = args else { unreachable!() };
-        let res = client.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(map)).await.map_err(|e| anyhow!("вызов MCP не удался: {e}"))?;
+        let res = client.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(map)).await.map_err(|e| anyhow!("{}", crate::i18n::trf("вызов MCP не удался: {0}", &[&e])))?;
         result_text(&res)
     }
 }
@@ -101,13 +101,13 @@ impl McpProvider {
 pub fn result_text(res: &CallToolResult) -> Result<String> {
     let text = res.content.iter().filter_map(|c| c.as_text().map(|t| t.text.as_str())).collect::<Vec<_>>().join("\n");
     if res.is_error == Some(true) {
-        bail!("MCP-инструмент вернул ошибку: {}", text.chars().take(300).collect::<String>());
+        bail!("{}", crate::i18n::trf("MCP-инструмент вернул ошибку: {0}", &[&text.chars().take(300).collect::<String>()]));
     }
     if let Some(v) = &res.structured_content {
         return Ok(v.to_string());
     }
     if text.trim().is_empty() {
-        bail!("MCP-инструмент не вернул содержимого");
+        bail!("{}", crate::i18n::tr("MCP-инструмент не вернул содержимого"));
     }
     Ok(text)
 }
@@ -121,7 +121,7 @@ impl AiProvider for McpProvider {
     async fn analyze(&self, req: &AnalysisRequest) -> Result<String> {
         let mut guard = self.client.lock().await;
         if guard.as_ref().is_none_or(|c| c.is_closed()) {
-            *guard = Some(tokio::time::timeout(self.timeout, self.connect()).await.map_err(|_| anyhow!("тайм-аут подключения к MCP-серверу"))??);
+            *guard = Some(tokio::time::timeout(self.timeout, self.connect()).await.map_err(|_| anyhow!("{}", crate::i18n::tr("тайм-аут подключения к MCP-серверу")))??);
         }
         let client = guard.as_ref().expect("connected above");
         let tool = if req.kind == super::Kind::Compare { &self.compare_tool } else { &self.tool };
@@ -134,7 +134,7 @@ impl AiProvider for McpProvider {
             }
             Err(_) => {
                 *guard = None;
-                Err(anyhow!("тайм-аут вызова MCP ({} с)", self.timeout.as_secs()))
+                Err(anyhow!("{}", crate::i18n::trf("тайм-аут вызова MCP ({0} с)", &[&self.timeout.as_secs()])))
             }
         }
     }

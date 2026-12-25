@@ -16,7 +16,7 @@ pub trait AiProvider: Send + Sync {
 
 pub fn build(s: &AiSettings) -> Result<Arc<dyn AiProvider>> {
     if !s.is_ready() {
-        bail!("AI-провайдер не настроен");
+        bail!("{}", crate::i18n::tr("AI-провайдер не настроен"));
     }
     Ok(match s.provider.as_str() {
         "mcp" => Arc::new(McpProvider::new(s)?),
@@ -94,17 +94,17 @@ impl AiProvider for OpenAiCompatible {
             (status, body) = self.call(req, false, false).await?;
         }
         if !status.is_success() {
-            bail!("{}", crate::errors::http_message("AI-провайдер", status, &body));
+            bail!("{}", crate::errors::http_message(&crate::i18n::tr("AI-провайдер"), status, &body));
         }
-        let v: Value = serde_json::from_str(&body).map_err(|e| anyhow!("ответ провайдера — не JSON: {e}"))?;
+        let v: Value = serde_json::from_str(&body).map_err(|e| anyhow!("{}", crate::i18n::trf("ответ провайдера — не JSON: {0}", &[&e])))?;
         let choice = &v["choices"][0];
         match choice["message"]["content"].as_str().filter(|c| !c.trim().is_empty()) {
             Some(c) => Ok(c.to_string()),
             None if choice["finish_reason"] == "length" => bail!(
-                "модель исчерпала лимит токенов ({}) на размышления и не успела ответить: включите «Отключить размышления» или увеличьте лимит токенов",
-                self.max_tokens
+                "{}",
+                crate::i18n::trf("модель исчерпала лимит токенов ({0}) на размышления и не успела ответить: включите «Отключить размышления» или увеличьте лимит токенов", &[&self.max_tokens])
             ),
-            None => bail!("в ответе провайдера нет текста"),
+            None => bail!("{}", crate::i18n::tr("в ответе провайдера нет текста")),
         }
     }
 }
@@ -146,8 +146,8 @@ impl AiProvider for Ollama {
         if !status.is_success() {
             bail!("{}", crate::errors::http_message("Ollama", status, &text));
         }
-        let v: Value = serde_json::from_str(&text).map_err(|e| anyhow!("ответ Ollama — не JSON: {e}"))?;
-        v["response"].as_str().map(str::to_string).ok_or_else(|| anyhow!("в ответе Ollama нет поля response"))
+        let v: Value = serde_json::from_str(&text).map_err(|e| anyhow!("{}", crate::i18n::trf("ответ Ollama — не JSON: {0}", &[&e])))?;
+        v["response"].as_str().map(str::to_string).ok_or_else(|| anyhow!("{}", crate::i18n::tr("в ответе Ollama нет поля response")))
     }
 }
 

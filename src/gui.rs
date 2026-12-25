@@ -205,7 +205,7 @@ impl Backend {
     fn analyze_keys(&mut self, keys_json: String) {
         let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
         match self.core.analyze_keys(&keys) {
-            Ok(n) => self.op_result("analyze".into(), true, format!("В очередь AI поставлено объявлений: {n}")),
+            Ok(n) => self.op_result("analyze".into(), true, crate::i18n::trf("В очередь AI поставлено объявлений: {0}", &[&n])),
             Err(e) => self.op_result("analyze".into(), false, e.to_string()),
         }
     }
@@ -245,7 +245,7 @@ impl Backend {
         self.spawn_op("add_chat", async move {
             let (b, ch) = (bot_id.trim().parse()?, chat_id.trim().parse()?);
             c.add_chat(b, ch).await?;
-            Ok("Чат добавлен".into())
+            Ok(crate::i18n::tr("Чат добавлен"))
         });
     }
     #[qslot]
@@ -263,7 +263,7 @@ impl Backend {
         let c = self.core.clone();
         self.spawn_op("test", async move {
             c.test_target(id.parse()?).await?;
-            Ok("Тестовое сообщение отправлено".into())
+            Ok(crate::i18n::tr("Тестовое сообщение отправлено"))
         });
     }
 
@@ -274,7 +274,7 @@ impl Backend {
         self.spawn_op("save_search", async move {
             let input: SearchInput = serde_json::from_str(&json)?;
             let id = c.save_search(input).await?;
-            Ok(format!("Поиск №{id} сохранён"))
+            Ok(crate::i18n::trf("Поиск №{0} сохранён", &[&id]))
         });
     }
     #[qslot]
@@ -292,7 +292,7 @@ impl Backend {
         let c = self.core.clone();
         self.spawn_op("run", async move {
             let n = c.run_search(id.parse()?).await?;
-            Ok(format!("Проверка завершена, отправлено уведомлений: {n}"))
+            Ok(crate::i18n::trf("Проверка завершена, отправлено уведомлений: {0}", &[&n]))
         });
     }
 }

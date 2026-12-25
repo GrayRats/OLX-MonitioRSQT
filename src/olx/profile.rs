@@ -105,10 +105,10 @@ pub fn render(template: &str, ctx: &HashMap<&str, String>, encode: bool) -> Resu
     let mut rest = template;
     while let Some(i) = rest.find('{') {
         out.push_str(&rest[..i]);
-        let Some(j) = rest[i..].find('}') else { bail!("незакрытая «{{» в шаблоне «{template}»") };
+        let Some(j) = rest[i..].find('}') else { bail!("{}", crate::i18n::trf("незакрытая «{» в шаблоне «{0}»", &[&template])) };
         let name = &rest[i + 1..i + j];
         if !PLACEHOLDERS.contains(&name) {
-            bail!("неизвестный placeholder {{{name}}}");
+            bail!("{}", crate::i18n::trf("неизвестный placeholder {0}", &[&format!("{{{name}}}")]));
         }
         let v = ctx.get(name).map(String::as_str).unwrap_or("");
         if encode && !STRUCTURAL.contains(&name) {
@@ -135,8 +135,8 @@ pub fn unavailable_reason(domain: &str) -> Option<&'static str> {
 /// Error text for a domain we cannot use: the specific reason when it is blocked.
 pub fn domain_error(domain: &str) -> String {
     match unavailable_reason(domain) {
-        Some(why) => why.to_string(),
-        None => format!("площадка «{domain}» не поддерживается"),
+        Some(why) => crate::i18n::tr(why),
+        None => crate::i18n::trf("площадка «{0}» не поддерживается", &[&domain]),
     }
 }
 

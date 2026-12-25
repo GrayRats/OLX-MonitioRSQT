@@ -23,6 +23,9 @@ impl From<CellData> for Cell {
 const SETTING_COLUMNS: &str = "table.columns";
 const SETTING_SORT: &str = "table.sort";
 
+/// Key of the leading selection column (not a data column: it never appears in the column lists).
+pub const SELECT_COLUMN: &str = "select";
+
 fn default_columns() -> Vec<String> {
     listings::COLUMNS.iter().map(|c| c.0.to_string()).collect()
 }
@@ -113,7 +116,7 @@ pub mod listings_model {
             self.rows.len()
         }
         fn column_count(&self) -> usize {
-            self.columns.len()
+            self.columns.len() + 1 // + the leading selection column
         }
         fn get(&self, index: (usize, usize)) -> Option<&Cell> {
             self.rows.get(index.0)?.get(index.1)
@@ -182,7 +185,7 @@ pub mod listings_model {
         pub fn export_to(&mut self, file_url: String, request_json: String) {
             let req: crate::export::Request = match serde_json::from_str(&request_json) {
                 Ok(r) => r,
-                Err(e) => return self.export_done(false, format!("Некорректные параметры экспорта: {e}")),
+                Err(e) => return self.export_done(false, crate::i18n::trf("Некорректные параметры экспорта: {0}", &[&e])),
             };
             let path = path_from_url(&file_url, req.format);
             let (store, filter) = (self.core.store.clone(), self.filter.clone());
@@ -190,8 +193,8 @@ pub mod listings_model {
             crate::gui::rt().spawn_blocking(move || {
                 let r = crate::export::export_to_file(&store, &req, &filter, &[], &path);
                 handle.invoke_mut(move |m| match r {
-                    Ok(n) => m.export_done(true, format!("Экспортировано объявлений: {n} → {}", path.display())),
-                    Err(e) => m.export_done(false, format!("Экспорт не удался: {e}")),
+                    Ok(n) => m.export_done(true, crate::i18n::trf("Экспортировано объявлений: {0} → {1}", &[&n, &path.display()])),
+                    Err(e) => m.export_done(false, crate::i18n::trf("Экспорт не удался: {0}", &[&e])),
                 });
             });
         }
@@ -208,7 +211,13 @@ pub mod listings_model {
                     return;
                 }
             };
-            let cells: Vec<Vec<Cell>> = rows.iter().map(|r| self.columns.iter().map(|c| Cell::from(listings::cell(r, c))).collect()).collect();
+            let cells: Vec<Vec<Cell>> = rows
+                .iter()
+                .map(|r| {
+                    let select = Cell { key: r.key(), ..Default::default() };
+                    std::iter::once(select).chain(self.columns.iter().map(|c| Cell::from(listings::cell(r, c)))).collect()
+                })
+                .collect();
             let sig = signature(&cells, &self.columns);
             let stats_same = stats == self.stats;
             self.stats = stats;
@@ -290,6 +299,21 @@ pub mod listings_model {
             self.run_query(true);
         }
 
+        /// Keys of every listing in the current view (what "select all" selects), JSON array.
+        #[qslot]
+        pub fn all_keys(&self) -> String {
+            let keys: Vec<&str> = self.rows.iter().filter_map(|r| r.first()).map(|c| c.key.as_str()).collect();
+            serde_json::to_string(&keys).unwrap_or_default()
+        }
+
+        /// How many of the given keys are in the current view (the rest are selected but filtered out).
+        #[qslot]
+        pub fn count_in_view(&self, keys_json: String) -> i32 {
+            let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
+            let view: std::collections::HashSet<&str> = self.rows.iter().filter_map(|r| r.first()).map(|c| c.key.as_str()).collect();
+            keys.iter().filter(|k| view.contains(k.as_str())).count() as i32
+        }
+
         #[qslot]
         pub fn row_key(&self, row: i32) -> String {
             usize::try_from(row).ok().and_then(|r| self.rows.get(r)).and_then(|r| r.first()).map(|c| c.key.clone()).unwrap_or_default()
@@ -309,12 +333,11 @@ pub mod listings_model {
         #[qslot]
         pub fn copy_text(&self, keys_json: String) -> String {
             let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
-            let (rows, _) = self.core.store.query_listings(&ListingFilter::default()).unwrap_or_default();
-            keys.iter()
-                .filter_map(|k| rows.iter().find(|r| &r.key() == k))
+            let (rows, _) = crate::bulk::rows(&self.core.store, &keys);
+            rows.iter()
                 .map(|r| {
                     let price = listings::fmt_price(r.price, r.currency.as_deref());
-                    let ai = r.ai.as_ref().map(|a| format!("\nAI: {} — {}", a.score, crate::verdict::Verdict::from_score(a.score).label_ru())).unwrap_or_default();
+                    let ai = r.ai.as_ref().map(|a| format!("\nAI: {} — {}", a.score, crate::verdict::Verdict::from_score(a.score).label())).unwrap_or_default();
                     format!("{}\n{} · {} · {}{}\n{}", r.title, price, r.city.clone().unwrap_or_default(), r.domain, ai, r.url)
                 })
                 .collect::<Vec<_>>()
@@ -325,9 +348,7 @@ pub mod listings_model {
         #[qslot]
         pub fn urls(&self, keys_json: String) -> String {
             let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
-            let (rows, _) = self.core.store.query_listings(&ListingFilter::default()).unwrap_or_default();
-            let urls: Vec<String> = keys.iter().filter_map(|k| rows.iter().find(|r| &r.key() == k)).map(|r| r.url.clone()).collect();
-            serde_json::to_string(&urls).unwrap_or_default()
+            serde_json::to_string(&crate::bulk::urls(&self.core.store, &keys).0).unwrap_or_default()
         }
     }
 }

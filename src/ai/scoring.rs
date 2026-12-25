@@ -70,15 +70,15 @@ fn clean_list(v: Option<&Value>) -> Vec<String> {
 /// `strengths`/`hidden_cost_risk` spelling.
 pub fn validate(raw_text: &str, model: &str, now: &str) -> Result<Analysis> {
     let snippet = || raw_text.trim().chars().take(120).collect::<String>().replace('\n', " ");
-    let json = extract_json_object(raw_text).ok_or_else(|| anyhow!("в ответе модели нет JSON-объекта: «{}»", snippet()))?;
-    let v: Value = serde_json::from_str(json).map_err(|e| anyhow!("ответ модели — невалидный JSON ({e}): «{}»", snippet()))?;
+    let json = extract_json_object(raw_text).ok_or_else(|| anyhow!("{}", crate::i18n::trf("в ответе модели нет JSON-объекта: «{0}»", &[&snippet()])))?;
+    let v: Value = serde_json::from_str(json).map_err(|e| anyhow!("{}", crate::i18n::trf("ответ модели — невалидный JSON ({0}): «{1}»", &[&e, &snippet()])))?;
     let score = match v.get("score") {
-        Some(Value::Number(n)) => n.as_f64().ok_or_else(|| anyhow!("score не число"))?,
-        Some(Value::String(s)) => s.trim().parse::<f64>().map_err(|_| anyhow!("score не число"))?,
-        _ => bail!("в ответе модели нет поля score"),
+        Some(Value::Number(n)) => n.as_f64().ok_or_else(|| anyhow!("{}", crate::i18n::tr("score не число")))?,
+        Some(Value::String(s)) => s.trim().parse::<f64>().map_err(|_| anyhow!("{}", crate::i18n::tr("score не число")))?,
+        _ => bail!("{}", crate::i18n::tr("в ответе модели нет поля score")),
     };
     if !score.is_finite() {
-        bail!("score не является конечным числом");
+        bail!("{}", crate::i18n::tr("score не является конечным числом"));
     }
     let score = score.round().clamp(0.0, 100.0) as i64;
     let summary: String = v.get("summary").and_then(Value::as_str).unwrap_or("").trim().chars().take(MAX_SUMMARY_CHARS).collect();

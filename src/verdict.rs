@@ -31,15 +31,16 @@ impl Verdict {
             Verdict::HighRisk => "high_risk",
         }
     }
-    pub fn label_ru(self) -> &'static str {
-        match self {
+    /// Label in the interface language.
+    pub fn label(self) -> String {
+        crate::i18n::tr(match self {
             Verdict::VeryGood => "Очень выгодное",
             Verdict::Good => "Выгодное",
             Verdict::Interesting => "Потенциально интересное",
             Verdict::Neutral => "Нейтральное",
             Verdict::Doubtful => "Сомнительное",
             Verdict::HighRisk => "Высокий риск",
-        }
+        })
     }
     /// Inclusive score range of a verdict key (used by the quick filter).
     pub fn range_of(key: &str) -> Option<(i64, i64)> {
@@ -58,13 +59,13 @@ impl Verdict {
 /// Score ≥ 80 counts as a "rated" (short-list) offer.
 pub const SHORTLIST_MIN: i64 = 80;
 
-pub fn cost_level_ru(level: &str) -> &'static str {
-    match level {
+pub fn cost_level_label(level: &str) -> String {
+    crate::i18n::tr(match level {
         "low" => "Низкие",
         "medium" => "Средние",
         "high" => "Высокие",
         _ => "—",
-    }
+    })
 }
 
 #[cfg(test)]

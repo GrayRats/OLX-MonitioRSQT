@@ -8,11 +8,11 @@ use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
-    #[error("Telegram просит подождать {0} с (лимит запросов)")]
+    #[error("{}", crate::i18n::trf("Telegram просит подождать {0} с (лимит запросов)", &[.0]))]
     RateLimited(u64),
     #[error("Telegram: {0}")]
     Api(String),
-    #[error("нет связи с Telegram: {0}")]
+    #[error("{}", crate::i18n::trf("нет связи с Telegram: {0}", &[.0]))]
     Net(String),
 }
 
@@ -72,7 +72,7 @@ impl Telegram {
         if v["error_code"].as_i64() == Some(429) {
             return Err(SendError::RateLimited(v["parameters"]["retry_after"].as_u64().unwrap_or(5)));
         }
-        Err(SendError::Api(crate::errors::tg_description(v["description"].as_str().unwrap_or("неизвестная ошибка"))))
+        Err(SendError::Api(crate::errors::tg_description(v["description"].as_str().unwrap_or("unknown error"))))
     }
 
     pub async fn get_me(&self, token: &str) -> Result<Me> {
@@ -138,7 +138,7 @@ impl Telegram {
     /// Upload a file as a document (Telegram accepts up to 50 MB from bots).
     pub async fn send_document(&self, token: &str, chat_id: i64, filename: &str, bytes: Vec<u8>, caption: &str) -> std::result::Result<(), SendError> {
         if bytes.len() > 49 * 1024 * 1024 {
-            return Err(SendError::Api("файл больше 50 МБ — Telegram его не примет".into()));
+            return Err(SendError::Api(crate::i18n::tr("файл больше 50 МБ — Telegram его не примет")));
         }
         let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string());
         let form = reqwest::multipart::Form::new().text("chat_id", chat_id.to_string()).text("caption", caption.to_string()).text("parse_mode", "HTML").part("document", part);
@@ -148,7 +148,7 @@ impl Telegram {
         if v["ok"].as_bool() == Some(true) {
             return Ok(());
         }
-        Err(SendError::Api(crate::errors::tg_description(v["description"].as_str().unwrap_or("неизвестная ошибка"))))
+        Err(SendError::Api(crate::errors::tg_description(v["description"].as_str().unwrap_or("unknown error"))))
     }
 
     pub async fn get_updates(&self, token: &str, offset: i64, timeout_s: u64) -> Result<Vec<Incoming>> {

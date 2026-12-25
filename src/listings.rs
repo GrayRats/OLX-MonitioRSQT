@@ -3,7 +3,7 @@
 //! AI columns are read from `ai_analysis`; nothing is shown (and nothing is invented) for ads
 //! that were not analysed.
 use crate::store::Store;
-use crate::verdict::{cost_level_ru, Verdict, SHORTLIST_MIN};
+use crate::verdict::{cost_level_label, Verdict, SHORTLIST_MIN};
 use anyhow::Result;
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
@@ -462,8 +462,8 @@ pub const COLUMNS: &[(&str, &str)] = &[
     ("status", "Статус"),
 ];
 
-pub fn column_label(key: &str) -> &'static str {
-    COLUMNS.iter().find(|c| c.0 == key).map(|c| c.1).unwrap_or("")
+pub fn column_label(key: &str) -> String {
+    COLUMNS.iter().find(|c| c.0 == key).map(|c| crate::i18n::tr(c.1)).unwrap_or_default()
 }
 
 /// One table cell: shown text, hover text, a colour hint for the delegate and the row identity.
@@ -524,13 +524,13 @@ pub fn fmt_price(p: Option<f64>, cur: Option<&str>) -> String {
     }
 }
 
-pub fn state_label(s: Option<&str>) -> &'static str {
+pub fn state_label(s: Option<&str>) -> String {
     match s {
-        Some("new") => "Новый",
-        Some("used") => "Б.У.",
-        Some("damaged") => "Повреждённый",
-        Some("refurbished") => "Восстановленный",
-        _ => "—",
+        Some("new") => crate::i18n::tr("Новый"),
+        Some("used") => crate::i18n::tr("Б.У."),
+        Some("damaged") => crate::i18n::tr("Повреждённый"),
+        Some("refurbished") => crate::i18n::tr("Восстановленный"),
+        _ => "—".into(),
     }
 }
 
@@ -553,11 +553,11 @@ fn truncate(s: &str, n: usize) -> String {
 
 /// Multi-line explanation shown when hovering the AI score.
 pub fn ai_tooltip(a: &Ai) -> String {
-    let mut t = format!("{} — {}\n{}", a.score, Verdict::from_score(a.score).label_ru(), a.summary);
-    let list = |title: &str, v: &[String]| if v.is_empty() { String::new() } else { format!("\n{title}:\n• {}", v.join("\n• ")) };
+    let mut t = format!("{} — {}\n{}", a.score, Verdict::from_score(a.score).label(), a.summary);
+    let list = |title: &str, v: &[String]| if v.is_empty() { String::new() } else { format!("\n{}:\n• {}", crate::i18n::tr(title), v.join("\n• ")) };
     t += &list("Преимущества", &a.pros);
     t += &list("Риски", &a.risks);
-    t += &format!("\nСкрытые затраты: {}\nУверенность модели: {:.0}%", cost_level_ru(&a.cost_level).to_lowercase(), a.confidence * 100.0);
+    t += &format!("\n{}: {}\n{}: {:.0}%", crate::i18n::tr("Скрытые затраты"), cost_level_label(&a.cost_level).to_lowercase(), crate::i18n::tr("Уверенность модели"), a.confidence * 100.0);
     t
 }
 
@@ -571,17 +571,16 @@ pub fn cell(r: &Row, col: &str) -> CellData {
         "price" => {
             c.display = fmt_price(r.price, r.currency.as_deref());
             if r.price_local.is_some() && r.price_local != r.price {
-                c.tooltip = format!("≈ {} (в местной валюте)", fmt_price(r.price_local, None));
+                c.tooltip = crate::i18n::trf("≈ {0} (в местной валюте)", &[&fmt_price(r.price_local, None)]);
             }
         }
-        "state" => c.display = state_label(r.state.as_deref()).into(),
+        "state" => c.display = state_label(r.state.as_deref()),
         "exchange" => {
-            c.display = match r.exchange {
+            c.display = crate::i18n::tr(match r.exchange {
                 Some(true) => "Да",
                 Some(false) => "Нет",
                 None => "Неизвестно",
-            }
-            .into();
+            });
             if r.exchange == Some(true) {
                 c.tone = "info".into();
             }
@@ -594,12 +593,12 @@ pub fn cell(r: &Row, col: &str) -> CellData {
             }
             None => {
                 c.display = "—".into();
-                c.tooltip = "Объявление ещё не анализировалось".into();
+                c.tooltip = crate::i18n::tr("Объявление ещё не анализировалось");
             }
         },
         "verdict" => {
             if let Some(a) = &r.ai {
-                c.display = Verdict::from_score(a.score).label_ru().into();
+                c.display = Verdict::from_score(a.score).label().into();
                 c.tone = ai_tone(a.score).into();
                 c.tooltip = a.summary.clone();
             } else {
@@ -616,12 +615,12 @@ pub fn cell(r: &Row, col: &str) -> CellData {
                 c.display = a.risks.join("; ");
                 c.tooltip = format!("• {}", a.risks.join("\n• "));
             }
-            Some(_) => c.display = "не выявлены".into(),
+            Some(_) => c.display = crate::i18n::tr("не выявлены"),
             None => c.display = "—".into(),
         },
         "hidden_costs" => match &r.ai {
             Some(a) => {
-                c.display = cost_level_ru(&a.cost_level).into();
+                c.display = cost_level_label(&a.cost_level).into();
                 c.tone = match a.cost_level.as_str() {
                     "high" => "bad",
                     "medium" => "warn",
@@ -641,7 +640,7 @@ pub fn cell(r: &Row, col: &str) -> CellData {
                 let pct = (now - first) / first * 100.0;
                 c.display = format!("{} → {} ({:+.0}%)", fmt_price(Some(first), None), fmt_price(Some(now), None), pct);
                 c.tone = if now < first { "good" } else { "bad" }.into();
-                c.tooltip = format!("Изменений цены: {}", r.history_points - 1);
+                c.tooltip = crate::i18n::trf("Изменений цены: {0}", &[&(r.history_points - 1)]);
             }
             _ => c.display = "—".into(),
         },

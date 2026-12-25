@@ -2,7 +2,7 @@
 use super::{header, value, Mode, Val};
 use crate::listings::Row;
 use crate::store::Store;
-use crate::verdict::{cost_level_ru, Verdict, SHORTLIST_MIN};
+use crate::verdict::{cost_level_label, Verdict, SHORTLIST_MIN};
 use anyhow::{anyhow, Result};
 use chrono::DateTime;
 use rust_xlsxwriter::{Color, ConditionalFormatCell, ConditionalFormatCellRule, ExcelDateTime, Format, FormatAlign, FormatUnderline, Url, Workbook, Worksheet, XlsxError};
@@ -14,22 +14,26 @@ const MAX_LINKS: usize = 60_000;
 const MAX_URL: usize = 2_079;
 
 fn x(e: XlsxError) -> anyhow::Error {
-    anyhow!("ошибка XLSX: {e}")
+    anyhow!("{}", crate::i18n::trf("ошибка XLSX: {0}", &[&e]))
+}
+
+fn tr_all(keys: &[&str]) -> Vec<String> {
+    keys.iter().map(|k| crate::i18n::tr(k)).collect()
 }
 
 fn clip(s: &str) -> String {
     s.chars().take(MAX_CELL_CHARS).collect()
 }
 
-pub fn mode_label(m: Mode) -> &'static str {
-    match m {
+pub fn mode_label(m: Mode) -> String {
+    crate::i18n::tr(match m {
         Mode::All => "Все объявления",
         Mode::Filtered => "Текущая выборка",
         Mode::Selected => "Выбранные строки",
         Mode::Rated => "Только AI ≥ 80",
         Mode::WithAi => "С AI-анализом",
         Mode::WithoutAi => "Без AI-анализа",
-    }
+    })
 }
 
 struct Fmts {
@@ -80,9 +84,9 @@ fn text_len(v: &Val) -> usize {
     }
 }
 
-fn head(ws: &mut Worksheet, labels: &[&str], f: &Fmts) -> Result<()> {
+fn head<S: AsRef<str>>(ws: &mut Worksheet, labels: &[S], f: &Fmts) -> Result<()> {
     for (i, l) in labels.iter().enumerate() {
-        ws.write_string_with_format(0, i as u16, *l, &f.head).map_err(x)?;
+        ws.write_string_with_format(0, i as u16, l.as_ref(), &f.head).map_err(x)?;
     }
     ws.set_freeze_panes(1, 0).map_err(x)?;
     Ok(())
@@ -95,8 +99,8 @@ pub fn write(store: &Store, rows: &[Row], cols: &[String], mode: Mode) -> Result
     // ---- 1. listings
     {
         let ws = wb.add_worksheet();
-        ws.set_name("Объявления").map_err(x)?;
-        let labels: Vec<&str> = cols.iter().map(|c| header(c)).collect();
+        ws.set_name(crate::i18n::tr("Объявления")).map_err(x)?;
+        let labels: Vec<String> = cols.iter().map(|c| header(c)).collect();
         head(ws, &labels, &f)?;
         let mut widths: Vec<usize> = labels.iter().map(|l| l.chars().count() + 3).collect();
         for (i, r) in rows.iter().enumerate() {
@@ -133,20 +137,20 @@ pub fn write(store: &Store, rows: &[Row], cols: &[String], mode: Mode) -> Result
     // ---- 2. AI analysis
     {
         let ws = wb.add_worksheet();
-        ws.set_name("AI-анализ").map_err(x)?;
-        head(ws, &["Название", "Оценка", "Вердикт", "Кратко", "Преимущества", "Риски", "Скрытые затраты", "Уровень затрат", "Уверенность", "Модель", "Дата анализа", "Ссылка"], &f)?;
+        ws.set_name(crate::i18n::tr("AI-анализ")).map_err(x)?;
+        head(ws, &tr_all(&["Название", "Оценка", "Вердикт", "Кратко", "Преимущества", "Риски", "Скрытые затраты", "Уровень затрат", "Уверенность", "Модель", "Дата анализа", "Ссылка"]), &f)?;
         let mut n = 0u32;
         for r in rows.iter().filter(|r| r.ai.is_some()) {
             let a = r.ai.as_ref().expect("filtered");
             n += 1;
             ws.write_string(n, 0, clip(&r.title)).map_err(x)?;
             ws.write_number(n, 1, a.score as f64).map_err(x)?;
-            ws.write_string(n, 2, Verdict::from_score(a.score).label_ru()).map_err(x)?;
+            ws.write_string(n, 2, Verdict::from_score(a.score).label()).map_err(x)?;
             ws.write_string_with_format(n, 3, clip(&a.summary), &f.wrap).map_err(x)?;
             ws.write_string_with_format(n, 4, clip(&a.pros.join("\n")), &f.wrap).map_err(x)?;
             ws.write_string_with_format(n, 5, clip(&a.risks.join("\n")), &f.wrap).map_err(x)?;
             ws.write_string_with_format(n, 6, clip(&a.hidden_costs.join("\n")), &f.wrap).map_err(x)?;
-            ws.write_string(n, 7, cost_level_ru(&a.cost_level)).map_err(x)?;
+            ws.write_string(n, 7, cost_level_label(&a.cost_level)).map_err(x)?;
             ws.write_number(n, 8, (a.confidence * 100.0).round() / 100.0).map_err(x)?;
             ws.write_string(n, 9, clip(&a.model)).map_err(x)?;
             ws.write_string(n, 10, &a.analyzed_at).map_err(x)?;
@@ -161,8 +165,8 @@ pub fn write(store: &Store, rows: &[Row], cols: &[String], mode: Mode) -> Result
     // ---- 3. price history
     {
         let ws = wb.add_worksheet();
-        ws.set_name("История цен").map_err(x)?;
-        head(ws, &["Название", "Источник", "Дата", "Цена", "Валюта"], &f)?;
+        ws.set_name(crate::i18n::tr("История цен")).map_err(x)?;
+        head(ws, &tr_all(&["Название", "Источник", "Дата", "Цена", "Валюта"]), &f)?;
         let mut n = 0u32;
         for r in rows {
             for (at, price) in store.price_history_of(r.search_id, r.listing_id)? {
@@ -190,23 +194,23 @@ pub fn write(store: &Store, rows: &[Row], cols: &[String], mode: Mode) -> Result
     // ---- 4. statistics
     {
         let ws = wb.add_worksheet();
-        ws.set_name("Статистика").map_err(x)?;
-        head(ws, &["Показатель", "Значение"], &f)?;
+        ws.set_name(crate::i18n::tr("Статистика")).map_err(x)?;
+        head(ws, &tr_all(&["Показатель", "Значение"]), &f)?;
         let analyzed = rows.iter().filter(|r| r.ai.is_some()).count();
         let short = rows.iter().filter(|r| r.ai.as_ref().is_some_and(|a| a.score >= SHORTLIST_MIN)).count();
         let risky = rows.iter().filter(|r| r.ai.as_ref().is_some_and(|a| a.cost_level == "high")).count();
-        let items: Vec<(&str, String)> = vec![
-            ("Дата экспорта", chrono::Local::now().format("%d.%m.%Y %H:%M").to_string()),
-            ("Что экспортировано", mode_label(mode).to_string()),
-            ("Всего объявлений", rows.len().to_string()),
-            ("Оценено AI", analyzed.to_string()),
-            ("Шорт-лист (AI ≥ 80)", short.to_string()),
-            ("Высокий риск затрат", risky.to_string()),
+        let items: Vec<(String, String, bool)> = vec![
+            (crate::i18n::tr("Дата экспорта"), chrono::Local::now().format("%d.%m.%Y %H:%M").to_string(), false),
+            (crate::i18n::tr("Что экспортировано"), mode_label(mode), false),
+            (crate::i18n::tr("Всего объявлений"), rows.len().to_string(), true),
+            (crate::i18n::tr("Оценено AI"), analyzed.to_string(), true),
+            (crate::i18n::tr("Шорт-лист (AI ≥ 80)"), short.to_string(), true),
+            (crate::i18n::tr("Высокий риск затрат"), risky.to_string(), true),
         ];
-        for (i, (k, v)) in items.iter().enumerate() {
-            ws.write_string(i as u32 + 1, 0, *k).map_err(x)?;
+        for (i, (k, v, numeric)) in items.iter().enumerate() {
+            ws.write_string(i as u32 + 1, 0, k).map_err(x)?;
             match v.parse::<f64>() {
-                Ok(n) if *k != "Дата экспорта" => ws.write_number(i as u32 + 1, 1, n).map_err(x)?,
+                Ok(n) if *numeric => ws.write_number(i as u32 + 1, 1, n).map_err(x)?,
                 _ => ws.write_string(i as u32 + 1, 1, v).map_err(x)?,
             };
         }
@@ -222,8 +226,8 @@ pub fn write(store: &Store, rows: &[Row], cols: &[String], mode: Mode) -> Result
             }
         }
         let top = items.len() as u32 + 3;
-        for (i, l) in ["Источник", "Объявлений", "Оценено AI", "Средняя цена (местная валюта)"].iter().enumerate() {
-            ws.write_string_with_format(top, i as u16, *l, &f.head).map_err(x)?;
+        for (i, l) in tr_all(&["Источник", "Объявлений", "Оценено AI", "Средняя цена (местная валюта)"]).iter().enumerate() {
+            ws.write_string_with_format(top, i as u16, l, &f.head).map_err(x)?;
         }
         for (i, (d, (n, ai, sum, np))) in by.iter().enumerate() {
             let r = top + 1 + i as u32;

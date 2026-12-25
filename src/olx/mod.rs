@@ -150,7 +150,7 @@ struct Photo {
 }
 
 pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
-    let r: Resp = serde_json::from_str(body).context("неожиданный ответ OLX (формат API мог измениться)")?;
+    let r: Resp = serde_json::from_str(body).with_context(|| crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)"))?;
     let promoted = r.metadata.promoted;
     Ok(r
         .data
@@ -211,7 +211,7 @@ impl OlxClient {
             .gzip(true)
             .brotli(true);
         if let Some(p) = proxy.filter(|p| !p.is_empty()) {
-            b = b.proxy(reqwest::Proxy::all(p).map_err(|e| anyhow::anyhow!("неверный адрес прокси: {}", e.without_url()))?);
+            b = b.proxy(reqwest::Proxy::all(p).map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("неверный адрес прокси: {0}", &[&e.without_url()])))?);
         }
         Ok(Self { http: b.build()?, ref_delay: Duration::from_millis(1000), base_override })
     }
