@@ -91,7 +91,7 @@ fn text_of(v: &Value) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
-/// What a search card tells about a product (brand, category, rating, offers, price details, delivery).
+/// What a search card tells about a product (brand, category, rating, price details, delivery). The seller (`bestMerchant`) is left out.
 fn card_attrs(c: &Value, price: Option<f64>) -> Vec<(String, String)> {
     let mut a: Vec<(String, String)> = vec![];
     let mut put = |k: &str, v: Option<String>| {
@@ -110,7 +110,6 @@ fn card_attrs(c: &Value, price: Option<f64>) -> Vec<(String, String)> {
     }
     put("Цена с бонусами", c["priceMinusBonus"].as_f64().map(|p| format!("{p:.0}")));
     put("Доставка", text_of(&c["deliveryDuration"]));
-    put("Лучшее предложение", text_of(&c["bestMerchant"]));
     a
 }
 
@@ -187,7 +186,7 @@ mod tests {
         assert_eq!((l[0].id, l[0].price, l[0].currency.as_deref(), l[0].url.as_str()), (101, Some(250000.0), Some("KZT"), "https://kaspi.kz/shop/p/noutbuk-x-101/"));
         assert_eq!(l[0].photo.as_deref(), Some("https://img/1.jpg"));
         let a = |i: usize, k: &str| l[i].attrs.iter().find(|x| x.0 == k).map(|x| x.1.clone());
-        assert_eq!((a(0, "Бренд").as_deref(), a(0, "Рейтинг").as_deref(), a(0, "Отзывов").as_deref(), a(0, "Лучшее предложение").as_deref(), a(0, "Цена без скидки").as_deref()), (Some("Acme"), Some("4.8"), Some("31"), Some("Shop A"), Some("260000")));
+        assert_eq!((a(0, "Бренд").as_deref(), a(0, "Рейтинг").as_deref(), a(0, "Отзывов").as_deref(), a(0, "Цена без скидки").as_deref()), (Some("Acme"), Some("4.8"), Some("31"), Some("260000")));
         assert!(l[1].attrs.is_empty(), "nothing is invented for a bare card");
         assert_eq!((l[1].price, l[1].url.as_str()), (Some(1500.0), "https://kaspi.kz/shop/p/chehol-102/"));
         assert!(parse_cards("{}").is_err() && parse_cards("<html>").is_err());

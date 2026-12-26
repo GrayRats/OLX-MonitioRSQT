@@ -84,7 +84,8 @@ pub fn parse_adverts(state: &Value, base: &str, category: Option<&str>) -> Vec<L
         .unwrap_or_default()
 }
 
-/// What the list page tells about an advert (the seller's name and account are never taken).
+/// What the list page tells about an advert beyond its fields. Only the category says something about the item: the region
+/// is the listing's city, and the seller, the number of photos and the date it was bumped are not parameters of the item.
 fn advert_attrs(x: &Value, category: Option<&str>) -> Vec<(String, String)> {
     let mut a: Vec<(String, String)> = vec![];
     let mut put = |k: &str, v: Option<String>| {
@@ -93,19 +94,6 @@ fn advert_attrs(x: &Value, category: Option<&str>) -> Vec<(String, String)> {
         }
     };
     put("Категория", category.map(str::to_string));
-    put("Регион", x["region"].as_str().map(str::to_string));
-    put(
-        "Тип цены",
-        match x["priceType"].as_str() {
-            Some("contract") => Some("Договорная".to_string()),
-            Some("free") => Some("Бесплатно".to_string()),
-            Some("price") => Some("Фиксированная".to_string()),
-            _ => None,
-        },
-    );
-    put("Продавец", x["owner"]["kaspiAccount"]["isBusiness"].as_bool().map(|b| if b { "Компания" } else { "Частное лицо" }.to_string()));
-    put("Фото", x["photoNumber"].as_i64().map(|n| n.to_string()));
-    put("Поднято", x["appliedServices"]["up"].as_str().map(str::to_string));
     a
 }
 
@@ -220,10 +208,8 @@ mod tests {
         let all = parse_adverts(&state, "https://obyavleniya.kaspi.kz", Some("Электроника › Ноутбуки"));
         assert_eq!(all.len(), 3);
         let a = |l: &Listing, k: &str| l.attrs.iter().find(|x| x.0 == k).map(|x| x.1.clone());
-        assert_eq!((a(&all[0], "Категория").as_deref(), a(&all[0], "Регион").as_deref(), a(&all[0], "Тип цены").as_deref(), a(&all[0], "Продавец").as_deref(), a(&all[0], "Фото").as_deref()), (Some("Электроника › Ноутбуки"), Some("Астана"), Some("Фиксированная"), Some("Компания"), Some("5")));
-        assert_eq!(a(&all[0], "Поднято").as_deref(), Some("2026-12-26T16:35:19+05:00"));
-        assert!(!all[0].attrs.iter().any(|x| x.1.contains("Secret")), "the owner's name is never a parameter");
-        assert_eq!(a(&all[1], "Тип цены").as_deref(), Some("Договорная"));
+        assert_eq!(all[0].attrs, [("Категория".to_string(), "Электроника › Ноутбуки".to_string())], "only the category; no seller, region, photo count or bump date");
+        assert!(a(&all[1], "Категория").is_some() && all[1].price.is_none());
         assert_eq!((all[0].url.as_str(), all[0].price, all[0].currency.as_deref(), all[0].business, all[0].seller.clone()), ("https://obyavleniya.kaspi.kz/a/asus-noutbuk-1", Some(78000.0), Some("KZT"), Some(true), None), "the owner's name is not kept");
         assert_eq!((all[1].url.as_str(), all[1].price, all[1].currency.clone()), ("https://obyavleniya.kaspi.kz/a/2", None, None));
         let q = |text: &str, min: Option<f64>, max: Option<f64>| Query { query: text.into(), min_price: min, max_price: max, ..Default::default() };

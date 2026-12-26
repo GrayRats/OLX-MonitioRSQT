@@ -210,7 +210,8 @@ pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
 fn param_attrs(params: &[Param]) -> Vec<(String, String)> {
     params
         .iter()
-        .filter(|p| !matches!(p.key.as_str(), "price" | "state" | "exchange"))
+        // price, condition and exchange are separate fields; the seller type says nothing about the item
+        .filter(|p| !matches!(p.key.as_str(), "price" | "state" | "exchange" | "private_business"))
         .filter_map(|p| {
             let name = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty())?;
             let v = &p.value;

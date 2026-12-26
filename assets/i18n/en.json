@@ -955,7 +955,6 @@
  "Канцтовары": "Stationery",
  "Компьютеры": "Computers",
  "Красота и здоровье": "Beauty and health",
- "Лучшее предложение": "Best offer",
  "Мебель": "Furniture",
  "Ноутбуки": "Laptops",
  "Обувь": "Footwear",
@@ -974,19 +973,10 @@
  "Кроме OLX можно искать на kaspi.kz (магазин) и obyavleniya.kaspi.kz (объявления). Выберите нужный сайт в диалоге поиска: радиус, характеристики, состояние и обмен у них недоступны, а города есть только у Kaspi Shop; недоступные поля скрыты.": "Besides OLX you can search kaspi.kz (shop) and obyavleniya.kaspi.kz (classifieds). Pick the site in the search dialog: radius, attributes, condition and exchange are not available for them, and only Kaspi Shop has cities; unavailable fields are hidden.",
  "Kaspi Shop: поиск по тексту, ценам и городам (список городов сайта встроен в приложение), категории — фиксированный список. Сайт может отвечать ошибкой 429 или закрывать доступ вне Казахстана: блокировка не обходится, причина показывается в диагностике.": "Kaspi Shop: search by text, price and city (the site's city list is bundled with the app); categories are a fixed list. The site may answer 429 or close access from outside Kazakhstan: the block is not worked around, the cause is shown in diagnostics.",
  "Провайдеру отправляются название, описание, цена, состояние, город, параметры объявления (комнаты, площадь, этаж, марка…) и история цены, а также условия поиска, нашедшего объявление: запрос, цены от/до, категории, города и выбранные характеристики. Имя продавца не отправляется.": "The provider receives the ad's title, description, price, condition, city, parameters (rooms, area, floor, brand…) and price history, plus the criteria of the search that found it: query, price range, categories, cities and chosen attributes. The seller's name is not sent.",
- "Бесплатно": "Free",
- "Договорная": "Negotiable",
  "Доставка": "Delivery",
  "Категория": "Category",
- "Компания": "Company",
  "Отзывов": "Reviews",
  "Параметры": "Parameters",
- "Поднято": "Bumped",
- "Регион": "Region",
- "Тип цены": "Price type",
- "Фиксированная": "Fixed",
- "Фото": "Photos",
  "Цена без скидки": "Price before discount",
- "Цена с бонусами": "Price after bonuses",
- "Частное лицо": "Private person"
+ "Цена с бонусами": "Price after bonuses"
 }

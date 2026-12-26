@@ -211,8 +211,10 @@ pub fn listing_language(domain: &str) -> &'static str {
     }
 }
 
-/// What the buyer asked for in the search that found the listing (query, price range, cities, categories, attributes…),
-/// so the model can check the ad against it. Only the facts the buyer set are included; `None` when the search is gone.
+/// What the buyer asked for in the search that found the listing (query, price range, categories, cities, condition,
+/// attributes), so the model can check the ad against it. Settings that say nothing about the ad itself are left out on
+/// purpose: the search name, radius, seller type, exchange, publication period and excluded words (the app applies those).
+/// `None` when the search is gone.
 pub fn search_context(store: &Store, search_id: i64) -> Option<Value> {
     let s = store.search(search_id).ok().flatten()?;
     let defs = store.filter_catalog_load(&s.domain).ok().flatten().map(|d| d.1).unwrap_or_default();
@@ -222,7 +224,6 @@ pub fn search_context(store: &Store, search_id: i64) -> Option<Value> {
             c.insert(k.into(), v);
         }
     };
-    put("search_name", json!(s.name));
     put("query", json!(s.query));
     let cats: Vec<&str> = s.filters.categories.iter().map(|c| c.name.as_str()).collect();
     put("categories", json!(cats));
@@ -231,14 +232,9 @@ pub fn search_context(store: &Store, search_id: i64) -> Option<Value> {
     let cities: Vec<&str> = if s.filters.cities.is_empty() { s.city_name.iter().map(String::as_str).collect() } else { s.filters.cities.iter().map(|c| c.name.as_str()).collect() };
     put("cities", json!(cities));
     put("region", json!(s.filters.region_name));
-    put("radius_km", json!(s.distance));
     if s.filters.states.len() == 1 {
         put("condition", json!(s.filters.states[0]));
     }
-    put("seller_type", json!(s.filters.seller));
-    put("exchange", json!(s.filters.exchange));
-    put("published_within_hours", json!(s.filters.published_within_h));
-    put("excluded_words", json!(s.exclude));
     let attrs: Vec<Value> = s
         .filters
         .attrs
@@ -268,9 +264,7 @@ pub fn listing_payload(r: &Row, history: &[(String, Option<f64>)]) -> Value {
         "currency": r.currency,
         "condition": r.state,
         "exchange_offered": r.exchange,
-        "seller_is_business": r.business,
         "city": r.city,
-        "published": r.created,
         "marketplace": r.domain,
         "listing_language": listing_language(&r.domain),
         "description": description,
@@ -418,7 +412,12 @@ mod tests {
             .unwrap();
         let ctx = search_context(&st, sid).unwrap();
         assert_eq!((ctx["min_price"].as_f64(), ctx["max_price"].as_f64()), (Some(20_000_000.0), Some(35_000_000.0)));
-        assert_eq!((ctx["cities"][0].as_str(), ctx["categories"][0].as_str(), ctx["excluded_words"].as_str()), (Some("Алматы"), Some("Продажа квартир"), Some("подселение")));
+        assert_eq!((ctx["cities"][0].as_str(), ctx["categories"][0].as_str(), ctx.get("excluded_words").is_none()), (Some("Алматы"), Some("Продажа квартир"), true));
+        for k in ["search_name", "radius_km", "seller_type", "exchange", "published_within_hours"] {
+            assert!(ctx.get(k).is_none(), "{k} is not sent");
+        }
+        let p0 = listing_payload(&Row { business: Some(true), created: Some("2026-01-01".into()), ..Default::default() }, &[]);
+        assert!(p0.get("seller_is_business").is_none() && p0.get("published").is_none());
         assert_eq!((ctx["attributes"][0]["name"].as_str(), ctx["attributes"][0]["any_of"][0].as_str()), (Some("Комнат"), Some("2-комнатная")), "labels come from the cached catalogue");
         assert_eq!((ctx["attributes"][1]["name"].as_str(), ctx["attributes"][1]["from"].as_f64()), (Some("filter_float_area"), Some(50.0)), "an unknown key stays as it is");
         assert!(search_context(&st, 999).is_none());
