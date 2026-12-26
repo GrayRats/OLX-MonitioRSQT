@@ -10,12 +10,16 @@ pub mod filters;
 pub mod i18n;
 pub mod icons;
 pub mod images;
+pub mod kaspi;
 pub mod listings;
 pub mod netinfo;
 pub mod notify;
 pub mod verdict;
 pub mod olx;
+pub mod retry;
 pub mod secrets;
+
+pub mod sml;
 pub mod store;
 pub mod text;
 pub mod telegram;

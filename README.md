@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md) · [Polski](README.pl.md)
 
-> Version 0.5.0 · [CHANGELOG](CHANGELOG.md) · [testing and an honest list of what is not verified](docs/TESTING.md) · [OLX.kz research](docs/RESEARCH-OLX-KZ.md)
+> Version 0.6.0 · [CHANGELOG](CHANGELOG.md) · [testing and an honest list of what is not verified](docs/TESTING.md) · [OLX.kz research](docs/RESEARCH-OLX-KZ.md)
 
 A Rust server that watches OLX searches and sends new listings to Telegram, with a Qt Quick GUI (the official [Qt Bridge for Rust](https://github.com/qt/qtbridge-rust), Qt ≥ 6.10, tested on 6.12.1). Optional AI scoring of listings (MCP, OpenAI-compatible APIs or a local Ollama), XLSX/CSV export, four themes and four interface languages (English, Русский, Українська, Polski).
 
@@ -23,7 +23,7 @@ cargo run --release                  # window (Qt 6.10+; tested on 6.12.1)
 cargo run --release -- --headless    # server without a window (no graphical session needed, stop with Ctrl+C)
 cargo test                           # ~220 tests, no network
 ```
-First run: Telegram tab → add a bot (token from @BotFather) → send the bot `/start` → approve the chat → Searches → *New search* → choose the recipient. The first run of a search only remembers the current listings.
+First run: Telegram tab → add a bot (token from @BotFather) → send the bot `/start` → approve the chat → Searches → *New search* → choose the recipient. The first run of a search loads about 50 listings and only remembers them.
 
 `cargo build --no-default-features` builds the server without Qt. `OLX_RADAR_BOT_TOKEN=123:ABC cargo run -- --headless` registers a bot from the environment (the token never appears in command-line arguments).
 
@@ -41,18 +41,25 @@ First run: Telegram tab → add a bot (token from @BotFather) → send the bot `
 ## Features
 ### Telegram
 * A **bot token** is required (Bot ID alone is not enough; it is derived from the token and verified with `getMe`). Chat: send the bot `/start`, then approve the chat in the GUI, or enter a Chat ID by hand.
-* Commands work only from approved chats: `/add [domain] query | min-max | city,km`, `/list`, `/search`, `/pause ID`, `/resume ID`, `/del ID`, `/id`, `/favorites`, `/fav pl:123`, `/top [N]`, `/ai pl:123`, `/price pl:123`, `/export [csv|xlsx] [all|rated|ai]`. The listing ID (`pl:123`) is at the bottom of every notification, which also has “⭐ Favorite” and “🤖 Analyze” buttons.
+* Commands work only from approved chats: `/add [domain] query | min-max | city,km | category`, `/list`, `/search` (same syntax, one-off), `/pause ID`, `/resume ID`, `/del ID`, `/id`, `/favorites`, `/fav pl:123`, `/top [N]`, `/ai pl:123`, `/price pl:123`, `/export [csv|xlsx] [all|rated|ai]`. Example: `/add obyavleniya.kaspi.kz ноутбук | 0-300000 | Алматы | Ноутбуки`. Every part after the query is optional; the query may be left out only on Kaspi Classifieds with a category; a radius works only on OLX.
 * **A chat sees only the data of its own searches.**
-* Notifications: new listing, price drop, listing back in the results (after 48 h), AI score above a threshold, high risk. Each type can be switched on or off. Images can be attached by URL (nothing is downloaded).
+* Notifications: new listing, price drop, listing back in the results (after 48 h), AI score above a threshold, high risk. Each type can be switched on or off.
+* A message is compact: title as a link, price, AI score (when there is one), city, condition, characteristics and the listing ID (`pl:123`); a line without a value is left out. 0–2 photos are sent by URL (default 1, nothing is downloaded); if Telegram refuses them, the text still arrives.
+* Buttons: **Show / Hide AI analysis** (when there is an analysis) changes the same message, plus Add to favorites and Analysis / Analyze again. The AI buttons appear only when AI is on and enabled in the message settings. A finished analysis is added to the message already sent.
+* Message settings: number of photos, AI analysis (off, behind the button or shown at once), characteristics (on/off, how many, only the named ones).
 * Messages follow the interface language.
 
 ### Behaviour
-* The first run of a search only remembers listings. “New” is decided by listing ID and creation time (OLX's clock, not yours).
-* A listing is marked as sent only after `sendMessage` succeeded; failures are retried. 429 honours `retry_after`.
-* Search history, price drops, exclude words, city + radius, price filter.
+* The first run of a search loads about 50 listings and only remembers them. “New” is decided by listing ID and creation time (OLX's clock, not yours).
+* **Load more** adds older pages without duplicates, Telegram messages or AI jobs.
+* Read requests to the marketplaces get up to 3 attempts with a growing pause on time-outs, dropped connections and 5xx; 429 is retried only when `Retry-After` is at most 30 s. A failure for one city does not discard the results of the others.
+* A listing is marked as sent only after `sendMessage` succeeded; failures are retried. Telegram's 429 honours `retry_after`.
+* Search history, price drops, exclude words, city + radius, price filter. When a publication period is set, listings without a date are hidden. Input errors (price range, date, radius without a city, unknown city or category) are shown before saving.
 
 ### Marketplaces, categories, filters
-* Marketplaces are TOML profiles (`profiles/*.toml`): olx.pl, olx.ua, olx.ro, olx.bg, olx.pt, olx.kz, olx.uz. A new market is a new file, no code changes. `olx.by` does not exist and is blocked; olx.ba and olx.com.br are not supported.
+* Marketplaces are TOML profiles (`profiles/*.toml`): olx.pl, olx.ua, olx.ro, olx.bg, olx.pt, olx.kz, olx.uz, plus **kaspi.kz** and **obyavleniya.kaspi.kz** (below). A new market is a new file, no code changes. `olx.by` does not exist and is blocked; olx.ba and olx.com.br are not supported.
+* **Kaspi Shop**: words, price (checked by the app), 346 cities, fixed category list (including smartphones and gadgets), page by page with a 10 s pause (`Crawl-delay`). No category attributes or condition filter.
+* **Kaspi Classifieds**: words, 433 cities and towns, categories and their attributes, page by page; words or a category are required. The site's answer is checked: if the city, category or an attribute was not applied, no results are shown. New listings are completed from their own page. `robots.txt` is obeyed: it does not allow numeric ranges or the site's sorting, so price, seller type and publication date are checked locally.
 * Cities (autocomplete, with district), categories (levels 1–2 in one request, deeper levels on demand).
 * Filters: price, several cities + radius, region, several categories, condition (new/used), seller type, publication window, exchange, exclude words (diacritics-insensitive).
 * **Category attributes (v0.5):** brand, model, year, mileage, memory, rooms, area… The list comes from the marketplace's own public filter catalogue, so it is different for every category and market. Lists accept several values (OR), numbers take a range, choices are validated before saving, old searches keep working. A condition filter is offered only where the marketplace has one (not for real estate). Evidence and gap analysis: [docs/RESEARCH-OLX-KZ.md](docs/RESEARCH-OLX-KZ.md).
@@ -65,7 +72,9 @@ First run: Telegram tab → add a bot (token from @BotFather) → send the bot `
 ### AI (optional)
 * Off by default; monitoring works without it. Providers: **MCP** (stdio command or HTTP; tool `analyze_listing`, comparison tool `compare_listings`), **OpenAI-compatible API** (LM Studio, llama.cpp, vLLM, OpenAI…), **Ollama**. The API key is read from an environment variable you name; the key itself is never stored.
 * **AI Setup Center**: connection test with model / MCP-tool discovery, model test, parameters (temperature, Top P, max tokens, context window, structured output, thinking mode — shown only when the provider supports them), timeout/retries/concurrency/rate, configuration profiles, system-prompt editor with restore, model comparison on one listing (quality, speed, cost when prices are known), usage statistics, model catalog, queue, a “local” badge for fully local setups.
-* Only public listing data is sent (title, price, condition, city, date, description, company flag, price history); the seller's name is not. The score (0–100) is a recommendation of the model, not a guarantee. The verdict is always computed from the score by a fixed table; invalid answers become job errors, never invented scores. The answer language follows the interface language.
+* Sent to the model: public listing data (title, price, condition, exchange, city, marketplace, description, price history, the ad's parameters), what the search asked for (query, price range, categories, cities, condition, attributes) and the local matching data; the seller's name, seller type and publication date are not sent. The score (0–100) is a recommendation of the model, not a guarantee. The verdict is always computed from the score by a fixed table; invalid answers become job errors, never invented scores. The answer language follows the interface language.
+* **History**: every AI comparison is saved with links, date, input data and answer; the same set opens the saved report, a new request is made only by **Refresh AI analysis**. Earlier assessments of a listing are shown on its card.
+* **Similar listings** (local, no AI needed): matching by brand, model, memory, area and other characteristics, probable duplicates and the usual (median) price; a characteristic that one ad does not state is neither a match nor a difference. The model gets this data too.
 
 ### Diagnostics and help
 * **Diagnostics** collects API / MCP / Telegram errors: title, cause (including the server's own reason), fix steps, HTTP code, endpoint, stage, server response, time and repeat counter; filter, *Repeat*, copy a report. Keys, tokens and passwords are masked (`***`) everywhere.

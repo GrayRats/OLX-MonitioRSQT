@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 const NOT_INTERFACE: &[&str] = &[
     "Данные объявления (JSON)", "Объявления для сравнения (JSON)", "Тестовое объявление", "Продаю горный", "Алматы",
+    "Напиши весь ответ", "Напиши всю відповідь",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -98,7 +99,8 @@ fn interface_literals() -> BTreeSet<String> {
     rust_files(&root, &mut files);
     let mut set = BTreeSet::new();
     for f in files {
-        if f.ends_with("i18n.rs") {
+        // the vocabularies of the ad matching are words from ads, never shown
+        if f.ends_with("i18n.rs") || f.ends_with("sml/words.rs") || f.ends_with("sml/specs.rs") {
             continue;
         }
         let s = fs::read_to_string(&f).unwrap();

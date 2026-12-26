@@ -544,5 +544,59 @@
     "seen": 1798283424.623536,
     "ast_hash": "5c58f900bac0021f81210a9bb4395b2d",
     "semantic_hash": ""
+  },
+  "migrations/001_init.sql": {
+    "mtime": 1798149061.1063962,
+    "seen": 1798283507.005861,
+    "ast_hash": "56c6d96420b820ad7f761dc4e6bb626c",
+    "semantic_hash": ""
+  },
+  "migrations/002_multidomain.sql": {
+    "mtime": 1798149061.1069305,
+    "seen": 1798283507.0058622,
+    "ast_hash": "40d9a2db8d57c12cde0341b339f0d007",
+    "semantic_hash": ""
+  },
+  "migrations/003_city_municipality.sql": {
+    "mtime": 1798149061.1069305,
+    "seen": 1798283507.005863,
+    "ast_hash": "99b2adaa2c783ffc8ca5e474ed47aeef",
+    "semantic_hash": ""
+  },
+  "migrations/004_listings_view.sql": {
+    "mtime": 1798149061.1069305,
+    "seen": 1798283507.0058637,
+    "ast_hash": "299fadcb0d8f148d40dd7b9713cb353a",
+    "semantic_hash": ""
+  },
+  "migrations/005_ai_queue.sql": {
+    "mtime": 1798149061.1069305,
+    "seen": 1798283507.0058644,
+    "ast_hash": "1ea65e361671c9eec0006ba974438b69",
+    "semantic_hash": ""
+  },
+  "migrations/006_favorites_notify.sql": {
+    "mtime": 1798149061.1069305,
+    "seen": 1798283507.0058649,
+    "ast_hash": "4f9949f019b4043e1a603acbf8510f7f",
+    "semantic_hash": ""
+  },
+  "migrations/007_listing_meta.sql": {
+    "mtime": 1798236420.156902,
+    "seen": 1798283507.0058656,
+    "ast_hash": "d59799a870bfdd4fde7dde9e99373325",
+    "semantic_hash": ""
+  },
+  "migrations/008_diag_ai.sql": {
+    "mtime": 1798238515.510413,
+    "seen": 1798283507.0058663,
+    "ast_hash": "a169d51e1fb52092b14ea178c68355db",
+    "semantic_hash": ""
+  },
+  "migrations/009_filter_defs.sql": {
+    "mtime": 1798282495.274036,
+    "seen": 1798283507.0058668,
+    "ast_hash": "db654a07ed53c7c57c60c0ac7034fa42",
+    "semantic_hash": ""
   }
 }

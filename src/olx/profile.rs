@@ -43,9 +43,25 @@ pub struct FilterSupport {
     pub attributes: Support,
 }
 
+/// Which search back-end a profile uses. Each source has its own categories, filters, ids and logic.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    /// An OLX marketplace (JSON API `/api/v1/offers`).
+    #[default]
+    Olx,
+    /// Kaspi Shop: a product catalogue with several sellers per product.
+    KaspiShop,
+    /// Kaspi Объявления: a classifieds board, read from its public HTML pages.
+    KaspiClassifieds,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Profile {
     pub domain: String,
+    /// Search back-end; omitted in OLX profiles.
+    #[serde(default)]
+    pub kind: SourceKind,
     pub country: String,
     pub language: String,
     pub currency: String,
@@ -161,6 +177,8 @@ const EMBEDDED: &[(&str, &str)] = &[
     ("pt", include_str!("../../profiles/pt.toml")),
     ("kz", include_str!("../../profiles/kz.toml")),
     ("uz", include_str!("../../profiles/uz.toml")),
+    ("kaspi-shop", include_str!("../../profiles/kaspi-shop.toml")),
+    ("kaspi-classifieds", include_str!("../../profiles/kaspi-classifieds.toml")),
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -221,8 +239,8 @@ mod tests {
     #[test]
     fn embedded_profiles_are_consistent() {
         let r = Registry::load(None).unwrap();
-        assert_eq!(r.domains().len(), 7);
-        for d in r.domains() {
+        assert_eq!(r.domains().len(), 9, "seven OLX markets and two Kaspi sources");
+        for d in r.domains().into_iter().filter(|d| r.get(d).unwrap().kind == SourceKind::Olx) {
             let p = r.get(&d).unwrap();
             assert_eq!(format!("olx.{}", p.country), p.domain);
             assert!(p.endpoint(&p.api_search, None).unwrap().starts_with(&format!("https://www.{d}/api/v1/")));
@@ -254,7 +272,7 @@ mod tests {
         .unwrap();
         let r = Registry::load(Some(dir.path())).unwrap();
         assert!(r.get("olx.by").is_none(), "a user profile cannot switch it back on");
-        assert_eq!(r.domains().len(), 7);
+        assert_eq!(r.domains().len(), 9);
         let e = r.require("olx.by").unwrap_err().to_string();
         assert!(e.contains("недоступна") && e.contains("не работает"), "{e}");
         assert_eq!(domain_error("olx.xx"), "площадка «olx.xx» не поддерживается");
@@ -280,7 +298,7 @@ api_cities = "{SITE}/c"
         let p = r.require("olx.com.br").unwrap();
         assert_eq!(p.tld(), "com.br");
         assert_eq!(p.endpoint(&p.api_search, None).unwrap(), "https://olx.com.br/api/v1/offers");
-        assert_eq!(r.domains().len(), 8);
+        assert_eq!(r.domains().len(), 10);
         assert!(r.get("olx.xx").is_none());
     }
 }

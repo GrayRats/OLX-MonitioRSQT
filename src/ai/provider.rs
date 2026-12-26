@@ -107,7 +107,7 @@ impl OpenAiCompatible {
     }
 
     /// `structured`: send the JSON schema; `extras`: send the non-standard `chat_template_kwargs`.
-    async fn call(&self, req: &AnalysisRequest, structured: bool, extras: bool) -> Result<(reqwest::StatusCode, String)> {
+    async fn call(&self, req: &AnalysisRequest, structured: bool, extras: bool, no_think: bool) -> Result<(reqwest::StatusCode, String)> {
         let mut body = json!({
             "model": self.model,
             "temperature": self.temperature,
@@ -120,7 +120,7 @@ impl OpenAiCompatible {
         if let Some(p) = self.top_p {
             body["top_p"] = json!(p);
         }
-        if extras && self.no_think {
+        if extras && no_think {
             body["chat_template_kwargs"] = json!({"enable_thinking": false});
         }
         if structured && self.structured && req.kind == Kind::Score {
@@ -145,15 +145,39 @@ impl AiProvider for OpenAiCompatible {
         Ok(self.complete(req).await?.text)
     }
     async fn complete(&self, req: &AnalysisRequest) -> Result<Completion> {
+        match self.ask(req, self.no_think).await? {
+            // the whole budget went into thinking: the same request would end the same way, so ask once without it
+            Asked::Truncated(_) if !self.no_think => match self.ask(req, true).await? {
+                Asked::Done(c) => Ok(c),
+                Asked::Truncated(body) => Err(self.truncated(&body)),
+            },
+            Asked::Done(c) => Ok(c),
+            Asked::Truncated(body) => Err(self.truncated(&body)),
+        }
+    }
+}
+
+/// An answer, or the response body when it was cut at the token limit.
+enum Asked {
+    Done(Completion),
+    Truncated(String),
+}
+
+impl OpenAiCompatible {
+    fn truncated(&self, body: &str) -> anyhow::Error {
+        kind_fail("OpenAI-compatible", "parse", &self.url(), "api_truncated", body, &crate::i18n::trf("лимит токенов: {0}", &[&self.max_tokens]))
+    }
+
+    async fn ask(&self, req: &AnalysisRequest, no_think: bool) -> Result<Asked> {
         let rejected = |s: reqwest::StatusCode| s == reqwest::StatusCode::BAD_REQUEST || s == reqwest::StatusCode::UNPROCESSABLE_ENTITY;
-        let (mut status, mut body) = self.call(req, true, true).await?;
+        let (mut status, mut body) = self.call(req, true, true, no_think).await?;
         if rejected(status) {
             // server without structured-output support: ask again with the prompt alone
-            (status, body) = self.call(req, false, true).await?;
+            (status, body) = self.call(req, false, true, no_think).await?;
         }
-        if rejected(status) && self.no_think {
+        if rejected(status) && no_think {
             // …or one that does not know chat_template_kwargs either: the plainest request
-            (status, body) = self.call(req, false, false).await?;
+            (status, body) = self.call(req, false, false, no_think).await?;
         }
         if !status.is_success() {
             return Err(http_fail("OpenAI-compatible", "request", &self.url(), status.as_u16(), &body));
@@ -161,11 +185,13 @@ impl AiProvider for OpenAiCompatible {
         let v: Value = serde_json::from_str(&body).map_err(|e| kind_fail("OpenAI-compatible", "parse", &self.url(), "api_bad_json", &body, &e.to_string()))?;
         let choice = &v["choices"][0];
         let (prompt_tokens, completion_tokens) = usage(&v["usage"], "prompt_tokens", "completion_tokens");
+        let cut = choice["finish_reason"] == "length";
         match choice["message"]["content"].as_str().filter(|c| !c.trim().is_empty()) {
-            Some(c) => Ok(Completion { text: c.to_string(), prompt_tokens, completion_tokens }),
-            None if choice["finish_reason"] == "length" => Err(kind_fail("OpenAI-compatible", "parse", &self.url(), "api_truncated", &body, &crate::i18n::trf("лимит токенов: {0}", &[&self.max_tokens]))),
-            None if choice["finish_reason"] == "content_filter" => Err(kind_fail("OpenAI-compatible", "parse", &self.url(), "api_filtered", &body, "")),
-            None => Err(kind_fail("OpenAI-compatible", "parse", &self.url(), "api_empty", &body, "")),
+            // half a JSON object is of no use; half a comparison still is
+            Some(c) if !cut || req.kind == Kind::Compare => Ok(Asked::Done(Completion { text: c.to_string(), prompt_tokens, completion_tokens })),
+            _ if cut => Ok(Asked::Truncated(body)),
+            _ if choice["finish_reason"] == "content_filter" => Err(kind_fail("OpenAI-compatible", "parse", &self.url(), "api_filtered", &body, "")),
+            _ => Err(kind_fail("OpenAI-compatible", "parse", &self.url(), "api_empty", &body, "")),
         }
     }
 }
@@ -283,6 +309,24 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         let second: Value = serde_json::from_slice(&reqs[1].body).unwrap();
         assert!(second.get("response_format").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_answer_lost_to_thinking_is_asked_once_more_without_it() {
+        let srv = MockServer::start().await;
+        let cut = json!({"choices": [{"message": {"content": "", "reasoning_content": "hm"}, "finish_reason": "length"}]});
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(cut.clone())).up_to_n_times(1).mount(&srv).await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(chat("ok"))).mount(&srv).await;
+        let p = OpenAiCompatible::new(&settings("openai", srv.uri(), "")).unwrap();
+        assert_eq!(p.analyze(&req()).await.unwrap(), "ok");
+        let reqs = srv.received_requests().await.unwrap();
+        let second: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!((reqs.len(), second["chat_template_kwargs"]["enable_thinking"].as_bool()), (2, Some(false)));
+        // still nothing: an error after two requests, not a loop
+        let srv = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(cut)).mount(&srv).await;
+        assert!(OpenAiCompatible::new(&settings("openai", srv.uri(), "")).unwrap().analyze(&req()).await.is_err());
+        assert_eq!(srv.received_requests().await.unwrap().len(), 2);
     }
 
     #[tokio::test]

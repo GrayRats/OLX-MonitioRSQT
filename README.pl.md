@@ -2,7 +2,7 @@
 
 [English](README.md) · [Русский](README.ru.md) · **Polski**
 
-> Wersja 0.5.0 · [CHANGELOG](CHANGELOG.md) · [testy i uczciwa lista tego, czego nie sprawdzono](docs/TESTING.md) · [badanie OLX.kz](docs/RESEARCH-OLX-KZ.md)
+> Wersja 0.6.0 · [CHANGELOG](CHANGELOG.md) · [testy i uczciwa lista tego, czego nie sprawdzono](docs/TESTING.md) · [badanie OLX.kz](docs/RESEARCH-OLX-KZ.md)
 
 Serwer w Rust, który śledzi wyszukiwania na OLX i wysyła nowe ogłoszenia do Telegramu, z interfejsem Qt Quick (oficjalny [Qt Bridge for Rust](https://github.com/qt/qtbridge-rust), Qt ≥ 6.10, sprawdzone na 6.12.1). Opcjonalna ocena ogłoszeń przez AI (MCP, API zgodne z OpenAI lub lokalna Ollama), eksport do XLSX/CSV, cztery motywy i cztery języki interfejsu (English, Русский, Українська, Polski).
 
@@ -23,7 +23,7 @@ cargo run --release                  # okno (Qt 6.10+; sprawdzone na 6.12.1)
 cargo run --release -- --headless    # serwer bez okna (sesja graficzna niepotrzebna, zatrzymanie — Ctrl+C)
 cargo test                           # ~220 testów, bez sieci
 ```
-Pierwsze uruchomienie: karta Telegram → dodaj bota (token od @BotFather) → napisz do bota `/start` → zatwierdź czat → „Wyszukiwania” → „Nowe wyszukiwanie” → wybierz odbiorcę. Pierwsze uruchomienie wyszukiwania tylko zapamiętuje bieżące ogłoszenia.
+Pierwsze uruchomienie: karta Telegram → dodaj bota (token od @BotFather) → napisz do bota `/start` → zatwierdź czat → „Wyszukiwania” → „Nowe wyszukiwanie” → wybierz odbiorcę. Pierwsze uruchomienie wyszukiwania wczytuje około 50 ogłoszeń i tylko je zapamiętuje.
 
 `cargo build --no-default-features` buduje sam serwer bez Qt. `OLX_RADAR_BOT_TOKEN=123:ABC cargo run -- --headless` rejestruje bota ze środowiska (token nie trafia do argumentów wiersza poleceń).
 
@@ -41,18 +41,25 @@ Pierwsze uruchomienie: karta Telegram → dodaj bota (token od @BotFather) → n
 ## Funkcje
 ### Telegram
 * Potrzebny jest **token** bota (samo Bot ID nie wystarcza: wynika z tokenu i jest sprawdzane przez `getMe`). Czat: napisz do bota `/start`, a potem zatwierdź czat w aplikacji albo wpisz Chat ID ręcznie.
-* Polecenia wykonują tylko zatwierdzone czaty: `/add [domena] zapytanie | min-maks | miasto,km`, `/list`, `/search`, `/pause ID`, `/resume ID`, `/del ID`, `/id`, `/favorites`, `/fav pl:123`, `/top [N]`, `/ai pl:123`, `/price pl:123`, `/export [csv|xlsx] [all|rated|ai]`. ID ogłoszenia (`pl:123`) jest na dole każdego powiadomienia, pod którym są przyciski „⭐ Do ulubionych” i „🤖 Analiza”.
+* Polecenia wykonują tylko zatwierdzone czaty: `/add [domena] zapytanie | min-maks | miasto,km | kategoria`, `/list`, `/search` (ta sama składnia, jednorazowo), `/pause ID`, `/resume ID`, `/del ID`, `/id`, `/favorites`, `/fav pl:123`, `/top [N]`, `/ai pl:123`, `/price pl:123`, `/export [csv|xlsx] [all|rated|ai]`. Przykład: `/add obyavleniya.kaspi.kz ноутбук | 0-300000 | Алматы | Ноутбуки`. Wszystko po zapytaniu jest opcjonalne; zapytanie można pominąć tylko w Kaspi Ogłoszeniach z kategorią; promień działa tylko na OLX.
 * **Czat widzi tylko dane własnych wyszukiwań.**
-* Powiadomienia: nowe ogłoszenie, obniżka ceny, ponowne pojawienie się (po 48 h), ocena AI powyżej progu, wysokie ryzyko. Każdy rodzaj włącza się osobno. Do powiadomienia można dołączyć obrazy przez link (nic nie jest pobierane).
+* Powiadomienia: nowe ogłoszenie, obniżka ceny, ponowne pojawienie się (po 48 h), ocena AI powyżej progu, wysokie ryzyko. Każdy rodzaj włącza się osobno.
+* Wiadomość jest krótka: tytuł jako link, cena, ocena AI (jeśli jest), miasto, stan, cechy i ID ogłoszenia (`pl:123`); wiersz bez wartości jest pomijany. Dołączane są 0–2 zdjęcia przez link (domyślnie 1, nic nie jest pobierane); jeśli Telegram ich nie przyjmie, przychodzi sam tekst.
+* Przyciski: **„Pokaż / Ukryj analizę AI”** (gdy analiza istnieje) zmieniają tę samą wiadomość, a także „Do ulubionych” oraz „Analiza” / „Analizuj ponownie”. Przyciski AI są tylko przy włączonym AI i włączonej analizie w ustawieniach wiadomości. Gotowa analiza jest dopisywana do już wysłanej wiadomości.
+* Ustawienia wiadomości: liczba zdjęć, analiza AI (wyłączona, pod przyciskiem lub od razu), cechy (czy pokazywać, ile, tylko wymienione).
 * Wiadomości są w języku interfejsu.
 
 ### Działanie
-* Pierwsze uruchomienie wyszukiwania tylko zapamiętuje ogłoszenia. „Nowe” rozpoznaje się po ID i czasie utworzenia (według zegara OLX, nie Twojego komputera).
-* Ogłoszenie jest oznaczane jako wysłane dopiero po udanym `sendMessage`; błędy są ponawiane. 429 uwzględnia `retry_after`.
-* Obniżki cen, wyrazy wykluczające, miasto + promień, filtr ceny.
+* Pierwsze uruchomienie wyszukiwania wczytuje około 50 ogłoszeń i tylko je zapamiętuje. „Nowe” rozpoznaje się po ID i czasie utworzenia (według zegara OLX, nie Twojego komputera).
+* **„Załaduj więcej”** dodaje starsze strony bez powtórzeń, wiadomości w Telegramie i zadań AI.
+* Zapytania odczytu do serwisów mają do 3 prób z rosnącą przerwą przy przekroczeniu czasu, zerwanym połączeniu i 5xx; 429 jest ponawiane tylko, gdy `Retry-After` wynosi najwyżej 30 s. Błąd dla jednego miasta nie przekreśla wyników pozostałych.
+* Ogłoszenie jest oznaczane jako wysłane dopiero po udanym `sendMessage`; błędy są ponawiane. 429 z Telegramu uwzględnia `retry_after`.
+* Obniżki cen, wyrazy wykluczające, miasto + promień, filtr ceny. Gdy ustawiony jest okres publikacji, ogłoszenia bez daty są ukrywane. Błędy we wpisanych danych (zakres cen, data, promień bez miasta, nieznane miasto lub kategoria) są pokazywane przed zapisem.
 
 ### Serwisy, kategorie, filtry
-* Serwisy to profile TOML (`profiles/*.toml`): olx.pl, olx.ua, olx.ro, olx.bg, olx.pt, olx.kz, olx.uz. Nowy rynek to nowy plik, bez zmian w kodzie. `olx.by` nie istnieje i jest zablokowany; olx.ba i olx.com.br nie są obsługiwane.
+* Serwisy to profile TOML (`profiles/*.toml`): olx.pl, olx.ua, olx.ro, olx.bg, olx.pt, olx.kz, olx.uz oraz **kaspi.kz** i **obyavleniya.kaspi.kz** (niżej). Nowy rynek to nowy plik, bez zmian w kodzie. `olx.by` nie istnieje i jest zablokowany; olx.ba i olx.com.br nie są obsługiwane.
+* **Kaspi Shop**: słowa, cena (sprawdzana przez aplikację), 346 miast, stała lista kategorii (w tym smartfony i gadżety), strona po stronie z przerwą 10 s (`Crawl-delay`). Bez cech kategorii i filtra stanu.
+* **Kaspi Ogłoszenia**: słowa, 433 miejscowości, kategorie i ich cechy, strona po stronie; wymagane są słowa lub kategoria. Odpowiedź serwisu jest sprawdzana: jeśli miasto, kategoria lub cecha nie zostały zastosowane, wyniki nie są pokazywane. Nowe ogłoszenia są uzupełniane danymi z ich własnej strony. `robots.txt` jest przestrzegany: nie pozwala na zakresy liczbowe ani sortowanie serwisu, więc cena, typ sprzedawcy i data publikacji są sprawdzane lokalnie.
 * Miasta (podpowiedzi, z powiatem), kategorie (poziomy 1–2 jednym zapytaniem, głębsze na żądanie).
 * Filtry: cena, kilka miast + promień, region, kilka kategorii, stan (nowy/używany), typ sprzedawcy, okres publikacji, zamiana, wyrazy wykluczające (bez rozróżniania znaków diakrytycznych).
 * **Cechy kategorii (v0.5):** marka, model, rok, przebieg, pamięć, pokoje, powierzchnia… Lista pochodzi z publicznego katalogu filtrów samego serwisu, więc dla każdej kategorii i rynku jest inna. Przy listach można wybrać kilka wartości (LUB), dla liczb podaje się zakres; wybór jest sprawdzany przed zapisem, a stare wyszukiwania działają jak dotąd. Filtr stanu jest oferowany tylko tam, gdzie serwis go ma (nie ma go w nieruchomościach). Dowody i analiza luk: [docs/RESEARCH-OLX-KZ.md](docs/RESEARCH-OLX-KZ.md).
@@ -65,7 +72,9 @@ Pierwsze uruchomienie: karta Telegram → dodaj bota (token od @BotFather) → n
 ### AI (opcjonalnie)
 * Domyślnie wyłączone, monitoring działa bez niego. Dostawcy: **MCP** (polecenie stdio lub HTTP; narzędzie `analyze_listing`, do porównania `compare_listings`), **API zgodne z OpenAI** (LM Studio, llama.cpp, vLLM, OpenAI…), **Ollama**. Klucz API jest czytany ze zmiennej środowiskowej, której nazwę podasz; sam klucz nigdzie nie jest zapisywany.
 * **AI Setup Center**: test połączenia z listą modeli / narzędzi MCP, test modelu, parametry (temperatura, Top P, maks. tokenów, okno kontekstu, odpowiedź strukturalna, tryb rozumowania — tylko jeśli dostawca je obsługuje), limit czasu/powtórzenia/równoległość/częstotliwość, profile konfiguracji, edytor promptu systemowego z przywracaniem, porównanie modeli na jednym ogłoszeniu (jakość, szybkość, koszt przy znanych cenach), statystyki użycia, katalog modeli, kolejka, znaczek „lokalnie” dla w pełni lokalnych konfiguracji.
-* Wysyłane są tylko publiczne dane ogłoszenia (tytuł, cena, stan, miasto, data, opis, znacznik „firma”, historia ceny); nazwa sprzedawcy nie jest wysyłana. Ocena (0–100) to rekomendacja modelu, a nie gwarancja. Werdykt zawsze wynika z oceny według stałej tabeli; błędna odpowiedź to błąd zadania, a nie wymyślona ocena. Język odpowiedzi jest taki sam jak język interfejsu.
+* Do modelu wysyłane są: publiczne dane ogłoszenia (tytuł, cena, stan, zamiana, miasto, serwis, opis, historia ceny, parametry ogłoszenia), warunki wyszukiwania (zapytanie, zakres cen, kategorie, miasta, stan, cechy) i dane lokalnego dopasowania; nazwa i typ sprzedawcy oraz data publikacji nie są wysyłane. Ocena (0–100) to rekomendacja modelu, a nie gwarancja. Werdykt zawsze wynika z oceny według stałej tabeli; błędna odpowiedź to błąd zadania, a nie wymyślona ocena. Język odpowiedzi jest taki sam jak język interfejsu.
+* **Historia**: każde porównanie AI jest zapisywane z linkami, datą, danymi wejściowymi i odpowiedzią; dla tego samego zestawu otwiera się gotowy raport, a nowe zapytanie tylko przyciskiem **„Odśwież analizę AI”**. Wcześniejsze oceny ogłoszenia widać na jego karcie.
+* **Podobne ogłoszenia** (lokalnie, AI niepotrzebne): dopasowanie po marce, modelu, pamięci, powierzchni i innych cechach, prawdopodobne duplikaty i typowa (mediana) cena; cecha niepodana w jednym z ogłoszeń nie liczy się ani jako zgodność, ani jako różnica. Te dane dostaje także model.
 
 ### Diagnostyka i pomoc
 * **Diagnostyka** zbiera błędy API / MCP / Telegramu: tytuł, przyczynę (także tę podaną przez serwer), kroki naprawy, kod HTTP, endpoint, etap, odpowiedź serwera, czas i licznik powtórzeń; filtr, „Ponów”, kopiowanie raportu. Klucze, tokeny i hasła są wszędzie maskowane (`***`).

@@ -2,18 +2,18 @@
 use crate::core::{Core, SearchInput};
 use crate::listings::{fmt_price, ListingFilter, Row};
 use crate::notify;
-use crate::olx::{valid_domain, Query, Sort};
+use crate::olx::profile::SourceKind;
+use crate::olx::valid_domain;
 use crate::store::Target;
 use crate::telegram::{escape_html, Incoming};
-use serde_json::Value;
 
 /// The `/help` text in the interface language.
 fn help() -> String {
     let t = crate::i18n::tr;
     format!(
-        "<b>OLX Radar</b>\n/add [{}] {} | {} | {} — {}\n  {}: <code>/add pl iphone 12 | 100-500 | Warszawa,30</code>\n/list — {}\n/search [{}] {} — {}\n/pause ID · /resume ID · /del ID\n/favorites — {} · /fav <code>pl:123</code> — {}\n/top [N] — {}\n/ai <code>pl:123</code> — {}\n/price <code>pl:123</code> — {}\n/export [csv|xlsx] [all|rated|ai] — {}\n/id — {}\n<i>{}</i>",
-        t("домен"), t("запрос"), t("мин-макс"), t("город,км"), t("добавить отслеживание"), t("пример"), t("ваши поиски"),
-        t("домен"), t("запрос"), t("разовый поиск"), t("избранное"), t("добавить/убрать"), t("лучшие по AI-оценке"),
+        "<b>OLX Radar</b>\n/add [{}] {} | {} | {} | {} — {}\n  {}: <code>/add pl iphone 12 | 100-500 | Warszawa,30</code>\n/list — {}\n/search [{}] {} | {} | {} | {} — {}\n/pause ID · /resume ID · /del ID\n/favorites — {} · /fav <code>pl:123</code> — {}\n/top [N] — {}\n/ai <code>pl:123</code> — {}\n/price <code>pl:123</code> — {}\n/export [csv|xlsx] [all|rated|ai] — {}\n/id — {}\n<i>{}</i>",
+        t("домен"), t("запрос"), t("мин-макс"), t("город,км"), t("категория"), t("добавить отслеживание"), t("пример"), t("ваши поиски"),
+        t("домен"), t("запрос"), t("мин-макс"), t("город,км"), t("категория"), t("разовый поиск"), t("избранное"), t("добавить/убрать"), t("лучшие по AI-оценке"),
         t("AI-анализ объявления"), t("история цены"), t("файл с объявлениями"), t("ID этого чата"),
         t("ID объявления указан внизу каждого уведомления.")
     )
@@ -23,8 +23,10 @@ fn help() -> String {
 #[derive(Debug, Clone)]
 pub enum Out {
     Text(String),
-    /// Text with an inline keyboard.
-    Keyboard(String, Value),
+    /// A message about a listing: text, buttons and (if the note has any) pictures.
+    Listing { note: Box<notify::Note>, search_id: i64, expanded: bool },
+    /// The same message changed in place.
+    Edit { message: crate::telegram::Sent, note: Box<notify::Note>, search_id: i64, expanded: bool },
     Document { name: String, bytes: Vec<u8>, caption: String },
     /// Short pop-up answering an inline-button press.
     Toast { id: String, text: String },
@@ -38,9 +40,13 @@ pub struct AddSpec {
     pub max: Option<f64>,
     pub city: String,
     pub distance: Option<i64>,
+    pub category: String,
 }
 
-/// `[domain] query | min-max | city,km` — every part after the query is optional.
+/// The only marketplace where a category can stand in for the query.
+const CLASSIFIEDS: &str = "obyavleniya.kaspi.kz";
+
+/// `[domain] query | min-max | city,km | category` — every part after the query is optional.
 pub fn parse_add(args: &str) -> Result<AddSpec, String> {
     let mut parts = args.split('|').map(str::trim);
     let first = parts.next().unwrap_or("");
@@ -52,11 +58,10 @@ pub fn parse_add(args: &str) -> Result<AddSpec, String> {
     }
     let (domain, query) = match first.split_once(' ') {
         Some((d, rest)) if valid_domain(&norm_domain(d)) => (norm_domain(d), rest.trim()),
+        // the domain alone: the category says what to look for
+        None if norm_domain(first) == CLASSIFIEDS => (CLASSIFIEDS.to_string(), ""),
         _ => ("olx.pl".to_string(), first),
     };
-    if query.is_empty() {
-        return Err(crate::i18n::trf("Укажите запрос: /add pl iphone 12 | 100-500 | Warszawa,30", &[]));
-    }
     let (mut min, mut max, mut city, mut distance) = (None, None, String::new(), None);
     if let Some(range) = parts.next().filter(|r| !r.is_empty()) {
         let (a, b) = range.split_once('-').unwrap_or((range, ""));
@@ -67,6 +72,11 @@ pub fn parse_add(args: &str) -> Result<AddSpec, String> {
         min = num(a)?;
         max = num(b)?;
     }
+    if let (Some(a), Some(b)) = (min, max)
+        && a > b
+    {
+        return Err(crate::i18n::tr("Цена «от» больше цены «до»"));
+    }
     if let Some(c) = parts.next().filter(|c| !c.is_empty()) {
         match c.rsplit_once(',') {
             Some((name, km)) if km.trim().parse::<i64>().is_ok() => {
@@ -76,21 +86,42 @@ pub fn parse_add(args: &str) -> Result<AddSpec, String> {
             _ => city = c.into(),
         }
     }
-    Ok(AddSpec { domain, query: query.into(), min, max, city, distance })
+    let category = parts.next().unwrap_or("").to_string();
+    if parts.any(|p| !p.is_empty()) {
+        return Err(crate::i18n::tr("Слишком много частей: запрос | мин-макс | город,км | категория"));
+    }
+    if query.is_empty() && !(domain == CLASSIFIEDS && !category.is_empty()) {
+        return Err(crate::i18n::trf("Укажите запрос: /add pl iphone 12 | 100-500 | Warszawa,30", &[]));
+    }
+    Ok(AddSpec { domain, query: query.into(), min, max, city, distance, category })
+}
+
+/// What `/add` and `/search` ask for; parts the marketplace cannot apply are refused, not ignored.
+async fn search_input(core: &Core, a: AddSpec) -> anyhow::Result<SearchInput> {
+    if a.distance.is_some() && core.olx.kind_of(&a.domain) != SourceKind::Olx {
+        anyhow::bail!("{}", crate::i18n::trf("{0}: поиск по радиусу не поддерживается, укажите только город", &[&a.domain]));
+    }
+    let mut filters = crate::filters::Filters::default();
+    if !a.category.is_empty() {
+        filters.categories.push(core.find_category(&a.domain, &a.category).await?);
+    }
+    Ok(SearchInput { domain: a.domain, query: a.query, min_price: a.min, max_price: a.max, city: a.city, distance: a.distance, filters, notify_drops: true, ..Default::default() })
 }
 
 fn norm_domain(d: &str) -> String {
     let d = d.to_lowercase();
+    if d == "kaspi" { return "kaspi.kz".to_string(); }
+    if d == "obyavleniya" { return CLASSIFIEDS.to_string(); }
     if d.contains('.') { d } else { format!("olx.{d}") }
 }
 
 /// Everything the bot answers to one incoming update (a command or a button press).
 pub async fn handle(core: &Core, bot_id: i64, u: &Incoming) -> Vec<Out> {
     let target = core.store.target(bot_id, u.chat_id).ok().flatten().filter(|t| t.approved);
-    if let Some((cb_id, data)) = &u.callback {
+    if let Some(cb) = &u.callback {
         // buttons only work in approved chats and only on that chat's own listings
-        let Some(t) = target else { return vec![Out::Toast { id: cb_id.clone(), text: crate::i18n::tr("Чат не подтверждён") }] };
-        return handle_callback(core, &t, cb_id, data).await;
+        let Some(t) = target else { return vec![Out::Toast { id: cb.id.clone(), text: crate::i18n::tr("Чат не подтверждён") }] };
+        return handle_callback(core, &t, cb).await;
     }
     if let Some(t) = target {
         let text = u.text.trim();
@@ -134,12 +165,16 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
         "/add" => match parse_add(args) {
             Err(e) => escape_html(&e),
             Ok(a) => {
-                let input = SearchInput {
-                    domain: a.domain.clone(), query: a.query.clone(), min_price: a.min, max_price: a.max,
-                    city: a.city, distance: a.distance, target_id: Some(target.id), notify_drops: true, ..Default::default()
-                };
-                match core.save_search(input).await {
-                    Ok(id) => crate::i18n::trf("✅ Поиск #{0} добавлен: <b>{1}</b> ({2}). Первый прогон молча запомнит текущие объявления.", &[&id, &escape_html(&a.query), &a.domain]),
+                let domain = a.domain.clone();
+                let saved = async {
+                    let input = SearchInput { target_id: Some(target.id), ..search_input(core, a).await? };
+                    let id = core.save_search(input).await?;
+                    let name = core.store.search(id)?.map(|s| if s.query.is_empty() { s.name } else { s.query }).unwrap_or_default();
+                    anyhow::Ok((id, name))
+                }
+                .await;
+                match saved {
+                    Ok((id, name)) => crate::i18n::trf("✅ Поиск #{0} добавлен: <b>{1}</b> ({2}). Первый прогон молча запомнит текущие объявления.", &[&id, &escape_html(&name), &domain]),
                     Err(e) => format!("❌ {}", escape_html(&e.to_string())),
                 }
             }
@@ -149,7 +184,7 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
             if mine.is_empty() {
                 crate::i18n::tr("Поисков пока нет. /add")
             } else {
-                mine.iter().map(|s| format!("{} <b>#{}</b> {} · {} ({} {}){}", if s.active { "▶️" } else { "⏸" }, s.id, escape_html(&s.query), s.domain, s.total_listings, crate::i18n::tr("объявл."),
+                mine.iter().map(|s| format!("{} <b>#{}</b> {} · {} ({} {}){}", if s.active { "▶️" } else { "⏸" }, s.id, escape_html(if s.query.is_empty() { &s.name } else { &s.query }), s.domain, s.total_listings, crate::i18n::tr("объявл."),
                     s.last_error.as_deref().map(|e| format!("\n   ⚠️ {}", escape_html(e))).unwrap_or_default())).collect::<Vec<_>>().join("\n")
             }
         }
@@ -171,8 +206,12 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
         "/search" => match parse_add(args) {
             Err(e) => escape_html(&e),
             Ok(a) => {
-                let q = Query { domain: a.domain, query: a.query, min_price: a.min, max_price: a.max, sort: Sort::Newest, ..Default::default() };
-                match core.olx.search(&q, 0, 5).await {
+                let found = async {
+                    let input = search_input(core, a).await?;
+                    core.preview(input, 5).await
+                }
+                .await;
+                match found {
                     Ok(v) if v.is_empty() => crate::i18n::tr("Ничего не найдено"),
                     Ok(v) => v.iter().map(|l| format!("<a href=\"{}\">{}</a> — {}", escape_html(&l.url).replace('"', "&quot;"), escape_html(&l.title),
                         l.price.map(|p| format!("{p} {}", l.currency.clone().unwrap_or_default())).unwrap_or("—".into()))).collect::<Vec<_>>().join("\n"),
@@ -227,15 +266,11 @@ fn ai_ready(core: &Core) -> bool {
     s.enabled && s.is_ready()
 }
 
-fn keyboard_for(core: &Core, r: &Row) -> Value {
-    notify::keyboard(&r.domain, r.listing_id, r.favorite, r.ai.is_some(), ai_ready(core))
-}
-
-/// Ask for an analysis (or show the stored one). `quiet` = answer through a button toast.
-async fn ai_command(core: &Core, t: &Target, row: Row, force: bool) -> Vec<Out> {
-    if let (Some(_), false) = (&row.ai, force) {
-        let kb = keyboard_for(core, &row);
-        return vec![Out::Keyboard(notify::ai_report(&row, &format!("🤖 <b>{}</b>", crate::i18n::tr("AI-анализ"))), kb)];
+/// Ask for an analysis, or show the stored one.
+async fn ai_command(core: &Core, t: &Target, row: Row) -> Vec<Out> {
+    if row.ai.is_some() {
+        let note = Box::new(notify::Note { headline: format!("🤖 <b>{}</b>", crate::i18n::tr("AI-анализ")), ..notify::Note::from_row(&row, &[]) });
+        return vec![Out::Listing { note, search_id: row.search_id, expanded: true }];
     }
     if !ai_ready(core) {
         return vec![Out::Text(crate::i18n::tr("AI выключен или не настроен: включите его на вкладке «AI-анализ» в приложении."))];
@@ -288,7 +323,7 @@ async fn extra_command(core: &Core, t: &Target, cmd: &str, args: &str) -> Option
         }
         "/ai" => match resolve_ref(core, t, args) {
             Err(e) => text(e),
-            Ok(r) => Some(ai_command(core, t, r, false).await),
+            Ok(r) => Some(ai_command(core, t, r).await),
         },
         "/price" => match resolve_ref(core, t, args) {
             Err(e) => text(e),
@@ -351,9 +386,9 @@ async fn extra_command(core: &Core, t: &Target, cmd: &str, args: &str) -> Option
 }
 
 /// Inline buttons under notifications.
-async fn handle_callback(core: &Core, t: &Target, cb_id: &str, data: &str) -> Vec<Out> {
-    let toast = |s: &str| vec![Out::Toast { id: cb_id.to_string(), text: s.to_string() }];
-    let Some((kind, domain, id)) = notify::parse_callback(data) else { return toast(&crate::i18n::tr("Неизвестная кнопка")) };
+async fn handle_callback(core: &Core, t: &Target, cb: &crate::telegram::Callback) -> Vec<Out> {
+    let toast = |s: &str| vec![Out::Toast { id: cb.id.clone(), text: s.to_string() }];
+    let Some((kind, domain, id)) = notify::parse_callback(&cb.data) else { return toast(&crate::i18n::tr("Неизвестная кнопка")) };
     let scope = core.own_search_ids(t.id);
     let Ok(Some(row)) = core.store.listing_in_scope(domain, id, &scope) else { return toast(&crate::i18n::tr("Объявление недоступно")) };
     match kind {
@@ -364,10 +399,28 @@ async fn handle_callback(core: &Core, t: &Target, cb_id: &str, data: &str) -> Ve
             }
             Err(_) => toast(&crate::i18n::tr("Ошибка")),
         },
-        "ai" => {
-            let mut out = toast(&format!("🤖 {}", crate::i18n::tr("Принято")));
-            out.extend(ai_command(core, t, row, true).await);
+        "show" | "hide" => {
+            if kind == "show" && (row.ai.is_none() || !ai_ready(core)) {
+                return toast(&crate::i18n::tr("AI-анализ недоступен"));
+            }
+            let headline = core.store.tg_messages_of(domain, id).unwrap_or_default().into_iter().find(|m| m.1 == t.chat_id && m.2.message_id == cb.message.message_id).map(|m| m.3).unwrap_or_default();
+            let mut out = toast("");
+            out.push(Out::Edit { message: cb.message, note: Box::new(notify::Note { headline, ..notify::Note::from_row(&row, &[]) }), search_id: row.search_id, expanded: kind == "show" });
             out
+        }
+        "ai" => {
+            if !ai_ready(core) {
+                return toast(&crate::i18n::tr("AI выключен или не настроен"));
+            }
+            // the result appears in the message itself, so a short pop-up is enough
+            match core.store.ai_enqueue_for(&row.domain, row.listing_id, "button", Some(t.id)) {
+                Ok(new) => {
+                    core.ai.wake();
+                    core.notify_changed();
+                    toast(&format!("🤖 {}", if new { crate::i18n::tr("Анализирую, результат появится в этом сообщении") } else { crate::i18n::tr("Анализ уже выполняется") }))
+                }
+                Err(_) => toast(&crate::i18n::tr("Ошибка")),
+            }
         }
         _ => toast(&crate::i18n::tr("Неизвестная кнопка")),
     }
@@ -380,7 +433,7 @@ mod tests {
     #[test]
     fn parses_full_and_minimal() {
         let a = parse_add("pl iphone 12 | 100-500 | Warszawa,30").unwrap();
-        assert_eq!(a, AddSpec { domain: "olx.pl".into(), query: "iphone 12".into(), min: Some(100.0), max: Some(500.0), city: "Warszawa".into(), distance: Some(30) });
+        assert_eq!(a, AddSpec { domain: "olx.pl".into(), query: "iphone 12".into(), min: Some(100.0), max: Some(500.0), city: "Warszawa".into(), distance: Some(30), category: String::new() });
         let b = parse_add("iphone").unwrap();
         assert_eq!((b.domain.as_str(), b.query.as_str(), b.min), ("olx.pl", "iphone", None));
         let c = parse_add("ua велосипед | -2000").unwrap();
@@ -392,6 +445,9 @@ mod tests {
             assert!(e.contains("недоступна") && e.contains("olx.by"), "{line}: {e}");
         }
         assert_eq!(parse_add("bystro rower").unwrap().domain, "olx.pl", "an ordinary first word that merely starts with «by» is a query");
+        assert_eq!(parse_add("kaspi iphone 15 | 100000-400000 | Алматы").unwrap().domain, "kaspi.kz");
+        assert_eq!(parse_add("kaspi.kz iphone 15").unwrap().domain, "kaspi.kz");
+        assert_eq!(parse_add("kaspiano rower").unwrap().domain, "olx.pl");
     }
 
     // ------------------------------------------------------------ command behaviour (no network needed)
@@ -433,11 +489,12 @@ mod tests {
         Incoming { update_id: 1, chat_id: chat, chat_title: String::new(), text: text.into(), callback: None }
     }
     fn press(chat: i64, data: &str) -> Incoming {
-        Incoming { update_id: 1, chat_id: chat, chat_title: String::new(), text: String::new(), callback: Some(("cb1".into(), data.into())) }
+        Incoming { update_id: 1, chat_id: chat, chat_title: String::new(), text: String::new(), callback: Some(crate::telegram::Callback { id: "cb1".into(), data: data.into(), message: crate::telegram::Sent { message_id: 3, has_photo: false } }) }
     }
     fn text_of(out: &[Out]) -> String {
         out.iter().map(|o| match o {
-            Out::Text(t) | Out::Keyboard(t, _) => t.clone(),
+            Out::Text(t) => t.clone(),
+            Out::Listing { note, expanded, .. } | Out::Edit { note, expanded, .. } => note.html(&Default::default(), &[], *expanded, notify::MAX_TEXT),
             Out::Toast { text, .. } => format!("toast:{text}"),
             Out::Document { name, .. } => format!("doc:{name}"),
         }).collect::<Vec<_>>().join("\n")
@@ -497,7 +554,7 @@ mod tests {
     async fn ai_command_shows_stored_analysis_or_queues_one_for_the_asker() {
         let core = world();
         let out = handle(&core, 1, &say(42, "/ai pl:101")).await;
-        assert!(matches!(out[0], Out::Keyboard(..)));
+        assert!(matches!(out[0], Out::Listing { expanded: true, .. }));
         assert!(text_of(&out).contains("92/100"));
         // not analysed + AI off
         assert!(text_of(&handle(&core, 1, &say(42, "/ai pl:103")).await).contains("AI выключен"));
@@ -508,7 +565,12 @@ mod tests {
         assert_eq!((job.listing_id, job.reason.as_str(), job.notify_target), (103, "manual", Some(1)));
         // the button on a notification forces a fresh analysis even when one exists
         let t = text_of(&handle(&core, 1, &press(42, "ai:olx.pl:101")).await);
-        assert!(t.contains("toast:🤖 Принято") && t.contains("Поставил анализ в очередь"), "{t}");
+        assert!(t.starts_with("toast:🤖 Анализирую"), "{t}");
+        let job = core.store.ai_claim_next().unwrap().unwrap();
+        assert_eq!((job.listing_id, job.reason.as_str(), job.notify_target), (101, "button", Some(1)));
+        assert_eq!(text_of(&handle(&core, 1, &press(42, "ai:olx.pl:101")).await), "toast:🤖 Анализ уже выполняется");
+        assert!(text_of(&handle(&core, 1, &press(42, "show:olx.pl:103")).await).contains("недоступен"), "nothing to show yet");
+        assert_eq!(text_of(&handle(&core, 1, &press(77, "show:olx.pl:101")).await), "toast:Объявление недоступно", "another chat's listing");
     }
 
     #[tokio::test]
@@ -545,4 +607,49 @@ mod tests {
         assert!(text_of(&handle(&core, 1, &say(42, "/id")).await).contains("42"));
         assert!(handle(&core, 1, &say(42, "just chatting")).await.is_empty());
     }
+
+    #[test]
+    fn category_is_the_fourth_part_and_may_replace_the_query_on_classifieds() {
+        let a = parse_add("obyavleniya | | Алматы | Ноутбуки").unwrap();
+        assert_eq!((a.domain.as_str(), a.query.as_str(), a.city.as_str(), a.category.as_str()), (CLASSIFIEDS, "", "Алматы", "Ноутбуки"));
+        assert_eq!(parse_add("obyavleniya телефон").unwrap().domain, CLASSIFIEDS);
+        assert_eq!(parse_add("pl iphone ||| Телефоны").unwrap().category, "Телефоны");
+        assert!(parse_add("obyavleniya").is_err() && parse_add("pl iphone | 9-1").is_err() && parse_add("pl a ||| b | c").is_err());
+    }
+
+    #[tokio::test]
+    async fn add_and_search_honour_city_and_category() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let srv = MockServer::start().await;
+        Mock::given(path("/robots.txt")).respond_with(ResponseTemplate::new(200).set_body_string("")).mount(&srv).await;
+        let page = r#"<script>window.__NUXT__=(function(){return {pinia:{search:{region:{key:"kz/alm/almaty"},listing:{adverts:[{id:1,title:"Ноутбук Acer",price:"5 ₸"}]},category:{breadcrumbs:["elektronika","noutbuki"]}}}}}());</script>"#;
+        Mock::given(path("/almaty/elektronika/noutbuki/")).respond_with(ResponseTemplate::new(200).set_body_string(page)).expect(1).mount(&srv).await;
+        let st = Store::memory().unwrap();
+        st.upsert_bot(1, "b", None, "1:T").unwrap();
+        st.add_target(1, 42, "mine", true).unwrap();
+        let c = |id, name: &str, path: &str, depth| crate::olx::Category { id, parent_id: None, name: name.into(), path: path.into(), depth };
+        st.replace_categories(CLASSIFIEDS, &[c(268, "Ноутбуки", "/elektronika/noutbuki", 2), c(269, "Сумки для ноутбуков", "/elektronika/sumki", 3), c(270, "Сумки", "/moda/sumki", 2)]).unwrap();
+        let core = Core::new(st, OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
+
+        let t = text_of(&handle(&core, 1, &say(42, "/search obyavleniya || Алматы | ноутбуки")).await);
+        assert!(t.contains("Ноутбук Acer"), "{t}");
+        let t = text_of(&handle(&core, 1, &say(42, "/add obyavleniya || Алматы | ноутбуки")).await);
+        assert!(t.contains("добавлен: <b>Ноутбуки</b>"), "{t}");
+        let s = core.store.searches().unwrap().remove(0);
+        assert_eq!((s.filters.categories[0].id, s.city_name.as_deref(), s.target_id.is_some()), (268, Some("Алматы"), true));
+
+        assert_eq!(core.find_category(CLASSIFIEDS, "СУМКИ").await.unwrap().id, 270, "an exact name wins over a part of one");
+        assert_eq!(core.find_category(CLASSIFIEDS, "для ноутбук").await.unwrap().id, 269);
+        for (cmd, expect) in [
+            ("/add obyavleniya || Алматы | сумк", "несколько категорий"),
+            ("/add obyavleniya || Алматы | трактор", "не найдена"),
+            ("/add obyavleniya ноутбук || Алматы,30", "радиусу"),
+            ("/search kaspi ноутбук || Алматы,30", "радиусу"),
+        ] {
+            let t = text_of(&handle(&core, 1, &say(42, cmd)).await);
+            assert!(t.contains(expect), "{cmd}: {t}");
+        }
+        assert_eq!(core.store.searches().unwrap().len(), 1);
+    }
+
 }

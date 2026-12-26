@@ -2,19 +2,27 @@
 use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::filters::{self, Filters};
-use crate::notify::NotifySettings;
-use crate::olx::{valid_domain, Listing, OlxClient};
-use crate::store::{Pending, Search, Store};
+use crate::notify::{Note, NotifySettings, MAX_CAPTION, MAX_TEXT};
+use crate::olx::profile::SourceKind;
+use crate::olx::{valid_domain, Listing, OlxClient, Query, Sort};
+use crate::store::{Cursors, Pending, Search, Store};
 use crate::telegram::{bot_id_from_token, SendError, Telegram};
 
-pub const SEED_MAX: u32 = 100;
+/// Listings gathered by the first run of a search.
+pub const FIRST_LOAD: usize = 50;
+/// Listings added by one "load more".
+pub const MORE_STEP: usize = 50;
+/// Upper bound of result pages requested by one first run or "load more" (a started round is finished).
+pub const MAX_REQUESTS: usize = 12;
+/// Ads whose own page is read during one poll (Kaspi Объявления).
+const DETAILS_PER_POLL: usize = 8;
 
 pub struct Core {
     pub ai: Arc<crate::ai::analyzer::Engine>,
@@ -159,6 +167,25 @@ impl Core {
     /// Drop the condition filter from requests for categories that do not have one: the marketplace answers
     /// HTTP 400 ("filter_enum_state not applicable") instead of ignoring it. Without a catalogue nothing is dropped.
     async fn adapt_queries(&self, domain: &str, queries: &mut [crate::olx::Query]) {
+        // Kaspi Объявления reads a category *page*: the path comes from the stored tree
+        if self.olx.kind_of(domain) == crate::olx::profile::SourceKind::KaspiClassifieds {
+            let tree = self.store.categories(domain, None).unwrap_or_default();
+            for q in queries.iter_mut() {
+                let chain = |id: i64| {
+                    let (mut names, mut cur) = (vec![], tree.iter().find(|c| c.id == id));
+                    while let Some(c) = cur {
+                        names.push(c.name.clone());
+                        cur = c.parent_id.and_then(|p| tree.iter().find(|x| x.id == p));
+                    }
+                    names.reverse();
+                    names.join(" › ")
+                };
+                let found = q.category_id.and_then(|id| tree.iter().find(|c| c.id == id));
+                q.category_path = found.map(|c| c.path.clone());
+                q.category_label = found.map(|c| chain(c.id)).filter(|s| !s.is_empty());
+            }
+            return;
+        }
         if queries.iter().all(|q| q.states.is_empty()) {
             return;
         }
@@ -176,28 +203,217 @@ impl Core {
     async fn run_search_inner(&self, s: &Search) -> Result<usize> {
         let mut queries = filters::build_queries(s)?;
         self.adapt_queries(&s.domain, &mut queries).await;
+        let kind = self.olx.kind_of(&s.domain);
         let now = chrono::Utc::now();
         if s.seeded_at.is_none() {
-            let mut pages = vec![];
-            for q in &queries {
-                pages.push(self.olx.search_many(q, SEED_MAX).await?);
+            let sort = Sort::parse(&s.sort);
+            // `seeded_at` must be the newest creation time: with another order the loaded listings do not show it,
+            // and without it old ads would raise alerts
+            let mut newest = vec![];
+            if sort != Sort::Newest && kind != SourceKind::KaspiClassifieds {
+                for q in &queries {
+                    newest.extend(self.olx.page(q, 0, 50).await?.items);
+                }
             }
-            let items = filters::apply_client(filters::merge_unique(pages), &s.filters, &s.exclude, now);
-            self.store.seed(s.id, &items)?;
+            for q in &mut queries {
+                q.sort = sort;
+            }
+            let mut cursors = vec![Some(0); queries.len()];
+            let (items, error) = self.collect(s, &queries, &mut cursors, &mut HashSet::new(), FIRST_LOAD).await?;
+            if let Some(e) = error {
+                tracing::warn!("search {} ({}): first run incomplete: {e}", s.id, s.name);
+                // what the failed request would have shown is unknown: nothing created before now may raise an alert
+                newest.push(Listing { created: Some(now.to_rfc3339()), ..Default::default() });
+            }
+            self.store.seed_since(s.id, &items, &newest)?;
+            self.store.set_cursors(s.id, &cursors)?;
             tracing::info!("search {} seeded with {} listings (silent)", s.id, items.len());
             return Ok(0);
         }
         let mut pages = vec![];
-        for (i, q) in queries.iter().enumerate() {
-            if i > 0 {
-                tokio::time::sleep(Duration::from_millis(700)).await;
+        let mut failed = None;
+        for q in &queries {
+            match self.olx.search(q, 0, 50).await {
+                Ok(p) => pages.push(p),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
             }
-            pages.push(self.olx.search(q, 0, 50).await?);
+        }
+        if pages.is_empty()
+            && let Some(e) = failed.take()
+        {
+            return Err(e);
         }
         let items = filters::apply_client(filters::merge_unique(pages), &s.filters, &s.exclude, now);
-        let pending = self.store.diff(s, &items)?;
+        let mut pending = self.store.diff(s, &items)?;
+        if kind == SourceKind::KaspiClassifieds {
+            self.add_details(s, &mut pending).await;
+        }
         self.enqueue_ai(s, &pending);
-        self.deliver(s, pending).await
+        let sent = self.deliver(s, pending).await?;
+        // what the other requests returned is handled; the failure is still shown on the search
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(sent),
+        }
+    }
+
+    /// Read result pages in rounds (one page per request that has more) until `want` unknown listings are gathered.
+    /// `cursors` move forward only for pages that were read; the second value is the error that stopped the reading
+    /// after something had been done already.
+    async fn collect(&self, s: &Search, queries: &[Query], cursors: &mut Cursors, known: &mut HashSet<i64>, want: usize) -> Result<(Vec<Listing>, Option<anyhow::Error>)> {
+        let limit = (want / queries.len().max(1)).clamp(10, 50) as u32;
+        let now = chrono::Utc::now();
+        let (mut out, mut error, mut requests, mut read) = (vec![], None, 0, 0);
+        while cursors.iter().any(Option::is_some) {
+            // the whole round, so that no city is starved by the ones before it
+            for (q, cursor) in queries.iter().zip(cursors.iter_mut()) {
+                let Some(offset) = *cursor else { continue };
+                requests += 1;
+                match self.olx.page(q, offset, limit).await {
+                    Ok(page) => {
+                        read += 1;
+                        *cursor = page.next.filter(|n| *n > offset);
+                        out.extend(filters::apply_client(page.items, &s.filters, &s.exclude, now).into_iter().filter(|l| known.insert(l.id)));
+                    }
+                    Err(e) => {
+                        error.get_or_insert(e);
+                    }
+                }
+            }
+            if out.len() >= want || requests >= MAX_REQUESTS || error.is_some() {
+                break;
+            }
+        }
+        match error {
+            Some(e) if read == 0 => Err(e),
+            e => Ok((out, e)),
+        }
+    }
+
+    /// Older results on request: stored silently (no Telegram messages, no AI jobs).
+    pub async fn load_more(&self, id: i64) -> Result<String> {
+        let _g = self.running.lock().await;
+        let Some(s) = self.store.search(id)? else { bail!("{}", crate::i18n::trf("поиск №{0} не найден", &[&id])) };
+        if s.seeded_at.is_none() {
+            bail!("{}", crate::i18n::tr("Сначала выполните проверку поиска, затем можно загрузить ещё"));
+        }
+        self.set_checking(id, true);
+        let res = self.load_more_inner(&s).await;
+        self.set_checking(id, false);
+        self.notify_changed();
+        res
+    }
+
+    async fn load_more_inner(&self, s: &Search) -> Result<String> {
+        let mut queries = filters::build_queries(s)?;
+        self.adapt_queries(&s.domain, &mut queries).await;
+        for q in &mut queries {
+            q.sort = Sort::parse(&s.sort);
+        }
+        // a search saved by an older version has no positions: start over, what is here already is skipped
+        let mut cursors = self.store.cursors(s.id)?.filter(|c| c.len() == queries.len()).unwrap_or_else(|| vec![Some(0); queries.len()]);
+        let mut known = self.store.listing_ids(s.id)?;
+        known.extend(self.excluded_ids(&s.domain)?);
+        let (items, error) = self.collect(s, &queries, &mut cursors, &mut known, MORE_STEP).await?;
+        // published since the last check: left to the next one, which announces it (here it would be stored without a word)
+        let last = s.last_run.as_deref().filter(|_| s.active).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+        let created = |l: &Listing| l.created.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+        let items: Vec<_> = items.into_iter().filter(|l| last.is_none() || created(l) <= last).collect();
+        let added = self.store.add_loaded(s.id, &items)?;
+        self.store.set_cursors(s.id, &cursors)?;
+        let mut message = if added > 0 {
+            crate::i18n::trf("Загружено объявлений: {0}", &[&added])
+        } else if cursors.iter().all(Option::is_none) {
+            crate::i18n::tr("Больше объявлений нет")
+        } else {
+            crate::i18n::tr("На проверенных страницах подходящих объявлений нет, можно продолжить загрузку")
+        };
+        if let Some(e) = error {
+            message = format!("{message}. {}", crate::i18n::trf("Загрузка остановлена ошибкой: {0}", &[&e]));
+        }
+        Ok(message)
+    }
+
+    /// Listings the user deleted on this marketplace.
+    fn excluded_ids(&self, domain: &str) -> Result<Vec<i64>> {
+        let c = self.store.c();
+        let mut st = c.prepare("SELECT listing_id FROM listing_meta WHERE domain IS ?1 AND excluded=1")?;
+        let v = st.query_map([domain], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
+    // ---------------- the ad's own page (Kaspi Объявления) ----------------
+    async fn read_details(&self, domain: &str, listing_id: i64, url: &str) -> Result<()> {
+        let details = self.olx.classifieds_ad(domain, url).await?;
+        self.store.save_details(domain, listing_id, &details)
+    }
+
+    /// Fill new ads from their own pages before they are analysed and announced; a failure only means less detail.
+    async fn add_details(&self, s: &Search, pending: &mut [Pending]) {
+        let mut asked = 0;
+        for p in pending {
+            let id = p.listing.id;
+            if asked < DETAILS_PER_POLL && p.old_price.is_none() && !p.reappeared && self.store.needs_details(&s.domain, id).unwrap_or(false) {
+                asked += 1;
+                if let Err(e) = self.read_details(&s.domain, id, &p.listing.url).await {
+                    tracing::warn!("details of {} {id}: {e}", s.domain);
+                }
+            }
+            // also what an earlier run has read: a retried message must not be poorer than the first attempt
+            if let Err(e) = self.overlay_stored(s.id, &mut p.listing) {
+                tracing::warn!("details of {} {id}: {e}", s.domain);
+            }
+        }
+    }
+
+    /// The stored fields an ad's own page fills, put over what the list page said.
+    fn overlay_stored(&self, search_id: i64, l: &mut Listing) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        type Stored = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+        let row: Option<Stored> = self
+            .store
+            .c()
+            .query_row("SELECT attrs,state,description,address,photos FROM listings WHERE search_id=?1 AND listing_id=?2 AND detailed=1", [search_id, l.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .optional()?;
+        let Some((attrs, state, description, address, photos)) = row else { return Ok(()) };
+        if let Some(a) = attrs.and_then(|a| serde_json::from_str(&a).ok()) {
+            l.attrs = a;
+        }
+        l.state = state.or(l.state.take());
+        l.description = description.or(l.description.take());
+        l.address = address.or(l.address.take());
+        if let Some(p) = photos.and_then(|p| serde_json::from_str::<Vec<String>>(&p).ok()).filter(|p| !p.is_empty()) {
+            l.photo = p.first().cloned();
+            l.photos = p;
+        }
+        Ok(())
+    }
+
+    /// Read the own page of one stored listing (`domain:id`). `Ok(true)` when something was read.
+    pub async fn enrich(&self, key: &str) -> Result<bool> {
+        let Some((domain, id)) = key.rsplit_once(':').and_then(|(d, i)| Some((d, i.parse::<i64>().ok()?))) else { return Ok(false) };
+        if std::env::var_os("OLX_RADAR_OFFLINE").is_some() || self.olx.kind_of(domain) != SourceKind::KaspiClassifieds || !self.store.needs_details(domain, id)? {
+            return Ok(false);
+        }
+        let Some(row) = self.store.listing_row(domain, id)? else { return Ok(false) };
+        self.read_details(domain, id, &row.url).await?;
+        self.notify_changed();
+        Ok(true)
+    }
+
+    /// Similar listings from the database (see [`crate::sml`]) for the listing card. The ad's own page is read first if it has not been.
+    pub async fn similar(&self, key: &str) -> Result<serde_json::Value> {
+        let details = self.enrich(key).await.unwrap_or_else(|e| {
+            tracing::warn!("details of {key}: {e}");
+            false
+        });
+        let (domain, id) = crate::bulk::parse_key(key)?;
+        let Some(row) = self.store.listing_row(domain, id)? else { bail!("{}", crate::i18n::tr("Объявление не найдено")) };
+        let store = self.store.clone();
+        let report = tokio::task::spawn_blocking(move || crate::sml::similar(&store, &row)).await??;
+        Ok(json!({"key": key, "items": report.items, "market": report.market, "details": details}))
     }
 
     fn set_checking(&self, id: i64, on: bool) {
@@ -240,10 +456,8 @@ impl Core {
         }
         let Some(token) = self.store.bot_token(t.bot_id)? else { bail!("{}", crate::i18n::tr("бот удалён")) };
         let notify = NotifySettings::load(&self.store);
-        let ai_cfg = crate::ai::AiSettings::load(&self.store);
-        let ai_available = ai_cfg.enabled && ai_cfg.is_ready();
-        let images = crate::images::ImageSettings::load(&self.store);
         let mut sent = 0;
+        let mut refused: Option<SendError> = None;
         // oldest first so the chat reads chronologically
         for p in pending.into_iter().rev() {
             if !notify.allows(&p) {
@@ -251,32 +465,76 @@ impl Core {
                 self.store.mark_delivered(s.id, &p)?;
                 continue;
             }
-            // optional pictures (IMG 1, IMG 2) go first, by URL; any problem only means "no pictures"
-            if images.telegram {
-                let urls = crate::images::pick(&p.listing.photos);
-                if !urls.is_empty() {
-                    match self.tg.send_photos(&token, t.chat_id, &urls).await {
-                        Ok(()) => tokio::time::sleep(Duration::from_millis(1100)).await,
-                        Err(e) => tracing::debug!("notification without images ({}): {e}", p.listing.id),
-                    }
-                }
-            }
             let row = self.store.listing_row(&s.domain, p.listing.id)?;
-            let ai = row.as_ref().and_then(|r| r.ai.clone());
-            let kb = crate::notify::keyboard(&s.domain, p.listing.id, row.as_ref().is_some_and(|r| r.favorite), ai.is_some(), ai_available);
-            match self.tg.send_with(&token, t.chat_id, &crate::notify::listing_message(s, &p, ai.as_ref()), Some(kb)).await {
-                Ok(()) => {
+            let note = Note::from_event(&s.domain, &p, row.as_ref());
+            match self.post_note(&token, t.chat_id, &note, s.id, notify.ai_expanded).await {
+                Ok(_) => {
                     self.store.mark_delivered(s.id, &p)?;
                     sent += 1;
                     tokio::time::sleep(Duration::from_millis(1100)).await;
                 }
+                // one message Telegram does not accept must not hold up the others; it is tried again on the next run
+                Err(e @ SendError::Rejected(_)) => {
+                    tracing::warn!("notification about {} refused: {e}", p.listing.id);
+                    refused = Some(e);
+                }
                 Err(e) => bail!("{}", crate::i18n::trf("отправка в Telegram не удалась (успешно отправлено: {0}): {1}", &[&sent, &e])),
             }
+        }
+        if let Some(e) = refused {
+            bail!("{}", crate::i18n::trf("отправка в Telegram не удалась (успешно отправлено: {0}): {1}", &[&sent, &e]));
         }
         Ok(sent)
     }
 
     // ---------------- Telegram output ----------------
+    fn ai_available(&self) -> bool {
+        let s = crate::ai::AiSettings::load(&self.store);
+        s.enabled && s.is_ready()
+    }
+
+    /// Names of the characteristics the user filters this search by: they come first in its messages.
+    fn wanted_attrs(&self, search_id: i64) -> Vec<String> {
+        crate::ai::search_context(&self.store, search_id)
+            .and_then(|c| c["attributes"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect()))
+            .unwrap_or_default()
+    }
+
+    /// Send a message about a listing (with pictures, if switched on) and remember it, so that the analysis can be shown in it later.
+    async fn post_note(&self, token: &str, chat_id: i64, n: &Note, search_id: i64, expanded: bool) -> std::result::Result<(), SendError> {
+        let cfg = NotifySettings::load(&self.store);
+        let (first, ai_on) = (self.wanted_attrs(search_id), self.ai_available());
+        let expanded = expanded && ai_on && cfg.ai_analysis;
+        let mut photos = crate::images::pick(&n.photos);
+        photos.truncate(cfg.photos as usize);
+        let kb = n.keyboard(&cfg, expanded, ai_on);
+        let sent = self.tg.send_listing(token, chat_id, &n.html(&cfg, &first, expanded, MAX_TEXT), &n.html(&cfg, &first, expanded, MAX_CAPTION), &kb, &photos).await?;
+        let Some(bot_id) = bot_id_from_token(token) else { return Ok(()) };
+        if let Err(e) = self.store.tg_message_save(bot_id, chat_id, sent, &n.domain, n.id, &n.headline) {
+            tracing::warn!("telegram: message not remembered: {e}");
+        }
+        // the analysis may have finished while the message was on its way
+        if n.ai.is_none()
+            && sent.message_id != 0
+            && let Ok(Some(row)) = self.store.listing_row(&n.domain, n.id)
+            && row.ai.is_some()
+        {
+            let late = Note { ai: row.ai, ..n.clone() };
+            if let Err(e) = self.edit_note(token, chat_id, sent, &late, search_id, cfg.ai_expanded).await {
+                tracing::warn!("telegram: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn edit_note(&self, token: &str, chat_id: i64, m: crate::telegram::Sent, n: &Note, search_id: i64, expanded: bool) -> std::result::Result<(), SendError> {
+        let cfg = NotifySettings::load(&self.store);
+        let ai_on = self.ai_available();
+        let expanded = expanded && ai_on && cfg.ai_analysis;
+        let limit = if m.has_photo { MAX_CAPTION } else { MAX_TEXT };
+        self.tg.edit(token, chat_id, m, &n.html(&cfg, &self.wanted_attrs(search_id), expanded, limit), &n.keyboard(&cfg, expanded, ai_on)).await
+    }
+
     pub(crate) async fn send_out(&self, token: &str, chat_id: i64, out: crate::bot::Out) -> std::result::Result<(), SendError> {
         use crate::bot::Out;
         match out {
@@ -286,7 +544,15 @@ impl Core {
                 }
                 Ok(())
             }
-            Out::Keyboard(t, k) => self.tg.send_with(token, chat_id, &t, Some(k)).await,
+            Out::Listing { note, search_id, expanded } => self.post_note(token, chat_id, &note, search_id, expanded).await,
+            Out::Edit { message, note, search_id, expanded } => match self.edit_note(token, chat_id, message, &note, search_id, expanded).await {
+                // the message is gone or too old to be changed: answer with a new one
+                Err(SendError::Rejected(e)) => {
+                    tracing::debug!("message not edited: {e}");
+                    self.post_note(token, chat_id, &Note { photos: vec![], ..*note }, search_id, expanded).await
+                }
+                r => r,
+            },
             Out::Document { name, bytes, caption } => self.tg.send_document(token, chat_id, &name, bytes, &caption).await,
             Out::Toast { id, text } => self.tg.answer_callback(token, &id, &text).await,
         }
@@ -328,7 +594,9 @@ impl Core {
             let res = async {
                 let t = self.share_target(r, &approved)?;
                 let token = self.store.bot_token(t.bot_id)?.ok_or_else(|| anyhow!("{}", crate::i18n::tr("Бот не найден")))?;
-                self.tg.send(&token, t.chat_id, &crate::notify::share_message(r)).await.map_err(|e| anyhow!("{e}"))
+                let photos = self.store.listing_details(&r.domain, r.listing_id)?.map(|d| d.photos).unwrap_or_default();
+                let expanded = NotifySettings::load(&self.store).ai_expanded;
+                self.post_note(&token, t.chat_id, &Note::from_row(r, &photos), r.search_id, expanded).await.map_err(|e| anyhow!("{e}"))
             }
             .await;
             rep_ok.push(&r.key(), res);
@@ -358,24 +626,48 @@ impl Core {
         self.store.searches().unwrap_or_default().into_iter().filter(|s| s.target_id == Some(target_id)).map(|s| s.id).collect()
     }
 
-    /// An analysis finished: answer whoever asked, or send an automatic follow-up for good/risky finds.
+    /// An analysis finished: add it to the messages already in the chats, answer whoever asked, or send an automatic
+    /// follow-up for good/risky finds.
     async fn on_ai_event(&self, ev: crate::ai::analyzer::AiEvent) {
         use crate::ai::analyzer::Outcome;
+        use crate::bot::Out;
+        let asker = ev.job.notify_target.and_then(|id| self.store.target_by_id(id).ok().flatten());
+        if let Outcome::Failed(why) = &ev.outcome {
+            if asker.is_some() {
+                let text = format!("❌ {}", crate::telegram::escape_html(&crate::i18n::trf("AI-анализ не удался: {0}", &[why])));
+                self.send_to_target(ev.job.notify_target.unwrap_or(0), Out::Text(text)).await;
+            }
+            return;
+        }
         let Ok(Some(row)) = self.store.listing_row(&ev.job.domain, ev.job.listing_id) else { return };
         let Some(ai) = row.ai.clone() else { return };
-        let ai_cfg = crate::ai::AiSettings::load(&self.store);
-        let kb = crate::notify::keyboard(&row.domain, row.listing_id, row.favorite, true, ai_cfg.enabled && ai_cfg.is_ready());
+        let cfg = NotifySettings::load(&self.store);
+        let mut answered = false;
+        for (bot_id, chat_id, message, headline) in self.store.tg_messages_of(&row.domain, row.listing_id).unwrap_or_default() {
+            let approved = self.store.target(bot_id, chat_id).ok().flatten().is_some_and(|t| t.approved);
+            let (true, Ok(Some(token))) = (approved, self.store.bot_token(bot_id)) else { continue };
+            // the button was pressed under a message in this chat: open the answer right there
+            let here = ev.job.reason == "button" && asker.as_ref().is_some_and(|t| t.bot_id == bot_id && t.chat_id == chat_id);
+            let note = Note { headline, ..Note::from_row(&row, &[]) };
+            match self.edit_note(&token, chat_id, message, &note, row.search_id, cfg.ai_expanded || here).await {
+                Ok(()) => answered |= here,
+                Err(e) => tracing::debug!("telegram: message {} not updated: {e}", message.message_id),
+            }
+        }
+        let note = |headline: String| Box::new(Note { headline, ..Note::from_row(&row, &[]) });
         if let Some(tid) = ev.job.notify_target {
-            let text = crate::notify::ai_report(&row, &format!("🤖 <b>{}</b>", crate::i18n::tr("AI-анализ по вашему запросу")));
-            return self.send_to_target(tid, crate::bot::Out::Keyboard(text, kb)).await;
+            if !answered {
+                self.send_to_target(tid, Out::Listing { note: note(format!("🤖 <b>{}</b>", crate::i18n::tr("AI-анализ по вашему запросу"))), search_id: row.search_id, expanded: true }).await;
+            }
+            return;
         }
         if !matches!(ev.outcome, Outcome::Analyzed(_)) || !matches!(ev.job.reason.as_str(), "new" | "price_drop") {
             return;
         }
-        let Some(headline) = NotifySettings::load(&self.store).ai_followup(&ai) else { return };
+        let Some(headline) = cfg.ai_followup(&ai) else { return };
         let Ok(Some(search)) = self.store.search(row.search_id) else { return };
         let Some(tid) = search.target_id else { return };
-        self.send_to_target(tid, crate::bot::Out::Keyboard(crate::notify::ai_report(&row, &format!("<b>{headline}</b>")), kb)).await;
+        self.send_to_target(tid, Out::Listing { note: note(format!("<b>{headline}</b>")), search_id: row.search_id, expanded: cfg.ai_expanded }).await;
     }
 
     // ---------------- bot pollers ----------------
@@ -418,8 +710,8 @@ impl Core {
                         offset = offset.max(u.update_id + 1);
                         if u.chat_id == 0 {
                             // e.g. a button on an inline-mode message: just stop the spinner
-                            if let Some((id, _)) = &u.callback {
-                                let _ = self.tg.answer_callback(&token, id, &crate::i18n::tr("Недоступно")).await;
+                            if let Some(cb) = &u.callback {
+                                let _ = self.tg.answer_callback(&token, &cb.id, &crate::i18n::tr("Недоступно")).await;
                             }
                             continue;
                         }
@@ -468,15 +760,68 @@ impl Core {
     }
 
     pub async fn save_search(&self, i: SearchInput) -> Result<i64> {
+        let s = self.prepare_search(i).await?;
+        let id = if s.id > 0 {
+            self.store.update_search(&s)?;
+            s.id
+        } else {
+            self.store.add_search(&s)?
+        };
+        self.notify_changed();
+        Ok(id)
+    }
+
+    /// Check what was typed and turn it into a search (not stored yet).
+    pub(crate) async fn prepare_search(&self, i: SearchInput) -> Result<Search> {
         if !valid_domain(&i.domain) {
             bail!("{}", crate::i18n::trf("{0} (доступны: {1})", &[&crate::olx::profile::domain_error(&i.domain), &crate::olx::domains().join(", ")]));
         }
+        if !matches!(i.sort.as_str(), "" | "newest" | "price_asc" | "price_desc" | "relevance") {
+            bail!("{}", crate::i18n::trf("Неизвестная сортировка «{0}»", &[&i.sort]));
+        }
         let mut filters = i.filters.clone();
+        let kind = self.olx.kind_of(&i.domain);
+        if kind != SourceKind::Olx {
+            // never store what a Kaspi source cannot apply
+            filters.region_id = None;
+            filters.region_name = None;
+            filters.states.clear();
+            filters.exchange = None;
+        }
+        if kind == SourceKind::KaspiShop {
+            filters.seller = None;
+            filters.published_within_h = None;
+            filters.published_from = None;
+            filters.published_to = None;
+            filters.attrs.clear();
+        }
+        if !filters.cities.is_empty() || !i.city.trim().is_empty() {
+            // a city is more precise than its region, and the requests carry only the city
+            filters.region_id = None;
+            filters.region_name = None;
+        }
+        if [i.min_price, i.max_price].iter().flatten().any(|p| !p.is_finite() || *p < 0.0) {
+            bail!("{}", crate::i18n::tr("Цена не может быть отрицательной"));
+        }
+        if let (Some(min), Some(max)) = (i.min_price, i.max_price)
+            && min > max
+        {
+            bail!("{}", crate::i18n::tr("Цена «от» больше цены «до»"));
+        }
+        filters::check_dates(&filters)?;
         // ids from another marketplace must never leak into this one
         for c in &filters.cities {
-            if !self.store.city_known(&i.domain, c.id)? && !self.store.city_in_use(&i.domain, c.id)? {
+            let known = match kind {
+                SourceKind::KaspiShop => crate::kaspi::cities::all().iter().any(|x| x.id == c.id),
+                SourceKind::KaspiClassifieds => crate::kaspi::cities::classifieds_by_id(c.id).is_some(),
+                SourceKind::Olx => self.store.city_known(&i.domain, c.id)? || self.store.city_in_use(&i.domain, c.id)?,
+            };
+            if !known {
                 bail!("{}", crate::i18n::trf("город «{0}» ({1}) неизвестен для площадки {2}", &[&c.name, &c.id, &i.domain]));
             }
+        }
+        if kind == SourceKind::KaspiShop && !filters.categories.is_empty() {
+            self.categories(&i.domain, false).await?; // the bundled list may have grown
         }
         if self.store.categories_loaded(&i.domain)? {
             for c in &filters.categories {
@@ -488,8 +833,14 @@ impl Core {
         filters.states.retain(|s| s == "new" || s == "used");
         filters.attrs.retain(|a| !a.is_empty());
         self.validate_attrs(&i.domain, &filters).await?;
-        if i.query.trim().is_empty() {
-            bail!("{}", crate::i18n::tr("пустой поисковый запрос"));
+        let query = i.query.trim().to_string();
+        if query.is_empty() {
+            if kind != SourceKind::KaspiClassifieds {
+                bail!("{}", crate::i18n::tr("пустой поисковый запрос"));
+            }
+            if filters.categories.is_empty() {
+                bail!("{}", crate::i18n::tr("Укажите поисковый запрос или выберите категорию"));
+            }
         }
         let (mut city_id, mut city_name) = (None, None);
         if !i.city.trim().is_empty() {
@@ -502,16 +853,26 @@ impl Core {
                 None => bail!("{}", crate::i18n::trf("город «{0}» не найден на площадке {1}", &[&i.city, &i.domain])),
             }
         }
-        let s = Search {
+        // the Kaspi sources have no radius
+        let distance = i.distance.filter(|d| *d > 0 && kind == SourceKind::Olx);
+        if distance.is_some() && city_id.is_none() && filters.cities.is_empty() {
+            bail!("{}", crate::i18n::tr("Радиус задан, а город не выбран: выберите город или очистите радиус"));
+        }
+        let name = match i.name.trim() {
+            "" if query.is_empty() => filters.categories.first().map(|c| c.name.clone()).unwrap_or_default(),
+            "" => query.clone(),
+            n => n.to_string(),
+        };
+        Ok(Search {
             id: i.id,
-            name: if i.name.trim().is_empty() { i.query.trim().to_string() } else { i.name.trim().to_string() },
+            name,
             domain: i.domain,
-            query: i.query.trim().to_string(),
+            query,
             min_price: i.min_price,
             max_price: i.max_price,
             city_id,
             city_name,
-            distance: if city_id.is_some() { i.distance } else { None },
+            distance,
             sort: if i.sort.is_empty() { "newest".into() } else { i.sort },
             exclude: i.exclude,
             interval_s: i.interval_s.unwrap_or(300),
@@ -520,15 +881,21 @@ impl Core {
             target_id: i.target_id,
             filters,
             ..Default::default()
-        };
-        let id = if s.id > 0 {
-            self.store.update_search(&s)?;
-            s.id
-        } else {
-            self.store.add_search(&s)?
-        };
-        self.notify_changed();
-        Ok(id)
+        })
+    }
+
+    /// One-off search with the same rules as a saved one; nothing is stored.
+    pub(crate) async fn preview(&self, i: SearchInput, limit: usize) -> Result<Vec<Listing>> {
+        let s = self.prepare_search(i).await?;
+        let mut queries = filters::build_queries(&s)?;
+        self.adapt_queries(&s.domain, &mut queries).await;
+        let mut pages = vec![];
+        for q in &queries {
+            pages.push(self.olx.search(q, 0, limit as u32).await?);
+        }
+        let mut items = filters::apply_client(filters::merge_unique(pages), &s.filters, &s.exclude, chrono::Utc::now());
+        items.truncate(limit);
+        Ok(items)
     }
 
     // ---------------- reference data ----------------
@@ -554,7 +921,8 @@ impl Core {
         if !valid_domain(domain) {
             bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
         }
-        if refresh || !self.store.categories_loaded(domain)? {
+        // the Kaspi Shop list is bundled and can grow between versions
+        if self.olx.kind_of(domain) == SourceKind::KaspiShop || refresh || !self.store.categories_loaded(domain)? {
             let tree = self.olx.fetch_categories(domain).await?;
             self.store.replace_categories(domain, &tree)?;
         }
@@ -578,9 +946,15 @@ impl Core {
 
     /// The marketplace's filter catalogue: memory → database (fresh for a week) → the API.
     /// A failed refresh falls back to an older copy rather than losing the feature.
+    /// Kaspi Объявления: only what was stored per category (see `classifieds_attributes`); Kaspi Shop has none.
     pub async fn filter_catalog(&self, domain: &str, refresh: bool) -> Result<Arc<Vec<crate::olx::attrs::FilterDef>>> {
         if !valid_domain(domain) {
             bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
+        }
+        match self.olx.kind_of(domain) {
+            SourceKind::KaspiClassifieds => return Ok(Arc::new(self.store.filter_catalog_load(domain)?.map(|c| c.1).unwrap_or_default())),
+            SourceKind::KaspiShop => return Ok(Arc::default()),
+            SourceKind::Olx => {}
         }
         if !refresh && let Some(c) = self.catalogs.lock().unwrap_or_else(|e| e.into_inner()).get(domain) {
             return Ok(c.clone());
@@ -633,7 +1007,16 @@ impl Core {
             {
                 bail!("{}", crate::i18n::tr("Характеристика привязана к категории, которой нет в поиске"));
             }
-            let scope = self.attr_scope(domain, f, a)?;
+            // Kaspi Объявления: a filter belongs to exactly the category page it was read from
+            let scope = if self.olx.kind_of(domain) == SourceKind::KaspiClassifieds {
+                match (a.category_id, f.categories.as_slice()) {
+                    (Some(c), _) => HashSet::from([c]),
+                    (None, [one]) => HashSet::from([one.id]),
+                    _ => bail!("{}", crate::i18n::tr("Характеристика привязана к категории, которой нет в поиске")),
+                }
+            } else {
+                self.attr_scope(domain, f, a)?
+            };
             if let Err(m) = crate::olx::attrs::validate(&defs, a, &scope) {
                 bail!("{m}");
             }
@@ -661,6 +1044,10 @@ impl Core {
     /// (new / used) applies to them at all.
     pub async fn search_options(&self, domain: &str, category_ids: &[i64], refresh: bool) -> Result<serde_json::Value> {
         let attrs = self.attributes_for(domain, category_ids, refresh).await?;
+        if self.olx.kind_of(domain) == SourceKind::KaspiClassifieds {
+            // the condition is one of the category's own filters there
+            return Ok(json!({"attrs": attrs, "state": false}));
+        }
         let defs = self.filter_catalog(domain, false).await?;
         let scope = self.scope_with_subtree(domain, category_ids).await?;
         // a parent category shows the condition when any of its sub-categories has it
@@ -672,9 +1059,67 @@ impl Core {
     /// If a category has no known sub-categories yet its subtree is loaded once, because brand-like filters
     /// are defined on the leaves.
     pub async fn attributes_for(&self, domain: &str, category_ids: &[i64], refresh: bool) -> Result<Vec<crate::olx::attrs::FilterDef>> {
+        if self.olx.kind_of(domain) == SourceKind::KaspiClassifieds {
+            return match category_ids {
+                [id] => self.classifieds_attributes(domain, *id, refresh).await,
+                _ => Ok(vec![]),
+            };
+        }
         let defs = self.filter_catalog(domain, refresh).await?;
         let scope = self.scope_with_subtree(domain, category_ids).await?;
         Ok(crate::olx::attrs::applicable(&defs, &scope).into_iter().cloned().collect())
+    }
+
+    /// The filters of one Kaspi Объявления category: the stored copy, otherwise read from the category's page
+    /// (once per run) and merged into the stored catalogue.
+    async fn classifieds_attributes(&self, domain: &str, id: i64, refresh: bool) -> Result<Vec<crate::olx::attrs::FilterDef>> {
+        let stored: Vec<_> = self.filter_catalog(domain, false).await?.iter().filter(|d| d.categories == [id]).cloned().collect();
+        if !refresh && !stored.is_empty() {
+            return Ok(stored);
+        }
+        let key = format!("{domain}:filters:{id}");
+        if !self.expanded.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) && !refresh {
+            return Ok(stored);
+        }
+        let Some(path) = self.store.categories(domain, None)?.into_iter().find(|c| c.id == id).map(|c| c.path) else {
+            self.expanded.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            bail!("{}", crate::i18n::trf("категория {0} неизвестна для площадки {1}", &[&id, &domain]));
+        };
+        match self.olx.classifieds_filters(domain, id, &path).await {
+            Ok(fresh) => {
+                // held across load and save: two categories read at once must not overwrite each other
+                let _guard = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut all = self.store.filter_catalog_load(domain)?.map(|c| c.1).unwrap_or_default();
+                all.retain(|d| d.categories != [id]);
+                all.extend(fresh.iter().cloned());
+                self.store.filter_catalog_save(domain, &all)?;
+                Ok(fresh)
+            }
+            Err(e) => {
+                self.expanded.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                if stored.is_empty() {
+                    return Err(e);
+                }
+                tracing::warn!("filters of {domain} category {id} not refreshed: {e}");
+                Ok(stored)
+            }
+        }
+    }
+
+    /// The category a person means by `text` (the bot's /add and /search).
+    pub async fn find_category(&self, domain: &str, text: &str) -> Result<filters::CategoryRef> {
+        let all = self.categories(domain, false).await?;
+        let wanted = crate::text::fold(text.trim());
+        let named = |c: &crate::olx::Category| filters::CategoryRef { id: c.id, name: c.name.clone() };
+        if let Some(c) = all.iter().filter(|c| crate::text::fold(&c.name) == wanted).min_by_key(|c| c.depth) {
+            return Ok(named(c));
+        }
+        let hits: Vec<_> = all.iter().filter(|c| !wanted.is_empty() && crate::text::fold(&c.name).contains(&wanted)).collect();
+        match hits.as_slice() {
+            [one] => Ok(named(one)),
+            [] => bail!("{}", crate::i18n::trf("Категория «{0}» не найдена на площадке {1}", &[&text, &domain])),
+            many => bail!("{}", crate::i18n::trf("Под «{0}» подходит несколько категорий, уточните: {1}", &[&text, &many.iter().take(5).map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")])),
+        }
     }
 
     /// Settings, queue counters and recent jobs for the AI tab.
@@ -801,7 +1246,7 @@ pub fn filter_excluded(items: Vec<Listing>, exclude: &str) -> Vec<Listing> {
 }
 
 pub fn format_message(s: &Search, p: &Pending) -> String {
-    crate::notify::listing_message(s, p, None)
+    Note::from_event(&s.domain, p, None).html(&NotifySettings::default(), &[], false, MAX_TEXT)
 }
 
 #[cfg(test)]
@@ -858,7 +1303,7 @@ mod tests {
         // new listing appears; Telegram fails first
         olx.reset().await;
         Mock::given(path("/api/v1/offers")).respond_with(ResponseTemplate::new(200).set_body_json(body(&[(2, "2999-01-01T00:00:00+00:00"), (1, "2020-01-01T00:00:00+00:00")]))).mount(&olx).await;
-        Mock::given(path("/bot1:T/sendMessage")).respond_with(ResponseTemplate::new(500).set_body_json(json!({"ok":false,"error_code":500,"description":"boom"}))).up_to_n_times(1).mount(&tg).await;
+        Mock::given(path("/bot1:T/sendMessage")).respond_with(ResponseTemplate::new(500).set_body_json(json!({"ok":false,"error_code":500,"description":"boom"}))).up_to_n_times(crate::retry::ATTEMPTS as u64).mount(&tg).await;
         Mock::given(path("/bot1:T/sendMessage")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true,"result":{}}))).mount(&tg).await;
         assert!(core.run_search(sid).await.is_err());
         assert_eq!(core.run_search(sid).await.unwrap(), 1); // retried and delivered
@@ -885,6 +1330,72 @@ mod tests {
         assert!(core.save_search(mk("olx.pl")).await.is_ok());
         let e = core.save_search(mk("olx.kz")).await.unwrap_err().to_string();
         assert!(e.contains("неизвестен для площадки olx.kz"), "{e}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kaspi_classifieds_search_drops_what_the_site_cannot_apply_and_reads_the_category_page() {
+        use wiremock::matchers::{method, path};
+        let srv = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/robots.txt")).respond_with(ResponseTemplate::new(200).set_body_string("User-agent: *\nDisallow: /api/\n")).mount(&srv).await;
+        let page = r#"<script>window.__NUXT__=(function(){return {pinia:{search:{region:{key:"kz/alm/almaty"},query:"ноутбук",listing:{adverts:[{id:1,alias:"a",title:"Ноутбук",price:"78 000 ₸",region:"Алматы"},{id:2,title:"Ноутбук 2",price:"90 000 ₸"}]},category:{breadcrumbs:["elektronika","noutbuki"]}}}}}());</script>"#;
+        Mock::given(method("GET")).and(path("/almaty/elektronika/noutbuki/k--%D0%BD%D0%BE%D1%83%D1%82%D0%B1%D1%83%D0%BA/")).respond_with(ResponseTemplate::new(200).set_body_string(page)).expect(1).mount(&srv).await;
+        let store = Store::memory().unwrap();
+        let c = |id, parent_id, name: &str, path: &str, depth| crate::olx::Category { id, parent_id, name: name.into(), path: path.into(), depth };
+        store.replace_categories("obyavleniya.kaspi.kz", &[c(100_005, None, "Электроника", "/elektronika", 1), c(268, Some(100_005), "Ноутбуки", "/elektronika/noutbuki", 2)]).unwrap();
+        let core = Core::new(store, OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
+        let city = crate::kaspi::cities::classifieds_search("алматы")[0].id;
+        let mk = |query: &str, cats: Vec<i64>| SearchInput {
+            domain: "obyavleniya.kaspi.kz".into(),
+            query: query.into(),
+            filters: Filters {
+                categories: cats.into_iter().map(|id| filters::CategoryRef { id, name: "Ноутбуки".into() }).collect(),
+                cities: vec![filters::CityRef { id: city, name: "Алматы".into() }],
+                states: vec!["new".into()],
+                seller: Some("private".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = core.save_search(mk(" ", vec![])).await.unwrap_err().to_string();
+        assert!(e.contains("выберите категорию"), "{e}");
+        assert!(core.save_search(mk("ноутбук", vec![])).await.is_ok(), "words alone are enough");
+        let only_category = core.save_search(mk("", vec![268])).await.unwrap();
+        assert_eq!(core.store.search(only_category).unwrap().unwrap().name, "Ноутбуки");
+        let id = core.save_search(mk("ноутбук", vec![268])).await.unwrap();
+        let s = core.store.search(id).unwrap().unwrap();
+        assert!(s.filters.states.is_empty() && s.filters.cities.len() == 1 && s.filters.seller.is_some(), "what the site can apply is kept");
+        core.run_search_inner(&s).await.unwrap();
+        assert_eq!(core.store.recent_listings(id, 10).unwrap().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kaspi_shop_cities_come_from_the_bundled_list_and_select_the_catalogue_city() {
+        use wiremock::matchers::{method, path, query_param};
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/yml/product-view/pl/filters"))
+            .and(query_param("c", "750000000"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":{"cards":[{"id":"7","title":"Ноутбук","unitPrice":1000,"shopLink":"/p/x-7/"}]}}"#))
+            .expect(1..=3)
+            .mount(&srv)
+            .await;
+        let core = Core::new(Store::memory().unwrap(), OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
+        let found = core.find_cities("kaspi.kz", "алматы").await.unwrap();
+        assert_eq!(found[0].id, 750000000, "{found:?}");
+        let id = core
+            .save_search(SearchInput {
+                domain: "kaspi.kz".into(),
+                query: "ноутбук".into(),
+                distance: Some(30),
+                filters: Filters { cities: vec![filters::CityRef { id: 750000000, name: "Алматы".into() }], region_id: Some(1), ..Default::default() },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let s = core.store.search(id).unwrap().unwrap();
+        assert_eq!((s.filters.cities.len(), s.filters.region_id, s.distance), (1, None, None), "the city stays, region and radius do not");
+        core.run_search_inner(&s).await.unwrap();
+        assert_eq!(core.store.recent_listings(id, 10).unwrap().len(), 1);
     }
 
     fn kz_catalog_body() -> String {
@@ -991,16 +1502,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notification_carries_buttons_and_the_ai_block_when_an_analysis_exists() {
+    async fn notification_carries_buttons_and_the_score_when_an_analysis_exists() {
         let e = env().await;
         ai_row(&e.core, 1, 92, "low");
         e.core.deliver(&e.search, vec![pending(1, None, false), pending(2, Some(20.0), false)]).await.unwrap();
         let b = bodies(&e).await;
         assert_eq!(b.len(), 2);
         // oldest first: listing 2 (a price drop, no analysis), then listing 1 (new, analysed)
-        assert!(b[0]["text"].as_str().unwrap().contains("📉") && !b[0]["text"].as_str().unwrap().contains("🤖"));
+        assert!(b[0]["text"].as_str().unwrap().contains("📉") && !b[0]["text"].as_str().unwrap().contains("/100"));
         let t = b[1]["text"].as_str().unwrap();
-        assert!(t.contains("<b>92/100</b>") && t.contains("pl:1"), "{t}");
+        assert!(t.contains("<b>92/100</b>") && t.contains("pl:1") && !t.contains("Кратко"), "the score is shown, the analysis is not: {t}");
         assert_eq!(b[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "fav:olx.pl:1");
         assert_eq!(b[1]["reply_markup"]["inline_keyboard"][0].as_array().unwrap().len(), 1, "no AI button while AI is off");
     }
@@ -1019,9 +1530,8 @@ mod tests {
 
     #[tokio::test]
     async fn ai_followups_go_to_the_searchs_chat_only_for_good_or_risky_finds() {
-        use crate::ai::{analyzer::{AiEvent, Outcome}, queue::Job};
+        use crate::ai::analyzer::{AiEvent, Outcome};
         let e = env().await;
-        let job = |id, reason: &str, notify| Job { id: 0, domain: "olx.pl".into(), listing_id: id, status: "running".into(), reason: reason.into(), attempts: 1, error: None, title: None, notify_target: notify };
         ai_row(&e.core, 1, 90, "low");
         ai_row(&e.core, 2, 55, "low");
         e.core.on_ai_event(AiEvent { job: job(1, "new", None), outcome: Outcome::Analyzed(90) }).await;
@@ -1053,26 +1563,95 @@ mod tests {
     const IMG1: &str = "https://frankfurt.apollo.olxcdn.com:443/v1/files/aaa-KZ/image;s=800x600";
     const IMG2: &str = "https://frankfurt.apollo.olxcdn.com:443/v1/files/bbb-KZ/image;s=800x600";
 
-    #[tokio::test]
-    async fn images_are_off_for_telegram_by_default() {
-        let e = env().await;
-        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
-        assert_eq!(calls(&e).await, ["sendMessage"], "no photo request unless the user switched the option on");
+    fn set_photos(e: &Env, photos: u8) {
+        NotifySettings { photos, ..Default::default() }.save(&e.core.store).unwrap();
+    }
+    async fn ok(e: &Env, method: &str, result: Value) {
+        Mock::given(path(format!("/bot1:T/{method}"))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": result}))).mount(&e.tg).await;
+    }
+    async fn sent_bodies(e: &Env, method: &str) -> Vec<Value> {
+        e.tg.received_requests().await.unwrap().iter().filter(|r| r.url.path().ends_with(method)).map(|r| serde_json::from_slice(&r.body).unwrap()).collect()
     }
 
     #[tokio::test]
-    async fn two_images_precede_the_text_and_never_replace_it() {
+    async fn the_card_gets_similar_listings_without_any_request() {
         let e = env().await;
-        Mock::given(path("/bot1:T/sendMediaGroup")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": []}))).mount(&e.tg).await;
-        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        for (id, title) in [(21, "iPhone 13 128GB"), (22, "Айфон 13 128 гб"), (23, "iPhone 14 128GB"), (24, "Стол")] {
+            e.core.store.c().execute("INSERT INTO listings(search_id,listing_id,title,url,price,currency,price_local,first_seen,notified,domain) VALUES(?1,?2,?3,'https://x/1',10,'PLN',10,'2026-12-01T00:00:00Z',1,'olx.pl')", rusqlite::params![e.search.id, id, title]).unwrap();
+        }
+        let v = e.core.similar("olx.pl:21").await.unwrap();
+        assert_eq!((v["items"].as_array().unwrap().len(), v["items"][0]["key"].as_str(), v["items"][0]["kind"].as_str()), (1, Some("olx.pl:22"), Some("same_model")), "{v}");
+        assert!(v["market"].is_null() && v["details"] == false, "{v}");
+        assert!(e.core.similar("olx.pl:404").await.is_err());
+    }
+
+    /// Real adverts and a real model, the whole way: search → ad pages → scores → comparison → the saved report.
+    /// `OLX_TEST_AI_URL=http://[::1]:8090/v1 OLX_TEST_AI_MODEL=… cargo test --lib live_search_to_comparison -- --ignored --nocapture`
+    /// (`OLX_TEST_AI_NOTHINK=1` switches the thinking off).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "contacts obyavleniya.kaspi.kz and a model"]
+    async fn live_search_to_comparison() {
+        let (Ok(url), Ok(model)) = (std::env::var("OLX_TEST_AI_URL"), std::env::var("OLX_TEST_AI_MODEL")) else {
+            eprintln!("OLX_TEST_AI_URL / OLX_TEST_AI_MODEL not set: skipped");
+            return;
+        };
+        let core = Core::new(Store::memory().unwrap(), OlxClient::new(None, None).unwrap(), Telegram::new(Some("http://127.0.0.1:1".into())).unwrap());
+        let ai = crate::ai::AiSettings { enabled: true, provider: "openai".into(), endpoint: url, model, timeout_s: 300, disable_thinking: std::env::var("OLX_TEST_AI_NOTHINK").is_ok(), ..Default::default() };
+        ai.save(&core.store).unwrap();
+        const D: &str = "obyavleniya.kaspi.kz";
+        let laptops = core.categories(D, false).await.unwrap().into_iter().find(|c| c.path.ends_with("/noutbuki")).unwrap();
+        let input = json!({"domain": D, "query": "macbook air", "max_price": 500000, "city": "Алматы", "filters": {"categories": [{"id": laptops.id, "name": laptops.name}]}});
+        let id = core.save_search(serde_json::from_value(input).unwrap()).await.unwrap();
+        core.run_search(id).await.unwrap();
+        let rows: Vec<_> = core.store.newest_listings(100).unwrap().into_iter().filter(|r| r.title.to_lowercase().contains("air") && r.price.is_some()).take(3).collect();
+        eprintln!("{} listings stored, {} taken", core.store.search(id).unwrap().unwrap().total_listings, rows.len());
+        assert!(rows.len() >= 2);
+        let provider = crate::ai::provider::build(&ai).unwrap();
+        for r in &rows {
+            let similar = core.similar(&r.key()).await.unwrap();
+            let job = crate::ai::queue::Job { id: 0, domain: r.domain.clone(), listing_id: r.listing_id, status: "running".into(), reason: "manual".into(), attempts: 1, error: None, title: None, notify_target: None };
+            let started = std::time::Instant::now();
+            let outcome = core.ai.process(&job, provider.as_ref()).await;
+            let row = core.store.listing_row(&r.domain, r.listing_id).unwrap().unwrap();
+            eprintln!("\n=== {} | {:?} {:?} | {:?} | {:.1} s\nmarket {}\nsimilar {}", row.title, row.price, row.state, outcome, started.elapsed().as_secs_f32(), similar["market"], similar["items"].as_array().unwrap().iter().take(4).map(|i| format!("{} {} {}", i["score"], i["kind"], i["title"])).collect::<Vec<_>>().join(" ; "));
+            outcome.unwrap();
+            eprintln!("{}", Note::from_row(&row, &[]).html(&NotifySettings::default(), &[], true, MAX_TEXT));
+        }
+        let keys: Vec<String> = rows.iter().map(|r| r.key()).collect();
+        let started = std::time::Instant::now();
+        let new = crate::ai::compare::compare_or_saved(&core.store, &keys, false).await.unwrap();
+        eprintln!("\n=== comparison, {:.1} s\n{}", started.elapsed().as_secs_f32(), new.report.result);
+        let again = crate::ai::compare::compare_or_saved(&core.store, &keys, false).await.unwrap();
+        assert!(!new.saved && again.saved && again.report.result == new.report.result);
+    }
+
+    #[tokio::test]
+    async fn one_picture_carries_the_whole_message_as_its_caption() {
+        let e = env().await;
+        ok(&e, "sendPhoto", json!({"message_id": 70})).await;
+        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
+        assert_eq!(calls(&e).await, ["sendPhoto"], "one message, nothing duplicated");
+        let b = &sent_bodies(&e, "sendPhoto").await[0];
+        assert_eq!(b["photo"], "https://frankfurt.apollo.olxcdn.com/v1/files/aaa-KZ/image;s=800x600", "the original address, normalised");
+        assert!(b["caption"].as_str().unwrap().contains("Rower 1") && b["reply_markup"].is_object() && b["parse_mode"] == "HTML");
+        let m = &e.core.store.tg_messages_of("olx.pl", 1).unwrap()[0];
+        assert_eq!((m.0, m.1, m.2), (1, 42, crate::telegram::Sent { message_id: 70, has_photo: true }));
+    }
+
+    #[tokio::test]
+    async fn pictures_can_be_switched_off_or_doubled() {
+        let e = env().await;
+        set_photos(&e, 0);
+        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
+        assert_eq!(calls(&e).await, ["sendMessage"]);
+        let e = env().await;
+        set_photos(&e, 2);
+        ok(&e, "sendMediaGroup", json!([])).await;
         e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2, "https://x.example.com/third.jpg"])]).await.unwrap();
         assert_eq!(calls(&e).await, ["sendMediaGroup", "sendMessage"]);
-        let reqs = e.tg.received_requests().await.unwrap();
-        let album: Value = serde_json::from_slice(&reqs[0].body).unwrap();
-        assert_eq!(album["media"].as_array().unwrap().len(), 2, "IMG 1 and IMG 2 only");
-        assert_eq!(album["media"][0]["media"], "https://frankfurt.apollo.olxcdn.com/v1/files/aaa-KZ/image;s=800x600", "normalised URL, no :443");
-        let text: Value = serde_json::from_slice(&reqs[1].body).unwrap();
-        assert!(text["text"].as_str().unwrap().contains("Rower 1") && text["reply_markup"].is_object(), "the notification itself is unchanged");
+        assert_eq!(sent_bodies(&e, "sendMediaGroup").await[0]["media"].as_array().unwrap().len(), 2);
+        let text = &bodies(&e).await[0];
+        assert!(text["text"].as_str().unwrap().contains("Rower 1") && text["reply_markup"].is_object());
     }
 
     #[tokio::test]
@@ -1080,18 +1659,82 @@ mod tests {
         let e = env().await;
         let refuse = ResponseTemplate::new(400).set_body_json(json!({"ok": false, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"}));
         Mock::given(path_regex_photo()).respond_with(refuse).mount(&e.tg).await;
-        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        set_photos(&e, 2);
         let sent = e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
         assert_eq!(sent, 1, "text delivered");
-        assert_eq!(calls(&e).await.last().map(String::as_str), Some("sendMessage"));
+        assert_eq!(calls(&e).await, ["sendMediaGroup", "sendPhoto", "sendPhoto", "sendMessage"], "a refusal is not repeated");
         let n: i64 = e.core.store.c().query_row("SELECT COUNT(*) FROM listings WHERE listing_id=1 AND notified=1", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "and remembered as delivered");
     }
 
     #[tokio::test]
+    async fn a_refused_message_does_not_hold_up_the_others() {
+        let e = env().await;
+        e.tg.reset().await;
+        let refuse = ResponseTemplate::new(400).set_body_json(json!({"ok": false, "error_code": 400, "description": "Bad Request: can't parse entities"}));
+        Mock::given(path("/bot1:T/sendMessage")).and(wiremock::matchers::body_string_contains("Rower 2")).respond_with(refuse).mount(&e.tg).await;
+        ok(&e, "sendMessage", json!({"message_id": 5})).await;
+        assert!(e.core.deliver(&e.search, vec![pending(1, None, false), pending(2, None, false)]).await.is_err(), "the problem is reported");
+        let ids: Vec<i64> = { let c = e.core.store.c(); let mut s = c.prepare("SELECT listing_id FROM listings WHERE notified=1").unwrap(); s.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+        assert_eq!(ids, [1]);
+    }
+
+    fn ai_on(core: &Core) {
+        crate::ai::AiSettings { enabled: true, provider: "openai".into(), endpoint: "http://x/v1".into(), model: "m".into(), ..Default::default() }.save(&core.store).unwrap();
+    }
+    fn job(id: i64, reason: &str, notify: Option<i64>) -> crate::ai::queue::Job {
+        crate::ai::queue::Job { id: 0, domain: "olx.pl".into(), listing_id: id, status: "running".into(), reason: reason.into(), attempts: 1, error: None, title: None, notify_target: notify }
+    }
+
+    #[tokio::test]
+    async fn a_finished_analysis_is_added_to_the_message_already_in_the_chat() {
+        use crate::ai::analyzer::{AiEvent, Outcome};
+        let e = env().await;
+        ai_on(&e.core);
+        ok(&e, "sendPhoto", json!({"message_id": 70})).await;
+        ok(&e, "editMessageCaption", json!({})).await;
+        e.core.deliver(&e.search, vec![with_photos(pending(1, Some(20.0), false), &[IMG1])]).await.unwrap();
+        ai_row(&e.core, 1, 55, "low");
+        e.core.on_ai_event(AiEvent { job: job(1, "new", None), outcome: Outcome::Analyzed(55) }).await;
+        assert_eq!(calls(&e).await, ["sendPhoto", "editMessageCaption"], "no second message");
+        let b = &sent_bodies(&e, "editMessageCaption").await[0];
+        let t = b["caption"].as_str().unwrap();
+        assert!(b["message_id"] == 70 && t.contains("<b>55/100</b>") && t.contains("📉") && !t.contains("Кратко"), "{t}");
+        assert_eq!(b["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "show:olx.pl:1");
+        // asked for with the button under the message: opened right there
+        e.core.on_ai_event(AiEvent { job: job(1, "button", Some(1)), outcome: Outcome::Analyzed(55) }).await;
+        let b = sent_bodies(&e, "editMessageCaption").await;
+        assert!(b.len() == 2 && b[1]["caption"].as_str().unwrap().contains("Кратко"));
+        assert_eq!(calls(&e).await.len(), 3, "and not sent once more");
+        // the asker also learns about a failure
+        e.core.on_ai_event(AiEvent { job: job(1, "button", Some(1)), outcome: Outcome::Failed("нет связи".into()) }).await;
+        assert!(bodies(&e).await[0]["text"].as_str().unwrap().contains("нет связи"));
+    }
+
+    #[tokio::test]
+    async fn the_analysis_opens_and_closes_in_place() {
+        let e = env().await;
+        ai_on(&e.core);
+        ai_row(&e.core, 1, 92, "low");
+        ok(&e, "editMessageText", json!({})).await;
+        ok(&e, "answerCallbackQuery", json!(true)).await;
+        let press = |data: &str| crate::telegram::Incoming { update_id: 1, chat_id: 42, chat_title: String::new(), text: String::new(),
+            callback: Some(crate::telegram::Callback { id: "c".into(), data: data.into(), message: crate::telegram::Sent { message_id: 9, has_photo: false } }) };
+        for data in ["show:olx.pl:1", "hide:olx.pl:1"] {
+            for o in crate::bot::handle(&e.core, 1, &press(data)).await {
+                e.core.send_out("1:T", 42, o).await.unwrap();
+            }
+        }
+        let b = sent_bodies(&e, "editMessageText").await;
+        assert!(b[0]["text"].as_str().unwrap().contains("Кратко") && b[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "hide:olx.pl:1");
+        assert!(!b[1]["text"].as_str().unwrap().contains("Кратко") && b[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "show:olx.pl:1");
+        assert!(bodies(&e).await.is_empty(), "nothing new in the chat");
+    }
+
+    #[tokio::test]
     async fn unusable_urls_are_never_sent_to_telegram() {
         let e = env().await;
-        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        set_photos(&e, 2);
         e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &["file:///etc/passwd", "http://127.0.0.1/a.jpg", "javascript:alert(1)"])]).await.unwrap();
         assert_eq!(calls(&e).await, ["sendMessage"], "nothing usable → plain notification");
     }
@@ -1116,5 +1759,263 @@ mod tests {
 
     fn path_regex_photo() -> wiremock::matchers::PathRegexMatcher {
         wiremock::matchers::path_regex(r"/bot1:T/(sendPhoto|sendMediaGroup)")
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+    use wiremock::{
+        matchers::{method, path, path_regex, query_param},
+        Mock, MockServer, Request, ResponseTemplate,
+    };
+
+    const OLD: &str = "2020-01-01T00:00:00+00:00";
+    const NEW: &str = "2999-01-01T00:00:00+00:00";
+    const KL: &str = "obyavleniya.kaspi.kz";
+
+    fn param(r: &Request, name: &str) -> Option<i64> {
+        r.url.query_pairs().find(|(k, _)| k == name).and_then(|(_, v)| v.parse().ok())
+    }
+    fn offers(ids: impl Iterator<Item = i64>, created: &str) -> ResponseTemplate {
+        let data: Vec<_> = ids.map(|i| json!({"id": i, "title": format!("t{i}"), "url": format!("https://x/{i}"), "created_time": created})).collect();
+        ResponseTemplate::new(200).set_body_json(json!({"data": data, "metadata": {}}))
+    }
+    /// `total` offers per city; the ids of a city start at `city_id * 1000`.
+    fn catalogue(total: i64) -> impl Fn(&Request) -> ResponseTemplate {
+        move |r| {
+            let (offset, limit) = (param(r, "offset").unwrap(), param(r, "limit").unwrap());
+            let base = param(r, "city_id").unwrap_or(0) * 1000;
+            offers((offset..total.min(offset + limit)).map(move |i| base + i + 1), OLD)
+        }
+    }
+    fn city(id: i64) -> crate::olx::City {
+        crate::olx::City { id, name: format!("c{id}"), region_id: None, region: None, lat: None, lon: None, municipality: None }
+    }
+    async fn core_for(srv: &MockServer) -> Arc<Core> {
+        let store = Store::memory().unwrap();
+        store.save_cities("olx.pl", &[city(1), city(2), city(3)]).unwrap();
+        Core::new(store, OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap())
+    }
+    fn input(cities: &[i64]) -> SearchInput {
+        SearchInput {
+            domain: "olx.pl".into(),
+            query: "q".into(),
+            filters: Filters { cities: cities.iter().map(|id| filters::CityRef { id: *id, name: format!("c{id}") }).collect(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn first_run_stops_at_fifty_and_load_more_continues_to_the_end_without_duplicates() {
+        let srv = MockServer::start().await;
+        Mock::given(path("/api/v1/offers")).respond_with(catalogue(120)).mount(&srv).await;
+        let core = core_for(&srv).await;
+        let id = core.save_search(input(&[])).await.unwrap();
+        let e = core.load_more(id).await.unwrap_err().to_string();
+        assert!(e.contains("Сначала выполните"), "{e}");
+        core.run_search(id).await.unwrap();
+        assert_eq!(core.store.search(id).unwrap().unwrap().total_listings, FIRST_LOAD as i64);
+        assert_eq!(core.store.cursors(id).unwrap(), Some(vec![Some(50)]));
+        assert_eq!(srv.received_requests().await.unwrap().len(), 1);
+        assert!(core.load_more(id).await.unwrap().contains("50"));
+        assert!(core.load_more(id).await.unwrap().contains("20"));
+        let s = core.store.search(id).unwrap().unwrap();
+        assert_eq!((s.total_listings, s.has_more), (120, false));
+        assert_eq!(core.load_more(id).await.unwrap(), "Больше объявлений нет");
+        assert!(core.store.ai_jobs(10).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_city_gets_its_page_and_a_search_saved_before_paging_starts_over() {
+        let srv = MockServer::start().await;
+        Mock::given(path("/api/v1/offers")).respond_with(catalogue(40)).mount(&srv).await;
+        let core = core_for(&srv).await;
+        let id = core.save_search(input(&[1, 2, 3])).await.unwrap();
+        core.run_search(id).await.unwrap();
+        let ids = core.store.listing_ids(id).unwrap();
+        assert!([1, 2, 3].iter().all(|c| ids.contains(&(c * 1000 + 1))), "no city starves another: {ids:?}");
+        // 16 per request: 48 after one round is not enough yet, so all three are asked again
+        assert_eq!(core.store.cursors(id).unwrap(), Some(vec![Some(32); 3]));
+        // as saved by an older version: no positions at all
+        core.store.c().execute("UPDATE searches SET paging=NULL", []).unwrap();
+        assert!(core.store.search(id).unwrap().unwrap().has_more);
+        let message = core.load_more(id).await.unwrap();
+        assert!(message.contains("Загружено объявлений"), "{message}");
+        let s = core.store.search(id).unwrap().unwrap();
+        assert_eq!(s.total_listings as usize, core.store.listing_ids(id).unwrap().len());
+        assert_eq!(s.total_listings, 120, "the eight older ones of every city were added");
+    }
+
+    #[tokio::test]
+    async fn an_error_in_the_middle_keeps_what_was_read_and_the_failed_position() {
+        let srv = MockServer::start().await;
+        let good = catalogue(200);
+        Mock::given(path("/api/v1/offers")).and(query_param("city_id", "2")).respond_with(ResponseTemplate::new(400)).mount(&srv).await;
+        Mock::given(path("/api/v1/offers")).respond_with(good).mount(&srv).await;
+        let core = core_for(&srv).await;
+        let id = core.save_search(input(&[1, 2, 3])).await.unwrap();
+        core.run_search(id).await.unwrap(); // partial first run is kept
+        assert_eq!(core.store.search(id).unwrap().unwrap().total_listings, 32);
+        assert_eq!(core.store.cursors(id).unwrap(), Some(vec![Some(16), Some(0), Some(16)]));
+        let message = core.load_more(id).await.unwrap();
+        assert!(message.contains("Загружено объявлений: 32") && message.contains("Загрузка остановлена ошибкой"), "{message}");
+        assert_eq!(core.store.cursors(id).unwrap(), Some(vec![Some(32), Some(0), Some(32)]));
+        // the first request of all failing with nothing read is an error
+        let first = core.save_search(input(&[2])).await.unwrap();
+        assert!(core.run_search(first).await.is_err());
+        assert!(core.store.search(first).unwrap().unwrap().seeded_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failing_request_of_a_poll_does_not_hide_what_the_others_found() {
+        let srv = MockServer::start().await;
+        Mock::given(path("/api/v1/offers")).respond_with(catalogue(1)).mount(&srv).await;
+        let core = core_for(&srv).await;
+        let id = core.save_search(input(&[1, 2])).await.unwrap();
+        core.run_search(id).await.unwrap();
+        srv.reset().await;
+        Mock::given(path("/api/v1/offers")).and(query_param("city_id", "1")).respond_with(ResponseTemplate::new(400)).mount(&srv).await;
+        Mock::given(path("/api/v1/offers")).respond_with(offers(5..6, NEW)).mount(&srv).await;
+        // no chat: delivering fails, which shows that the found listing reached the delivery
+        let e = core.run_search(id).await.unwrap_err().to_string();
+        assert!(e.contains("не выбран чат"), "{e}");
+        assert!(core.store.listing_ids(id).unwrap().contains(&5));
+        // nothing to deliver: the request's own error is reported
+        core.store.mark_notified(id, 5).unwrap();
+        let e = core.run_search(id).await.unwrap_err().to_string();
+        assert!(e.contains("400"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn another_sort_order_still_gets_the_newest_creation_time_as_baseline() {
+        let srv = MockServer::start().await;
+        Mock::given(path("/api/v1/offers")).and(query_param("sort_by", "created_at:desc")).respond_with(offers(1..2, "2025-05-05T00:00:00+00:00")).expect(1).mount(&srv).await;
+        Mock::given(path("/api/v1/offers")).and(query_param("sort_by", "filter_float_price:asc")).and(query_param("offset", "0")).respond_with(offers(2..3, OLD)).mount(&srv).await;
+        Mock::given(path("/api/v1/offers")).respond_with(offers(0..0, OLD)).mount(&srv).await;
+        let core = core_for(&srv).await;
+        let id = core.save_search(SearchInput { sort: "price_asc".into(), ..input(&[]) }).await.unwrap();
+        core.run_search(id).await.unwrap();
+        let s = core.store.search(id).unwrap().unwrap();
+        assert!(s.seeded_at.unwrap().starts_with("2025-05-05"));
+        assert_eq!(core.store.listing_ids(id).unwrap(), HashSet::from([2]), "the newest page only sets the baseline");
+    }
+
+    #[tokio::test]
+    async fn radius_region_price_and_sort_are_not_silently_lost() {
+        let srv = MockServer::start().await;
+        let core = core_for(&srv).await;
+        let mut i = input(&[1]);
+        i.distance = Some(30);
+        i.filters.region_id = Some(7);
+        let s = core.prepare_search(i).await.unwrap();
+        assert_eq!((s.distance, s.filters.region_id), (Some(30), None));
+        assert_eq!(filters::build_queries(&s).unwrap()[0].distance, Some(30));
+        let error = |i: SearchInput| {
+            let core = core.clone();
+            async move { core.save_search(i).await.unwrap_err().to_string() }
+        };
+        assert!(error(SearchInput { distance: Some(30), ..input(&[]) }).await.contains("город не выбран"));
+        assert!(error(SearchInput { min_price: Some(-1.0), ..input(&[]) }).await.contains("отрицательной"));
+        assert!(error(SearchInput { min_price: Some(9.0), max_price: Some(1.0), ..input(&[]) }).await.contains("больше цены"));
+        assert!(error(SearchInput { sort: "cheap".into(), ..input(&[]) }).await.contains("cheap"));
+        assert!(error(SearchInput { filters: Filters { published_from: Some("x".into()), ..Default::default() }, ..input(&[]) }).await.contains("дату публикации"));
+        assert!(error(SearchInput { query: " ".into(), ..input(&[]) }).await.contains("пустой"));
+    }
+
+    #[tokio::test]
+    async fn kaspi_shop_stores_only_what_it_applies_and_rewrites_the_bundled_categories() {
+        let srv = MockServer::start().await;
+        let core = core_for(&srv).await;
+        // a list saved by an older version
+        core.store.replace_categories("kaspi.kz", &crate::kaspi::shop::categories()[..2]).unwrap();
+        let last = crate::kaspi::shop::categories().pop().unwrap();
+        let s = core
+            .prepare_search(SearchInput {
+                domain: "kaspi.kz".into(),
+                query: "q".into(),
+                filters: Filters { categories: vec![filters::CategoryRef { id: last.id, name: last.name }], seller: Some("private".into()), published_from: Some("junk".into()), published_within_h: Some(24), ..Default::default() },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(s.filters.seller.is_none() && s.filters.published_from.is_none() && s.filters.published_within_h.is_none());
+        assert!(core.search_options("kaspi.kz", &[last.id], false).await.unwrap()["attrs"].as_array().unwrap().is_empty());
+    }
+
+    fn nuxt(state: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_string(format!("<html><script>window.__NUXT__=(function(){{return {state}}}());</script></html>"))
+    }
+    async fn classifieds_site() -> (MockServer, Arc<Core>) {
+        let srv = MockServer::start().await;
+        Mock::given(path("/robots.txt")).respond_with(ResponseTemplate::new(200).set_body_string("User-agent: *\nDisallow: /api/\n")).mount(&srv).await;
+        let store = Store::memory().unwrap();
+        let c = |id, name: &str, path: &str| crate::olx::Category { id, parent_id: None, name: name.into(), path: path.into(), depth: 1 };
+        store.replace_categories(KL, &[c(268, "Ноутбуки", "/elektronika/noutbuki"), c(5, "Кофеварки", "/elektronika/kofevarki")]).unwrap();
+        let core = Core::new(store, OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
+        (srv, core)
+    }
+
+    #[tokio::test]
+    async fn classifieds_attributes_are_read_once_saved_with_the_search_and_end_up_in_the_address() {
+        let (srv, core) = classifieds_site().await;
+        let filters = r#"{pinia:{search:{parameters:{category:{a:{inUrl:1,paramId:143,label:"Бренд",options:[{value:"ASUS",data:{value_en:"asus"}}]}}}}}}"#;
+        Mock::given(method("GET")).and(path("/elektronika/noutbuki/")).respond_with(nuxt(filters)).expect(2).mount(&srv).await;
+        let o = core.search_options(KL, &[268], false).await.unwrap();
+        assert_eq!((o["state"].as_bool(), o["attrs"][0]["key"].as_str()), (Some(false), Some("filter_enum_k143")));
+        core.search_options(KL, &[268], false).await.unwrap(); // stored: no request
+        core.search_options(KL, &[268], true).await.unwrap();
+        assert_eq!(core.store.filter_catalog_load(KL).unwrap().unwrap().1.len(), 1, "replaced, not appended");
+        assert!(core.search_options(KL, &[268, 5], false).await.unwrap()["attrs"].as_array().unwrap().is_empty());
+        let mk = |cat: i64, value: &str| SearchInput {
+            domain: KL.into(),
+            filters: Filters {
+                categories: vec![filters::CategoryRef { id: cat, name: "x".into() }],
+                attrs: vec![crate::olx::attrs::AttrFilter { key: "filter_enum_k143".into(), values: vec![value.into()], category_id: Some(cat), ..Default::default() }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(core.save_search(mk(268, "acer")).await.is_err());
+        assert!(core.save_search(mk(5, "asus")).await.is_err(), "another category's filter");
+        let id = core.save_search(mk(268, "asus")).await.unwrap();
+        let s = core.store.search(id).unwrap().unwrap();
+        let mut queries = filters::build_queries(&s).unwrap();
+        core.adapt_queries(KL, &mut queries).await;
+        assert_eq!(crate::kaspi::classifieds::build_path(&queries[0], 1).unwrap(), "/elektronika/noutbuki/asus--143/");
+    }
+
+    #[tokio::test]
+    async fn new_classifieds_ads_are_completed_from_their_own_pages() {
+        let (srv, core) = classifieds_site().await;
+        let list = |ids: &str| nuxt(&format!("{{pinia:{{search:{{listing:{{adverts:[{ids}]}},category:{{breadcrumbs:[\"elektronika\",\"noutbuki\"]}}}}}}}}"));
+        let old = format!(r#"{{id:1,title:"a",date:"{OLD}"}}"#);
+        Mock::given(path("/elektronika/noutbuki/")).respond_with(list(&old)).mount(&srv).await;
+        let id = core
+            .save_search(SearchInput { domain: KL.into(), filters: Filters { categories: vec![filters::CategoryRef { id: 268, name: "Ноутбуки".into() }], ..Default::default() }, ..Default::default() })
+            .await
+            .unwrap();
+        core.run_search(id).await.unwrap();
+        srv.reset().await;
+        Mock::given(path("/robots.txt")).respond_with(ResponseTemplate::new(200).set_body_string("User-agent: *\nDisallow: /api/\n")).mount(&srv).await;
+        Mock::given(path("/elektronika/noutbuki/")).respond_with(list(&format!(r#"{{id:2,title:"b",date:"{NEW}"}},{old}"#))).mount(&srv).await;
+        let ad = r#"{fetch:{x:{advert:{itemData:{text:"Полный текст",address:"пр. Абая"},parameters:[{name:"d",label:"Диагональ",value:"15"},{name:"sostoyanie",label:"Состояние",value:"Б/у"}],images:[{src:"https://cdn.example/9.jpg"}]}}}}"#;
+        Mock::given(path_regex("^/a/2/")).respond_with(nuxt(ad)).expect(1).mount(&srv).await;
+        Mock::given(path_regex("^/a/1/")).respond_with(nuxt(ad)).expect(0..=1).mount(&srv).await;
+        assert!(core.run_search(id).await.is_err(), "no chat is set");
+        let row = core.store.listing_row(KL, 2).unwrap().unwrap();
+        assert_eq!((row.description.as_str(), row.address.as_deref(), row.state.as_deref()), ("Полный текст", Some("пр. Абая"), Some("used")));
+        // the retry reads nothing again but still has the details
+        assert!(core.run_search(id).await.is_err());
+        let mut l = Listing { id: 2, ..Default::default() };
+        core.overlay_stored(id, &mut l).unwrap();
+        assert_eq!((l.photo.as_deref(), l.description.as_deref()), (Some("https://cdn.example/9.jpg"), Some("Полный текст")));
+        assert!(l.attrs.iter().any(|a| a.0 == "Диагональ") && l.attrs.iter().any(|a| a.0 == "Категория"));
+        // one stored listing on request
+        // in offline mode nothing is read on request
+        let online = std::env::var_os("OLX_RADAR_OFFLINE").is_none();
+        assert_eq!(core.enrich(&format!("{KL}:1")).await.unwrap(), online);
+        assert!(!core.enrich(&format!("{KL}:1")).await.unwrap());
+        assert!(!core.enrich("olx.pl:1").await.unwrap());
     }
 }

@@ -24,6 +24,13 @@ pub struct Analysis {
     pub model: String,
 }
 
+impl Analysis {
+    /// Everything written in words.
+    pub fn texts(&self) -> String {
+        [&self.pros, &self.risks, &self.hidden_costs].into_iter().flatten().fold(self.summary.clone(), |a, t| a + " " + t)
+    }
+}
+
 /// Find the first balanced `{ ... }` object in free text (models like to wrap JSON in prose or fences).
 pub fn extract_json_object(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();

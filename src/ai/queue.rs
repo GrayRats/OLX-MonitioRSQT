@@ -11,6 +11,21 @@ pub fn backoff_secs(attempt: i64) -> i64 {
     30 * (1_i64 << (attempt - 1).clamp(0, 6))
 }
 
+/// Older analyses kept per listing.
+pub const HISTORY_LIMIT: i64 = 20;
+
+/// An analysis that a newer one replaced.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PastAnalysis {
+    pub score: i64,
+    pub verdict: String,
+    pub summary: String,
+    pub analyzed_at: String,
+    pub model: String,
+}
+
+const ANALYSIS_COLS: &str = "domain,listing_id,score,verdict,summary,pros,risks,hidden_costs,cost_level,confidence,analyzed_at,model,meta";
+
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -84,8 +99,8 @@ impl Store {
         Ok(())
     }
 
-    /// Record a failure: back to the queue with a delay, or `failed` once attempts are exhausted.
-    pub fn ai_fail(&self, job_id: i64, error: &str) -> Result<()> {
+    /// Record a failure: back to the queue with a delay, or `failed` once attempts are exhausted (then `true`).
+    pub fn ai_fail(&self, job_id: i64, error: &str) -> Result<bool> {
         let max_attempts = i64::from(super::AiSettings::load(self).retries); // read before locking: the store has one connection
         let c = self.c();
         let attempts: i64 = c.query_row("SELECT attempts FROM ai_queue WHERE id=?1", [job_id], |r| r.get(0))?;
@@ -96,7 +111,7 @@ impl Store {
             let nb = (chrono::Utc::now() + chrono::Duration::seconds(backoff_secs(attempts))).to_rfc3339();
             c.execute("UPDATE ai_queue SET status='queued', error=?2, not_before=?3 WHERE id=?1", params![job_id, error, nb])?;
         }
-        Ok(())
+        Ok(attempts >= max_attempts)
     }
 
     /// After a crash/restart: jobs that were `running` go back to `queued` (their attempt stays counted).
@@ -120,11 +135,25 @@ impl Store {
         Ok(self.c().execute("DELETE FROM ai_queue WHERE status='failed'", [])?)
     }
 
+    /// Store the current analysis of a listing; a different one it replaces moves to the history.
     pub fn ai_save(&self, domain: &str, listing_id: i64, a: &Analysis, content_hash: &str) -> Result<()> {
-        self.c().execute(
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute(
+            &format!("INSERT INTO ai_analysis_history({ANALYSIS_COLS}) SELECT {ANALYSIS_COLS} FROM ai_analysis WHERE domain=?1 AND listing_id=?2 AND analyzed_at<>?3"),
+            params![domain, listing_id, a.analyzed_at],
+        )?;
+        tx.execute(
+            "DELETE FROM ai_analysis_history WHERE domain=?1 AND listing_id=?2
+             AND id NOT IN (SELECT id FROM ai_analysis_history WHERE domain=?1 AND listing_id=?2 ORDER BY id DESC LIMIT ?3)",
+            params![domain, listing_id, HISTORY_LIMIT],
+        )?;
+        // `meta` belongs to one analysis: a new one starts without it until `ai_set_meta`
+        tx.execute(
             "INSERT INTO ai_analysis(domain,listing_id,score,verdict,summary,pros,risks,hidden_costs,cost_level,confidence,analyzed_at,model,content_hash)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
-             ON CONFLICT(domain,listing_id) DO UPDATE SET score=?3,verdict=?4,summary=?5,pros=?6,risks=?7,hidden_costs=?8,cost_level=?9,confidence=?10,analyzed_at=?11,model=?12,content_hash=?13",
+             ON CONFLICT(domain,listing_id) DO UPDATE SET score=?3,verdict=?4,summary=?5,pros=?6,risks=?7,hidden_costs=?8,cost_level=?9,confidence=?10,analyzed_at=?11,model=?12,content_hash=?13,
+                meta=CASE WHEN analyzed_at=?11 THEN meta ELSE '' END",
             params![
                 domain,
                 listing_id,
@@ -141,7 +170,18 @@ impl Store {
                 content_hash
             ],
         )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Earlier analyses of a listing, newest first (the current one is not among them).
+    pub fn ai_history(&self, domain: &str, listing_id: i64, limit: i64) -> Result<Vec<PastAnalysis>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT score,verdict,summary,analyzed_at,model FROM ai_analysis_history WHERE domain=?1 AND listing_id=?2 ORDER BY id DESC LIMIT ?3")?;
+        let v = s
+            .query_map(params![domain, listing_id, limit], |r| Ok(PastAnalysis { score: r.get(0)?, verdict: r.get(1)?, summary: r.get(2)?, analyzed_at: r.get(3)?, model: r.get(4)? }))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
     }
 
     /// What produced the stored analysis (provider, profile, parameters, duration) as JSON.
@@ -253,6 +293,47 @@ mod tests {
         assert_eq!(st.ai_cached("olx.pl", 1).unwrap(), Some(("h2".into(), "m".into())));
         let n: i64 = st.c().query_row("SELECT COUNT(*) FROM ai_analysis", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "one analysis per listing");
+    }
+
+    #[test]
+    fn replaced_analyses_move_to_the_history_with_their_meta() {
+        let st = Store::memory().unwrap();
+        let at = |i: i64| Analysis { analyzed_at: format!("2026-12-25T00:{i:02}:00Z"), ..analysis(i) };
+        let current_meta = || st.c().query_row("SELECT meta FROM ai_analysis WHERE listing_id=1", [], |r| r.get::<_, Option<String>>(0)).unwrap();
+        st.ai_save("olx.pl", 1, &at(1), "h").unwrap();
+        st.ai_set_meta("olx.pl", 1, "meta 1").unwrap();
+        st.ai_save("olx.pl", 1, &at(1), "h").unwrap();
+        assert!(st.ai_history("olx.pl", 1, 50).unwrap().is_empty(), "the same analysis saved again is not history");
+        assert_eq!(current_meta().as_deref(), Some("meta 1"));
+        st.ai_save("olx.pl", 1, &at(2), "h").unwrap();
+        assert_eq!(current_meta().as_deref(), Some(""), "the old meta does not describe the new analysis");
+        let past = st.ai_history("olx.pl", 1, 50).unwrap();
+        assert_eq!(past, vec![PastAnalysis { score: 1, verdict: "good".into(), summary: "s".into(), analyzed_at: at(1).analyzed_at, model: "m".into() }]);
+        let meta: String = st.c().query_row("SELECT meta FROM ai_analysis_history", [], |r| r.get(0)).unwrap();
+        assert_eq!(meta, "meta 1");
+
+        st.ai_save("olx.kz", 1, &at(1), "h").unwrap();
+        st.ai_save("olx.kz", 1, &at(2), "h").unwrap();
+        for i in 3..=30 {
+            st.ai_save("olx.pl", 1, &at(i), "h").unwrap();
+        }
+        let past = st.ai_history("olx.pl", 1, 50).unwrap();
+        assert_eq!((past.len(), past[0].score, past[19].score), (20, 29, 10), "newest first, the oldest are dropped");
+        assert_eq!(st.ai_history("olx.pl", 1, 3).unwrap().len(), 3);
+        assert_eq!(st.ai_history("olx.kz", 1, 50).unwrap().len(), 1, "other listings keep theirs");
+    }
+
+    #[test]
+    fn the_card_carries_earlier_analyses_and_the_address() {
+        let st = crate::listings::test_fixture();
+        st.c().execute("UPDATE listings SET address='Mokotów' WHERE listing_id=2", []).unwrap();
+        // the fixture already holds an analysis of this listing with score 92
+        st.ai_save("olx.pl", 2, &analysis(40), "h").unwrap();
+        let card = st.listing_details("olx.pl", 2).unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&crate::gui_table::card_json(&card, &Default::default())).unwrap();
+        assert_eq!(v["address"], "Mokotów");
+        assert_eq!((v["row"]["ai"]["score"].as_i64(), v["ai_history"].as_array().unwrap().len()), (Some(40), 1));
+        assert_eq!((v["ai_history"][0]["score"].as_i64(), v["ai_history"][0]["summary"].as_str()), (Some(92), Some("Кратко")));
     }
 
     #[test]

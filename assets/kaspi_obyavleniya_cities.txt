@@ -1,0 +1,433 @@
+1|akm|kz/akm|Акмолинская область|
+2|akkol|kz/akm/akkol|Акколь|Акмолинская область
+3|arshaly|kz/akm/arshaly|Аршалы|Акмолинская область
+4|astana|kz/akm/astana|Астана|Акмолинская область
+5|astrakhanka|kz/akm/astrakhanka|Астраханка|Акмолинская область
+6|atbasar|kz/akm/atbasar|Атбасар|Акмолинская область
+7|balkashino|kz/akm/balkashino|Балкашино|Акмолинская область
+8|borovoe|kz/akm/borovoe|Боровое|Акмолинская область
+9|derzhavinsk|kz/akm/derzhavinsk|Державинск|Акмолинская область
+10|egindykol|kz/akm/egindykol|Егиндыколь|Акмолинская область
+11|ereymentau|kz/akm/ereymentau|Ерейментау|Акмолинская область
+12|esil|kz/akm/esil|Есиль|Акмолинская область
+13|kabanbaj_batyra_tselinogradskij_r-n|kz/akm/kabanbaj_batyra_tselinogradskij_r-n|Кабанбай батыра (Целин. р-н)|Акмолинская область
+14|karaotkel|kz/akm/karaotkel|Караоткель|Акмолинская область
+15|kokshetau|kz/akm/kokshetau|Кокшетау|Акмолинская область
+16|korgalzhyn|kz/akm/korgalzhyn|Коргалжын|Акмолинская область
+17|koshi|kz/akm/koshi|Косшы|Акмолинская область
+18|makinsk|kz/akm/makinsk|Макинск|Акмолинская область
+19|mamaj|kz/akm/mamaj|Мамай|Акмолинская область
+20|novomarkovka|kz/akm/novomarkovka|Новомарковка|Акмолинская область
+21|shchuchinsk|kz/akm/shchuchinsk|Щучинск|Акмолинская область
+22|shortandy|kz/akm/shortandy|Шортанды|Акмолинская область
+23|stepnogorsk|kz/akm/stepnogorsk|Степногорск|Акмолинская область
+24|stepnyak|kz/akm/stepnyak|Степняк|Акмолинская область
+25|talapker|kz/akm/talapker|Талапкер|Акмолинская область
+26|zerenda|kz/akm/zerenda|Зеренда|Акмолинская область
+27|zhaksy|kz/akm/zhaksy|Жаксы|Акмолинская область
+28|zhaltyr|kz/akm/zhaltyr|Жалтыр|Акмолинская область
+29|akt|kz/akt|Актюбинская область|
+30|akrab|kz/akt/akrab|Акраб|Актюбинская область
+31|akt-shalkar|kz/akt/akt-shalkar|Шалкар (Актюб. обл.)|Актюбинская область
+32|aktobe|kz/akt/aktobe|Актобе|Актюбинская область
+33|alga|kz/akt/alga|Алга|Актюбинская область
+34|badamsha|kz/akt/badamsha|Бадамша|Актюбинская область
+35|bajganin|kz/akt/bajganin|Карауылкельды (Байганин)|Актюбинская область
+36|emba|kz/akt/emba|Эмба|Актюбинская область
+37|hromtau|kz/akt/hromtau|Хромтау|Актюбинская область
+38|irgiz|kz/akt/irgiz|Иргиз|Актюбинская область
+39|kandyagash|kz/akt/kandyagash|Кандыагаш|Актюбинская область
+40|kenkiyak|kz/akt/kenkiyak|Кенкияк|Актюбинская область
+41|khobda|kz/akt/khobda|Кобда (Хобда)|Актюбинская область
+42|komsomolskoe|kz/akt/komsomolskoe|Комсомольское|Актюбинская область
+43|martuk|kz/akt/martuk|Мартук|Актюбинская область
+44|shubarkuduk|kz/akt/shubarkuduk|Шубаркудук|Актюбинская область
+45|temir|kz/akt/temir|Темир|Актюбинская область
+46|uil|kz/akt/uil|Уил|Актюбинская область
+47|alm|kz/alm|Алматинская область|
+48|abay|kz/alm/abay|Абай (Алмат. обл.)|Алматинская область
+49|aksengir|kz/alm/aksengir|Аксенгир|Алматинская область
+50|akshi|kz/alm/akshi|Акши (Алмат. обл.)|Алматинская область
+51|akzhar|kz/alm/akzhar|Акжар (Красный Восток)|Алматинская область
+52|alatau|kz/alm/alatau|Алатау|Алматинская область
+53|algabas|kz/alm/algabas|Алгабас|Алматинская область
+54|alma-arasan|kz/alm/alma-arasan|Алма-Арасан|Алматинская область
+55|almaly|kz/alm/almaly|Алмалы|Алматинская область
+56|almalybak|kz/alm/almalybak|Алмалыбак (КИЗ)|Алматинская область
+57|almaty|kz/alm/almaty|Алматы|Алматинская область
+58|almerek|kz/alm/almerek|Альмерек|Алматинская область
+59|arna|kz/alm/arna|Арна|Алматинская область
+60|ashchibulak|kz/alm/ashchibulak|Ащыбулак|Алматинская область
+61|ashchysay|kz/alm/ashchysay|Ащысай|Алматинская область
+62|avat|kz/alm/avat|Ават|Алматинская область
+63|aytey|kz/alm/aytey|Айтей|Алматинская область
+64|azat|kz/alm/azat|Азат|Алматинская область
+65|baganashyl|kz/alm/baganashyl|Баганашыл|Алматинская область
+66|bakanas|kz/alm/bakanas|Баканас|Алматинская область
+67|balpyk-bi|kz/alm/balpyk-bi|Балпык Би|Алматинская область
+68|baltabay|kz/alm/baltabay|Балтабай|Алматинская область
+69|batan|kz/alm/batan|Батан|Алматинская область
+70|bayserke|kz/alm/bayserke|Байсерке|Алматинская область
+71|bayterek|kz/alm/bayterek|Байтерек (Новоалексеевка)|Алматинская область
+72|bazarkeldy|kz/alm/bazarkeldy|Базаркельды|Алматинская область
+73|bekbolat|kz/alm/bekbolat|Бекболат|Алматинская область
+74|belbulak|kz/alm/belbulak|Бельбулак (Мичурино)|Алматинская область
+75|bereke|kz/alm/bereke|Береке|Алматинская область
+76|beriktas|kz/alm/beriktas|Бериктас|Алматинская область
+77|besagash|kz/alm/besagash|Бесагаш (Дзержинское)|Алматинская область
+78|beskaynar|kz/alm/beskaynar|Бескайнар (Горный Садовод)|Алматинская область
+79|birlik|kz/alm/birlik|Бирлик|Алматинская область
+80|boroldaj-burundaj|kz/alm/boroldaj-burundaj|Боралдай|Алматинская область
+81|bulakty-karasayskiy-rayon|kz/alm/bulakty-karasayskiy-rayon|Булакты|Алматинская область
+82|chapaevo|kz/alm/chapaevo|Чапаево|Алматинская область
+83|chilik|kz/alm/chilik|Шелек|Алматинская область
+84|chundzha|kz/alm/chundzha|Чунджа|Алматинская область
+85|daulet|kz/alm/daulet|Даулет|Алматинская область
+86|dolan|kz/alm/dolan|Долан|Алматинская область
+87|elaman|kz/alm/elaman|Еламан|Алматинская область
+88|eltay|kz/alm/eltay|Ельтай|Алматинская область
+89|enbekshi|kz/alm/enbekshi|Енбекши|Алматинская область
+90|energetik|kz/alm/energetik|Энергетик|Алматинская область
+91|erkin|kz/alm/erkin|Еркин|Алматинская область
+92|ermensay|kz/alm/ermensay|Ерменсай|Алматинская область
+93|esik|kz/alm/esik|Есик|Алматинская область
+94|guldala|kz/alm/guldala|Гулдала|Алматинская область
+95|husaina-bizhanova|kz/alm/husaina-bizhanova|Хусаина Бижанова|Алматинская область
+96|irgeli|kz/alm/irgeli|Иргели|Алматинская область
+97|iyaf|kz/alm/iyaf|ИЯФ|Алматинская область
+98|kabanbaj_alakolskij_r-n|kz/alm/kabanbaj_alakolskij_r-n|Кабанбай (Алак. р-н)|Алматинская область
+99|kapal|kz/alm/kapal|Капал|Алматинская область
+100|karabulak|kz/alm/karabulak|Карабулак (Алмат. обл.)|Алматинская область
+101|karagayly|kz/alm/karagayly|Карагайлы|Алматинская область
+102|karakastek|kz/alm/karakastek|Каракастек|Алматинская область
+103|karakemer|kz/alm/karakemer|Каракемер|Алматинская область
+104|karaoy|kz/alm/karaoy|Караой|Алматинская область
+105|karasu-2|kz/alm/karasu-2|Карасу-2|Алматинская область
+106|kargaly|kz/alm/kargaly|Каргалы|Алматинская область
+107|kargaly-fabrichnyj|kz/alm/kargaly-fabrichnyj|Каргалы (п. Фабричный)|Алматинская область
+108|kaskelen|kz/alm/kaskelen|Каскелен|Алматинская область
+109|kasymbek|kz/alm/kasymbek|Касымбек|Алматинская область
+110|kaynar|kz/alm/kaynar|Кайнар|Алматинская область
+111|kaynazar|kz/alm/kaynazar|Кайназар|Алматинская область
+112|kayrat|kz/alm/kayrat|Кайрат|Алматинская область
+113|kazcik|kz/alm/kazcik|Аскара Токпанова (КазЦик)|Алматинская область
+114|kegen|kz/alm/kegen|Кеген|Алматинская область
+115|kegen-saty|kz/alm/kegen-saty|Саты|Алматинская область
+116|kemertogan|kz/alm/kemertogan|Кемертоган|Алматинская область
+117|kendala|kz/alm/kendala|Кендала|Алматинская область
+118|khorgos|kz/alm/khorgos|Хоргос|Алматинская область
+119|kogaly|kz/alm/kogaly|Когалы|Алматинская область
+120|kok-laj-saj|kz/alm/kok-laj-saj|Кок-Лай-Сай|Алматинская область
+121|kokdala|kz/alm/kokdala|Кокдала|Алматинская область
+122|kokkaynar|kz/alm/kokkaynar|Коккайнар|Алматинская область
+123|kokozek|kz/alm/kokozek|Кокозек|Алматинская область
+124|koksay|kz/alm/koksay|Коксай (Путь Ильича)|Алматинская область
+125|koktuma|kz/alm/koktuma|Коктума|Алматинская область
+126|koldi|kz/alm/koldi|Кольди|Алматинская область
+127|kolhozshy|kz/alm/kolhozshy|Колхозшы|Алматинская область
+128|kolsay|kz/alm/kolsay|Кольсай|Алматинская область
+129|komsomol|kz/alm/komsomol|Комсомол|Алматинская область
+130|koshmambet|kz/alm/koshmambet|Кошмамбет|Алматинская область
+131|kosmos|kz/alm/kosmos|Космос|Алматинская область
+132|kosozen|kz/alm/kosozen|Косозен|Алматинская область
+133|koyankoz|kz/alm/koyankoz|Коянкоз|Алматинская область
+134|kumtogan|kz/alm/kumtogan|Кумтоган|Алматинская область
+135|kuramys|kz/alm/kuramys|Курамыс|Алматинская область
+136|kush|kz/alm/kush|Куш|Алматинская область
+137|kyrgauyldy|kz/alm/kyrgauyldy|Кыргауылды|Алматинская область
+138|kyzyl-kayrat|kz/alm/kyzyl-kayrat|Кызыл Кайрат|Алматинская область
+139|kyzyl-tu-4|kz/alm/kyzyl-tu-4|Кызыл ту-4|Алматинская область
+140|lepsinsk|kz/alm/lepsinsk|Лепсинск|Алматинская область
+141|m-tujlebaev|kz/alm/m-tujlebaev|М. Туймебаева|Алматинская область
+142|madeniet|kz/alm/madeniet|Мадениет|Алматинская область
+143|malovodnoe|kz/alm/malovodnoe|Маловодное|Алматинская область
+144|merej-selekcija|kz/alm/merej-selekcija|Мерей (Селекция)|Алматинская область
+145|mezhdurechensk|kz/alm/mezhdurechensk|Междуреченск|Алматинская область
+146|muhametzhan_tuimebaev|kz/alm/muhametzhan_tuimebaev|Мухаметжан Туймебаев|Алматинская область
+147|muzey-zhambyla|kz/alm/muzey-zhambyla|Музей Жамбыла|Алматинская область
+148|mynbaev|kz/alm/mynbaev|Мынбаев|Алматинская область
+149|narynkol|kz/alm/narynkol|Нарынкол|Алматинская область
+150|nura|kz/alm/nura|Нура|Алматинская область
+151|ostemir|kz/alm/ostemir|Остемир|Алматинская область
+152|otegen-batyr|kz/alm/otegen-batyr|Отеген батыр|Алматинская область
+153|panfilova-tabaksovhoz|kz/alm/panfilova-tabaksovhoz|Панфилова (Табаксовхоз)|Алматинская область
+154|pervomayskiy|kz/alm/pervomayskiy|Первомайский|Алматинская область
+155|qonayev|kz/alm/qonayev|Конаев|Алматинская область
+156|rahat-pokrovka|kz/alm/rahat-pokrovka|Рахат (Покровка)|Алматинская область
+157|rayymbek|kz/alm/rayymbek|Райымбек|Алматинская область
+158|remizovka|kz/alm/remizovka|Ремизовка|Алматинская область
+159|samsy|kz/alm/samsy|Самсы|Алматинская область
+160|sarkand|kz/alm/sarkand|Сарканд|Алматинская область
+161|saryozek|kz/alm/saryozek|Сарыозек|Алматинская область
+162|saymasay|kz/alm/saymasay|Саймасай|Алматинская область
+163|shalkar|kz/alm/shalkar|Шалкар (Алмат. обл.)|Алматинская область
+164|shamalgan|kz/alm/shamalgan|Шамалган|Алматинская область
+165|shelekemir|kz/alm/shelekemir|Шелекемир|Алматинская область
+166|shengeldy|kz/alm/shengeldy|Шенгельды|Алматинская область
+167|shubar|kz/alm/shubar|Шубар|Алматинская область
+168|stancija-shamalgan|kz/alm/stancija-shamalgan|Станция Шамалган|Алматинская область
+169|sunkar|kz/alm/sunkar|Сункар|Алматинская область
+170|talap|kz/alm/talap|Талап|Алматинская область
+171|taldybulak|kz/alm/taldybulak|Талдыбулак|Алматинская область
+172|taldykorgan|kz/alm/taldykorgan|Талдыкорган|Алматинская область
+173|talgar|kz/alm/talgar|Талгар|Алматинская область
+174|tastybulak|kz/alm/tastybulak|Тастыбулак|Алматинская область
+175|tau-zholy|kz/alm/tau-zholy|Тау Жолы|Алматинская область
+176|tausamal-kamenka|kz/alm/tausamal-kamenka|Таусамал (Каменка)|Алматинская область
+177|tekeli|kz/alm/tekeli|Текели|Алматинская область
+178|terekty|kz/alm/terekty|Теректы|Алматинская область
+179|tonkeris|kz/alm/tonkeris|Тонкерис|Алматинская область
+180|turar|kz/alm/turar|Турар|Алматинская область
+181|turgen|kz/alm/turgen|Турген|Алматинская область
+182|tuzdybastau-kalinino|kz/alm/tuzdybastau-kalinino|Туздыбастау (Калинино)|Алматинская область
+183|ulan|kz/alm/ulan|Улан|Алматинская область
+184|ulken|kz/alm/ulken|Улькен|Алматинская область
+185|ungurtas|kz/alm/ungurtas|Унгуртас|Алматинская область
+186|usharal|kz/alm/usharal|Ушарал|Алматинская область
+187|ushkonyr|kz/alm/ushkonyr|Ушконыр|Алматинская область
+188|ushtobe|kz/alm/ushtobe|Уштобе|Алматинская область
+189|uzunagach|kz/alm/uzunagach|Узынагаш|Алматинская область
+190|verhnyaya-kamenka|kz/alm/verhnyaya-kamenka|Верхняя Каменка|Алматинская область
+191|yntymak|kz/alm/yntymak|Ынтымак|Алматинская область
+192|zarechnoe|kz/alm/zarechnoe|Заречное|Алматинская область
+193|zhalkamys|kz/alm/zhalkamys|Жалкамыс|Алматинская область
+194|zhalpaksay|kz/alm/zhalpaksay|Жалпаксай|Алматинская область
+195|zhambyl|kz/alm/zhambyl|Жамбыл|Алматинская область
+196|zhana-arna|kz/alm/zhana-arna|Жана-Арна|Алматинская область
+197|zhana-talap|kz/alm/zhana-talap|Жанаталап|Алматинская область
+198|zhanadauyr|kz/alm/zhanadauyr|Жанадауыр|Алматинская область
+199|zhanalyk|kz/alm/zhanalyk|Жаналык|Алматинская область
+200|zhanashar|kz/alm/zhanashar|Жанашар|Алматинская область
+201|zhanaturmys|kz/alm/zhanaturmys|Жанатурмыс|Алматинская область
+202|zhandosov|kz/alm/zhandosov|Жандосов|Алматинская область
+203|zhansugurov|kz/alm/zhansugurov|Жансугуров|Алматинская область
+204|zhapek-batyr|kz/alm/zhapek-batyr|Жапек батыр|Алматинская область
+205|zharkent|kz/alm/zharkent|Жаркент|Алматинская область
+206|zharmuhambet|kz/alm/zharmuhambet|Жармухамбет|Алматинская область
+207|zhetygen|kz/alm/zhetygen|Жетыген|Алматинская область
+208|zhuagashty|kz/alm/zhuagashty|Жаугашты|Алматинская область
+209|atr|kz/atr|Атырауская область|
+210|akkystau|kz/atr/akkystau|Аккыстау|Атырауская область
+211|atyrau|kz/atr/atyrau|Атырау|Атырауская область
+212|dossor|kz/atr/dossor|Доссор|Атырауская область
+213|ganyushkino|kz/atr/ganyushkino|Ганюшкино|Атырауская область
+214|inder|kz/atr/inder|Индер|Атырауская область
+215|inderborskij|kz/atr/inderborskij|Индерборский|Атырауская область
+216|isataj|kz/atr/isataj|Исатай|Атырауская область
+217|kulsary|kz/atr/kulsary|Кульсары|Атырауская область
+218|mahambet|kz/atr/mahambet|Махамбет|Атырауская область
+219|makat|kz/atr/makat|Макат|Атырауская область
+220|miyaly|kz/atr/miyaly|Миялы|Атырауская область
+221|kos|kz/kos|Костанайская область|
+222|amangeldy|kz/kos/amangeldy|Амангельды|Костанайская область
+223|amankaragaj|kz/kos/amankaragaj|Аманкарагай|Костанайская область
+224|arkalyk|kz/kos/arkalyk|Аркалык|Костанайская область
+225|auliekol|kz/kos/auliekol|Аулиеколь|Костанайская область
+226|borovskoe|kz/kos/borovskoe|Боровское|Костанайская область
+227|denisovka|kz/kos/denisovka|Денисовка|Костанайская область
+228|fedorovka_fedorovskij_r-n|kz/kos/fedorovka_fedorovskij_r-n|Федоровка (Федор. р-н)|Костанайская область
+229|kachar|kz/kos/kachar|Качар|Костанайская область
+230|kamenskuralskoe|kz/kos/kamenskuralskoe|Каменскуральское|Костанайская область
+231|kamysty|kz/kos/kamysty|Камысты|Костанайская область
+232|karabalyk|kz/kos/karabalyk|Карабалык|Костанайская область
+233|karamendy|kz/kos/karamendy|Караменды|Костанайская область
+234|karasu|kz/kos/karasu|Карасу|Костанайская область
+235|kostanay|kz/kos/kostanay|Костанай|Костанайская область
+236|kushmurun|kz/kos/kushmurun|Кушмурун|Костанайская область
+237|lisakovsk|kz/kos/lisakovsk|Лисаковск|Костанайская область
+238|nadezhdinka|kz/kos/nadezhdinka|Надеждинка|Костанайская область
+239|oktyabrskoe|kz/kos/oktyabrskoe|Октябрьское|Костанайская область
+240|rudnyy|kz/kos/rudnyy|Рудный|Костанайская область
+241|sarykol|kz/kos/sarykol|Сарыколь|Костанайская область
+242|taranovskoe|kz/kos/taranovskoe|Тарановское|Костанайская область
+243|tobyl|kz/kos/tobyl|Тобыл|Костанайская область
+244|torgaj|kz/kos/torgaj|Торгай|Костанайская область
+245|ubaganskoe|kz/kos/ubaganskoe|Убаганское|Костанайская область
+246|uzunkol|kz/kos/uzunkol|Узунколь|Костанайская область
+247|zatobolsk|kz/kos/zatobolsk|Затобольск|Костанайская область
+248|zhitikara|kz/kos/zhitikara|Житикара|Костанайская область
+249|krg|kz/krg|Карагандинская область|
+250|abay-kar|kz/krg/abay-kar|Абай (Караг. обл.)|Карагандинская область
+251|agadyr|kz/krg/agadyr|Акадыр (Агадырь)|Карагандинская область
+252|aksu-ayuly|kz/krg/aksu-ayuly|Аксу-Аюлы|Карагандинская область
+253|aktas|kz/krg/aktas|Актас|Карагандинская область
+254|atasu|kz/krg/atasu|Атасу|Карагандинская область
+255|balhash|kz/krg/balhash|Балхаш|Карагандинская область
+256|botakara|kz/krg/botakara|Ботакара|Карагандинская область
+257|egindybulak|kz/krg/egindybulak|Егиндыбулак|Карагандинская область
+258|gabidena_mustafina|kz/krg/gabidena_mustafina|Габидена Мустафина|Карагандинская область
+259|karaganda|kz/krg/karaganda|Караганда|Карагандинская область
+260|karazhal|kz/krg/karazhal|Каражал|Карагандинская область
+261|karkaralinsk|kz/krg/karkaralinsk|Каркаралинск|Карагандинская область
+262|kievka|kz/krg/kievka|Киевка|Карагандинская область
+263|molodezhnoe_osakarovskij_r-n|kz/krg/molodezhnoe_osakarovskij_r-n|Молодежное (Осакар. р-н)|Карагандинская область
+264|osakarovka|kz/krg/osakarovka|Осакаровка|Карагандинская область
+265|priozyorsk|kz/krg/priozyorsk|Приозёрск|Карагандинская область
+266|saran|kz/krg/saran|Сарань|Карагандинская область
+267|saryshagan|kz/krg/saryshagan|Сарышаган|Карагандинская область
+268|satpaev|kz/krg/satpaev|Сатпаев|Карагандинская область
+269|shahan|kz/krg/shahan|Шахан|Карагандинская область
+270|shahtinsk|kz/krg/shahtinsk|Шахтинск|Карагандинская область
+271|shashubaj|kz/krg/shashubaj|Шашубай|Карагандинская область
+272|temirtau|kz/krg/temirtau|Темиртау|Карагандинская область
+273|topar|kz/krg/topar|Топар|Карагандинская область
+274|ulytau|kz/krg/ulytau|Улытау|Карагандинская область
+275|zhajrem|kz/krg/zhajrem|Жайрем|Карагандинская область
+276|zharyk|kz/krg/zharyk|Сакена Сейфуллина (Жарык)|Карагандинская область
+277|zhezdy|kz/krg/zhezdy|Жезды|Карагандинская область
+278|zhezkazgan|kz/krg/zhezkazgan|Жезказган|Карагандинская область
+279|kzo|kz/kzo|Кызылординская область|
+280|ajteke_bi|kz/kzo/ajteke_bi|Айтеке би|Кызылординская область
+281|aralsk|kz/kzo/aralsk|Аральск|Кызылординская область
+282|baykonyr|kz/kzo/baykonyr|Байконыр|Кызылординская область
+283|kazalinsk|kz/kzo/kazalinsk|Казалинск|Кызылординская область
+284|kyzylorda|kz/kzo/kyzylorda|Кызылорда|Кызылординская область
+285|saksaulskij|kz/kzo/saksaulskij|Саксаульский|Кызылординская область
+286|shieli|kz/kzo/shieli|Шиели|Кызылординская область
+287|terenozek|kz/kzo/terenozek|Теренозек|Кызылординская область
+288|zhalagash|kz/kzo/zhalagash|Жалагаш|Кызылординская область
+289|zhanakorgan|kz/kzo/zhanakorgan|Жанакорган|Кызылординская область
+290|zhosaly|kz/kzo/zhosaly|Жосалы|Кызылординская область
+291|mng|kz/mng|Мангистауская область|
+292|akshukur|kz/mng/akshukur|Акшукур|Мангистауская область
+293|aktau|kz/mng/aktau|Актау|Мангистауская область
+294|bejneu|kz/mng/bejneu|Бейнеу|Мангистауская область
+295|fort-shevchenko|kz/mng/fort-shevchenko|Форт-Шевченко|Мангистауская область
+296|kuryk|kz/mng/kuryk|Курык|Мангистауская область
+297|sayna-shapagatov|kz/mng/sayna-shapagatov|Саина Шапагатова|Мангистауская область
+298|shajyr|kz/mng/shajyr|Шайыр|Мангистауская область
+299|shetpe|kz/mng/shetpe|Шетпе|Мангистауская область
+300|zhanaozen|kz/mng/zhanaozen|Жанаозен|Мангистауская область
+301|zhetybaj|kz/mng/zhetybaj|Жетыбай|Мангистауская область
+302|pvd|kz/pvd|Павлодарская область|
+303|akku|kz/pvd/akku|Акку|Павлодарская область
+304|aksu|kz/pvd/aksu|Аксу|Павлодарская область
+305|aktog|kz/pvd/aktog|Актогай (Павл. обл.)|Павлодарская область
+306|bayanaul|kz/pvd/bayanaul|Баянаул|Павлодарская область
+307|chernoyarka|kz/pvd/chernoyarka|Черноярка|Павлодарская область
+308|ekibastuz|kz/pvd/ekibastuz|Экибастуз|Павлодарская область
+309|irtyshsk|kz/pvd/irtyshsk|Иртышск|Павлодарская область
+310|kashyr|kz/pvd/kashyr|Теренколь (Кешер)|Павлодарская область
+311|koktobe|kz/pvd/koktobe|Коктобе|Павлодарская область
+312|moiseevka|kz/pvd/moiseevka|Моисеевка|Павлодарская область
+313|pavlodar|kz/pvd/pavlodar|Павлодар|Павлодарская область
+314|sharbakty|kz/pvd/sharbakty|Шарбакты|Павлодарская область
+315|uspenka|kz/pvd/uspenka|Успенка|Павлодарская область
+316|zhelezinka|kz/pvd/zhelezinka|Железинка|Павлодарская область
+317|sko|kz/sko|Северо-Казахстанская область|
+318|arykbalyk|kz/sko/arykbalyk|Арыкбалык|Северо-Казахстанская область
+319|belogradovka|kz/sko/belogradovka|Белоградовка|Северо-Казахстанская область
+320|bishkul|kz/sko/bishkul|Бишкуль|Северо-Казахстанская область
+321|bulaevo|kz/sko/bulaevo|Булаево|Северо-Казахстанская область
+322|chkalovo|kz/sko/chkalovo|Чкалово|Северо-Казахстанская область
+323|kishkenekol|kz/sko/kishkenekol|Кишкенеколь|Северо-Казахстанская область
+324|mamlyutka|kz/sko/mamlyutka|Мамлютка|Северо-Казахстанская область
+325|novoishimskij|kz/sko/novoishimskij|Новоишимское|Северо-Казахстанская область
+326|petropavlovsk|kz/sko/petropavlovsk|Петропавловск|Северо-Казахстанская область
+327|presnovka|kz/sko/presnovka|Пресновка|Северо-Казахстанская область
+328|saumalkol|kz/sko/saumalkol|Саумалколь|Северо-Казахстанская область
+329|sergeevka|kz/sko/sergeevka|Сергеевка|Северо-Казахстанская область
+330|smirnovo|kz/sko/smirnovo|Смирново|Северо-Казахстанская область
+331|talshik|kz/sko/talshik|Талшик|Северо-Казахстанская область
+332|tayynsha|kz/sko/tayynsha|Тайынша|Северо-Казахстанская область
+333|timiryazevo|kz/sko/timiryazevo|Тимирязево|Северо-Казахстанская область
+334|yavlenka|kz/sko/yavlenka|Явленка|Северо-Казахстанская область
+335|uko|kz/uko|Туркестанская область|
+336|abaj_saryagashskij_r-n|kz/uko/abaj_saryagashskij_r-n|Абай (Келес. р-н)|Туркестанская область
+337|aksukent|kz/uko/aksukent|Аксукент|Туркестанская область
+338|arys|kz/uko/arys|Арысь|Туркестанская область
+339|asykata|kz/uko/asykata|Асыката|Туркестанская область
+340|atakent|kz/uko/atakent|Атакент|Туркестанская область
+341|kazygurt|kz/uko/kazygurt|Казыгурт|Туркестанская область
+342|kentau|kz/uko/kentau|Кентау|Туркестанская область
+343|lenger|kz/uko/lenger|Ленгер|Туркестанская область
+344|saryagash|kz/uko/saryagash|Сарыагаш|Туркестанская область
+345|shardara|kz/uko/shardara|Шардара|Туркестанская область
+346|shaulder|kz/uko/shaulder|Шаульдер|Туркестанская область
+347|shayan|kz/uko/shayan|Шаян|Туркестанская область
+348|sholakkorgan|kz/uko/sholakkorgan|Чулаккурган (Шолаккорган)|Туркестанская область
+349|shymkent|kz/uko/shymkent|Шымкент|Туркестанская область
+350|temirlanovka|kz/uko/temirlanovka|Темирлановка|Туркестанская область
+351|turara_ryskulova|kz/uko/turara_ryskulova|Турара Рыскулова|Туркестанская область
+352|turkestan|kz/uko/turkestan|Туркестан|Туркестанская область
+353|uko-karabulak|kz/uko/uko-karabulak|Карабулак (Турк. обл.)|Туркестанская область
+354|zhetysay|kz/uko/zhetysay|Жетысай|Туркестанская область
+355|vko|kz/vko|Восточно-Казахстанская область|
+356|aksuat|kz/vko/aksuat|Аксуат|Восточно-Казахстанская область
+357|aktogay|kz/vko/aktogay|Актогай (ВКО)|Восточно-Казахстанская область
+358|altay|kz/vko/altay|Алтай|Восточно-Казахстанская область
+359|asubulak|kz/vko/asubulak|Асу-Булак|Восточно-Казахстанская область
+360|auezov|kz/vko/auezov|Ауэзов|Восточно-Казахстанская область
+361|ayagoz|kz/vko/ayagoz|Аягоз|Восточно-Казахстанская область
+362|barshatas|kz/vko/barshatas|Баршатас|Восточно-Казахстанская область
+363|belousovka|kz/vko/belousovka|Белоусовка|Восточно-Казахстанская область
+364|bolshaya_vladimirovka|kz/vko/bolshaya_vladimirovka|Бескарагай (Большая Владимировка)|Восточно-Казахстанская область
+365|bolshenarymskoe|kz/vko/bolshenarymskoe|Улькен Нарын (Большенарымское)|Восточно-Казахстанская область
+366|borodulikha|kz/vko/borodulikha|Бородулиха|Восточно-Казахстанская область
+367|cheremshanka|kz/vko/cheremshanka|Черемшанка|Восточно-Казахстанская область
+368|georgievka|kz/vko/georgievka|Калбатау (Георгиевка)|Восточно-Казахстанская область
+369|glubokoe|kz/vko/glubokoe|Глубокое|Восточно-Казахстанская область
+370|jet-akshi|kz/vko/jet-akshi|Акши (Жетыс. обл.)|Восточно-Казахстанская область
+371|kalbatau|kz/vko/kalbatau|Калбатау|Восточно-Казахстанская область
+372|karaul|kz/vko/karaul|Караул|Восточно-Казахстанская область
+373|katon-karagaj|kz/vko/katon-karagaj|Катон-Карагай|Восточно-Казахстанская область
+374|kokpekty|kz/vko/kokpekty|Кокпекты|Восточно-Казахстанская область
+375|kurchatov|kz/vko/kurchatov|Курчатов|Восточно-Казахстанская область
+376|kurchum|kz/vko/kurchum|Курчум|Восточно-Казахстанская область
+377|makanchi|kz/vko/makanchi|Маканчи|Восточно-Казахстанская область
+378|molodezhnyj_ulanskij_r-n|kz/vko/molodezhnyj_ulanskij_r-n|Касым Кайсенов|Восточно-Казахстанская область
+379|novaya-buhtarma|kz/vko/novaya-buhtarma|Новая Бухтарма|Восточно-Казахстанская область
+380|novaya_shulba|kz/vko/novaya_shulba|Новая Шульба|Восточно-Казахстанская область
+381|ridder|kz/vko/ridder|Риддер|Восточно-Казахстанская область
+382|samarskoe|kz/vko/samarskoe|Самарское|Восточно-Казахстанская область
+383|semey|kz/vko/semey|Семей|Восточно-Казахстанская область
+384|serebryansk|kz/vko/serebryansk|Серебрянск|Восточно-Казахстанская область
+385|shar|kz/vko/shar|Шар|Восточно-Казахстанская область
+386|shemonaiha|kz/vko/shemonaiha|Шемонаиха|Восточно-Казахстанская область
+387|shulbinsk|kz/vko/shulbinsk|Шульбинск|Восточно-Казахстанская область
+388|tavricheskoe|kz/vko/tavricheskoe|Таврическое|Восточно-Казахстанская область
+389|urdzhar|kz/vko/urdzhar|Урджар|Восточно-Казахстанская область
+390|ust-kamenogorsk|kz/vko/ust-kamenogorsk|Усть-Каменогорск|Восточно-Казахстанская область
+391|vko-akzhar|kz/vko/vko-akzhar|Акжар|Восточно-Казахстанская область
+392|vko-pervomayskiy|kz/vko/vko-pervomayskiy|Первомайский|Восточно-Казахстанская область
+393|zaysan|kz/vko/zaysan|Зайсан|Восточно-Казахстанская область
+394|zhezkent|kz/vko/zhezkent|Жезкент|Восточно-Казахстанская область
+395|zko|kz/zko|Западно-Казахстанская область|
+396|aksay|kz/zko/aksay|Аксай|Западно-Казахстанская область
+397|akzhaik|kz/zko/akzhaik|Акжаик|Западно-Казахстанская область
+398|chapaev|kz/zko/chapaev|Чапаев|Западно-Казахстанская область
+399|chingirlau|kz/zko/chingirlau|Чингирлау|Западно-Казахстанская область
+400|darinskoe|kz/zko/darinskoe|Дарьинское|Западно-Казахстанская область
+401|fedorovka_terektinskij_r-n|kz/zko/fedorovka_terektinskij_r-n|Федоровка (Терек. р-н)|Западно-Казахстанская область
+402|karatobe|kz/zko/karatobe|Каратобе|Западно-Казахстанская область
+403|kaztalovka|kz/zko/kaztalovka|Казталовка|Западно-Казахстанская область
+404|peremetnoe|kz/zko/peremetnoe|Переметное|Западно-Казахстанская область
+405|sajkhin|kz/zko/sajkhin|Сайхин|Западно-Казахстанская область
+406|tajpak|kz/zko/tajpak|Тайпак|Западно-Казахстанская область
+407|taskala|kz/zko/taskala|Таскала|Западно-Казахстанская область
+408|trekino|kz/zko/trekino|Трекино|Западно-Казахстанская область
+409|uralsk|kz/zko/uralsk|Уральск|Западно-Казахстанская область
+410|yanvarcevo|kz/zko/yanvarcevo|Январцево|Западно-Казахстанская область
+411|zashagan|kz/zko/zashagan|Зачаганск|Западно-Казахстанская область
+412|zhalpaktal|kz/zko/zhalpaktal|Жалпактал|Западно-Казахстанская область
+413|zhangala|kz/zko/zhangala|Жангала|Западно-Казахстанская область
+414|zhanibek|kz/zko/zhanibek|Жанибек|Западно-Казахстанская область
+415|zhympity|kz/zko/zhympity|Жымпиты|Западно-Казахстанская область
+416|zmb|kz/zmb|Жамбылская область|
+417|akkol_talasskij_r-n|kz/zmb/akkol_talasskij_r-n|Акколь (Талас. р-н)|Жамбылская область
+418|asa|kz/zmb/asa|Аса|Жамбылская область
+419|baizak|kz/zmb/baizak|Байзак|Жамбылская область
+420|bauyrzhana_momyshuly|kz/zmb/bauyrzhana_momyshuly|Бауыржана Момышулы|Жамбылская область
+421|chiganak|kz/zmb/chiganak|Шыганак|Жамбылская область
+422|karatau|kz/zmb/karatau|Каратау|Жамбылская область
+423|korday|kz/zmb/korday|Кордай|Жамбылская область
+424|kulan|kz/zmb/kulan|Кулан|Жамбылская область
+425|merke|kz/zmb/merke|Мерке|Жамбылская область
+426|mojynkum|kz/zmb/mojynkum|Мойынкум|Жамбылская область
+427|otar|kz/zmb/otar|Отар|Жамбылская область
+428|sarykemer|kz/zmb/sarykemer|Сарыкемер|Жамбылская область
+429|saudakent|kz/zmb/saudakent|Саудакент|Жамбылская область
+430|shu|kz/zmb/shu|Шу|Жамбылская область
+431|taraz|kz/zmb/taraz|Тараз|Жамбылская область
+432|tole_bi|kz/zmb/tole_bi|Толе би|Жамбылская область
+433|zhanatas|kz/zmb/zhanatas|Жанатас|Жамбылская область

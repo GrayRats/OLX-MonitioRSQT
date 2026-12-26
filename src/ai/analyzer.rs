@@ -18,6 +18,8 @@ pub enum Outcome {
     Cached,
     /// The listing disappeared from the database.
     Gone,
+    /// The last attempt failed (why); nothing was stored.
+    Failed(String),
 }
 
 /// A finished job, for whoever wants to react (Telegram follow-ups, on-demand answers).
@@ -57,13 +59,19 @@ impl Engine {
         let Some(row) = self.store.listing_row(&job.domain, job.listing_id)? else { return Ok(Outcome::Gone) };
         let hash = content_hash(&row);
         let model = provider.model();
-        let forced = matches!(job.reason.as_str(), "manual" | "price_drop");
+        let forced = matches!(job.reason.as_str(), "manual" | "button" | "price_drop");
         if !forced && self.store.ai_cached(&job.domain, job.listing_id)?.is_some_and(|(h, m)| h == hash && m == model) {
             return Ok(Outcome::Cached);
         }
         let history = self.store.price_history_of(row.search_id, row.listing_id)?;
         let settings = AiSettings::load(&self.store);
-        let req = super::build_request_for(&settings, super::listing_payload(&row, &history));
+        let mut payload = super::with_search_context(super::listing_payload(&row, &history), super::search_context(&self.store, row.search_id));
+        payload["local_analysis"] = {
+            let (store, row) = (self.store.clone(), row.clone());
+            // thousands of comparisons: not on the async threads
+            tokio::task::spawn_blocking(move || crate::sml::similar(&store, &row).map(|r| crate::sml::for_ai(&row, &r))).await??
+        };
+        let req = super::build_request_for(&settings, payload);
         let started = Instant::now();
         let mut usage = super::setup::Usage { provider: settings.provider.clone(), model: model.clone(), kind: "analyze".into(), profile: super::setup::active_profile(&self.store), ..Default::default() };
         let done = match provider.complete(&req).await {
@@ -80,6 +88,18 @@ impl Engine {
                 }
             }
             Err(e) => Err(e),
+        };
+        let lang = crate::i18n::lang();
+        let done = match done {
+            Ok((a, c)) if settings.provider != "mcp" && super::wrong_language(&a.texts(), lang) => {
+                // once; if it does not help the first answer is still a valid one
+                let second = provider.complete(&super::insist_on_language(&req, lang)).await.ok();
+                match second.and_then(|c| Some((scoring::validate(&c.text, &model, &chrono::Utc::now().to_rfc3339()).ok()?, c))).filter(|(a, _)| !super::wrong_language(&a.texts(), lang)) {
+                    Some(better) => Ok(better),
+                    None => Ok((a, c)),
+                }
+            }
+            d => d,
         };
         usage.ms = started.elapsed().as_millis() as i64;
         usage.ok = done.is_ok();
@@ -168,7 +188,12 @@ impl Engine {
                     }
                     Err(e) => {
                         tracing::warn!("ai: job {} ({}:{}) failed: {e}", job.id, job.domain, job.listing_id);
-                        let _ = me.store.ai_fail(job.id, &e.to_string());
+                        // only when no further attempt follows: whoever asked must not wait for nothing
+                        if me.store.ai_fail(job.id, &e.to_string()).unwrap_or(false)
+                            && let Some(tx) = me.events.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        {
+                            let _ = tx.send(AiEvent { job: job.clone(), outcome: Outcome::Failed(e.to_string()) });
+                        }
                     }
                 }
                 (me.changed)();
@@ -200,12 +225,13 @@ mod tests {
         running: AtomicUsize,
         peak: AtomicUsize,
         fail_title: Option<&'static str>,
+        asked: Mutex<String>,
         answer: Mutex<String>,
         delay: Duration,
     }
     impl Mock {
         fn new(answer: &str) -> Arc<Self> {
-            Arc::new(Self { calls: 0.into(), running: 0.into(), peak: 0.into(), fail_title: None, answer: Mutex::new(answer.into()), delay: Duration::ZERO })
+            Arc::new(Self { calls: 0.into(), running: 0.into(), peak: 0.into(), asked: Mutex::default(), fail_title: None, answer: Mutex::new(answer.into()), delay: Duration::ZERO })
         }
     }
     #[async_trait]
@@ -215,6 +241,7 @@ mod tests {
         }
         async fn analyze(&self, req: &AnalysisRequest) -> Result<String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.asked.lock().unwrap() = req.user.clone();
             let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
@@ -257,6 +284,26 @@ mod tests {
         let a = row.ai.unwrap();
         assert_eq!((a.score, a.verdict.as_str(), a.model.as_str()), (84, "good", "mock-1"));
         assert_eq!((a.pros, a.risks), (vec!["a".to_string()], vec!["b".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn an_answer_in_another_language_is_asked_for_once_more() {
+        let st = store_with(&["Rower"]);
+        let english = r#"{"score": 84, "summary": "A fair price for a used bicycle in a good technical condition, worth a look", "pros": [], "risks": [], "hidden_costs": [], "cost_level": "low", "confidence": 0.9}"#;
+        let (e, p) = (engine(&st), Mock::new(english));
+        assert_eq!(e.process(&job(1, "new"), &p).await.unwrap(), Outcome::Analyzed(84), "still a valid answer");
+        assert_eq!(p.calls.load(Ordering::SeqCst), 2, "once more, not endlessly");
+        assert!(p.asked.lock().unwrap().ends_with("на русском языке."));
+    }
+
+    #[tokio::test]
+    async fn the_model_gets_what_the_program_found_out_itself() {
+        let st = store_with(&["iPhone 13 128GB", "Айфон 13 128 гб", "iPhone 13 128GB czarny", "iPhone 13 128gb", "iPhone 14 128GB"]);
+        let (e, p) = (engine(&st), Mock::new(GOOD));
+        e.process(&job(1, "new"), &p).await.unwrap();
+        let asked = p.asked.lock().unwrap().clone();
+        assert!(asked.contains("\"local_analysis\"") && asked.contains("\"median\": 10.0") && asked.contains("\"count\": 3"), "{asked}");
+        assert!(asked.contains("not_stated"), "unknown is marked as unknown");
     }
 
     #[tokio::test]
@@ -306,7 +353,7 @@ mod tests {
     async fn loop_respects_parallel_limit_retries_failures_and_never_double_analyses() {
         let st = store_with(&["a1", "a2", "a3", "a4", "boom5"]);
         AiSettings { enabled: true, provider: "openai".into(), endpoint: "http://x/v1".into(), model: "m".into(), max_parallel: 2, requests_per_minute: 600, ..Default::default() }.save(&st).unwrap();
-        let mock = Arc::new(Mock { calls: 0.into(), running: 0.into(), peak: 0.into(), fail_title: Some("boom5"), answer: Mutex::new(GOOD.into()), delay: Duration::from_millis(60) });
+        let mock = Arc::new(Mock { calls: 0.into(), running: 0.into(), peak: 0.into(), asked: Mutex::default(), fail_title: Some("boom5"), answer: Mutex::new(GOOD.into()), delay: Duration::from_millis(60) });
         let m2 = mock.clone();
         let changed = Arc::new(AtomicUsize::new(0));
         let c2 = changed.clone();

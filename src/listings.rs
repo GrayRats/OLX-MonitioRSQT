@@ -84,6 +84,8 @@ pub struct Row {
     pub seller: Option<String>,
     pub description: String,
     pub city: Option<String>,
+    /// District or street, when the ad states it.
+    pub address: Option<String>,
     pub created: Option<String>,
     pub first_seen: String,
     pub photo: Option<String>,
@@ -92,6 +94,8 @@ pub struct Row {
     pub favorite: bool,
     /// Workflow status, one of [`STATUSES`].
     pub status: String,
+    /// The ad's own parameters (rooms, area, floor, brand…) as `(name, value)`.
+    pub attrs: Vec<(String, String)>,
     pub ai: Option<Ai>,
 }
 
@@ -128,6 +132,8 @@ pub struct Details {
     pub photos: Vec<String>,
     pub history: Vec<(String, Option<f64>)>,
     pub description_text: String,
+    /// Earlier analyses, newest first.
+    pub ai_history: Vec<crate::ai::queue::PastAnalysis>,
 }
 
 /// Tiny WHERE builder: every user value is a bound parameter, never spliced into SQL.
@@ -171,7 +177,7 @@ const SELECT: &str = "SELECT l.domain, l.listing_id, l.search_id, l.title, l.url
     a.score, a.verdict, a.summary, a.pros, a.risks, a.hidden_costs, a.cost_level, a.confidence, a.analyzed_at, a.model,
     EXISTS(SELECT 1 FROM favorites fv WHERE fv.domain IS l.domain AND fv.listing_id = l.listing_id) AS fav,
     COALESCE((SELECT m.status FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id = l.listing_id), 'new') AS st,
-    a.meta
+    a.meta, l.attrs, l.address
   FROM listings l
   LEFT JOIN ai_analysis a ON a.domain IS l.domain AND a.listing_id = l.listing_id";
 
@@ -219,6 +225,8 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         history_points: r.get(18)?,
         favorite: r.get::<_, i64>(29)? != 0,
         status: r.get(30)?,
+        attrs: r.get::<_, Option<String>>(32)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        address: r.get(33)?,
         ai,
     })
 }
@@ -325,6 +333,17 @@ impl Store {
         Ok(c.query_row(&format!("{SELECT} WHERE l.domain IS ?1 AND l.listing_id = ?2 ORDER BY l.rowid DESC LIMIT 1"), rusqlite::params![domain, listing_id], map_row).optional()?)
     }
 
+    /// The newest listings of all searches, each once and without those the user deleted.
+    pub fn newest_listings(&self, limit: usize) -> Result<Vec<Row>> {
+        let c = self.c();
+        let mut st = c.prepare(&format!(
+            "{SELECT} WHERE l.rowid IN (SELECT MAX(x.rowid) FROM listings x GROUP BY x.domain, x.listing_id ORDER BY 1 DESC LIMIT ?1)
+             AND NOT EXISTS(SELECT 1 FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id=l.listing_id AND m.excluded=1)"
+        ))?;
+        let v = st.query_map([limit as i64], map_row)?.collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
     /// A listing as seen by the given searches only (a chat must not read other chats' data).
     pub fn listing_in_scope(&self, domain: &str, listing_id: i64, scope: &[i64]) -> Result<Option<Row>> {
         use rusqlite::OptionalExtension;
@@ -367,7 +386,10 @@ impl Store {
         if photos.is_empty() {
             photos.extend(row.photo.clone());
         }
-        Ok(Some(Details { row, photos, history, description_text }))
+        drop(st);
+        drop(c); // the store has one connection
+        let ai_history = self.ai_history(domain, listing_id, crate::ai::queue::HISTORY_LIMIT)?;
+        Ok(Some(Details { row, photos, history, description_text, ai_history }))
     }
 
     /// Toggle a favourite; returns the new state.

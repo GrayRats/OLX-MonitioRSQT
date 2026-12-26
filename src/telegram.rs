@@ -12,6 +12,9 @@ pub enum SendError {
     RateLimited(u64),
     #[error("Telegram: {0}")]
     Api(String),
+    /// Telegram did not accept this particular message (HTTP 400): another chat or message may still work.
+    #[error("Telegram: {0}")]
+    Rejected(String),
     #[error("{}", crate::i18n::trf("нет связи с Telegram: {0}", &[.0]))]
     Net(String),
 }
@@ -20,6 +23,24 @@ pub enum SendError {
 pub struct Telegram {
     http: Client,
     api: String,
+    /// First pause of the controlled retries.
+    pub retry_base: Duration,
+}
+
+/// A message that is in the chat now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sent {
+    pub message_id: i64,
+    /// Its text is a photo caption (shorter limit, another method to edit it).
+    pub has_photo: bool,
+}
+
+/// A pressed inline button and the message it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Callback {
+    pub id: String,
+    pub data: String,
+    pub message: Sent,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -35,8 +56,8 @@ pub struct Incoming {
     pub chat_id: i64,
     pub chat_title: String,
     pub text: String,
-    /// Inline-button press: `(callback_query id, data)`. `text` is empty then.
-    pub callback: Option<(String, String)>,
+    /// Inline-button press. `text` is empty then.
+    pub callback: Option<Callback>,
 }
 
 pub fn escape_html(s: &str) -> String {
@@ -52,20 +73,24 @@ impl Telegram {
     pub fn new(api_base: Option<String>) -> Result<Self> {
         Ok(Self {
             http: Client::builder().timeout(Duration::from_secs(45)).build()?,
+            retry_base: Duration::from_millis(if api_base.is_some() { 10 } else { 1500 }),
             api: api_base.unwrap_or_else(|| "https://api.telegram.org".into()),
         })
     }
 
-    async fn call(&self, token: &str, method: &str, body: Value) -> std::result::Result<Value, SendError> {
+    /// One request. The second value says after which pause it may be repeated without the risk of a duplicate.
+    async fn call_once(&self, token: &str, method: &str, body: &Value, attempt: u32) -> std::result::Result<Value, (SendError, Box<crate::diag::Failure>, Option<Duration>)> {
         let url = format!("{}/bot{}/{}", self.api, token, method);
         let shown = format!("{}/bot***/{}", self.api, method);
+        let pause = crate::retry::backoff(self.retry_base, attempt);
         let net = |e: reqwest::Error| {
             let kind = crate::diag::net_kind(&e);
+            // nothing reached Telegram: safe to repeat. After a time-out the message may well have been delivered.
+            let again = (e.is_connect() || !method.starts_with("send")).then_some(pause);
             let msg = crate::errors::net_message(e);
-            crate::diag::report(crate::diag::Failure::net(crate::diag::Category::Telegram, "Telegram", method, &shown, kind, &msg));
-            SendError::Net(msg)
+            (SendError::Net(msg.clone()), Box::new(crate::diag::Failure::net(crate::diag::Category::Telegram, "Telegram", method, &shown, kind, &msg)), again)
         };
-        let resp = self.http.post(url).json(&body).send().await.map_err(net)?;
+        let resp = self.http.post(url).json(body).send().await.map_err(net)?;
         let http_status = resp.status().as_u16();
         let raw = resp.text().await.map_err(net)?;
         let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
@@ -73,11 +98,38 @@ impl Telegram {
             return Ok(v["result"].clone());
         }
         let code = v["error_code"].as_u64().map(|c| c as u16).unwrap_or(http_status);
-        crate::diag::report(crate::diag::Failure::http(crate::diag::Category::Telegram, "Telegram", method, &shown, code, &raw));
-        if code == 429 {
-            return Err(SendError::RateLimited(v["parameters"]["retry_after"].as_u64().unwrap_or(5)));
+        let failure = Box::new(crate::diag::Failure::http(crate::diag::Category::Telegram, "Telegram", method, &shown, code, &raw));
+        let text = v["description"].as_str().unwrap_or("unknown error");
+        let shown_text = crate::errors::tg_description(text);
+        Err(match code {
+            429 => {
+                let s = v["parameters"]["retry_after"].as_u64().unwrap_or(5);
+                (SendError::RateLimited(s), failure, (s <= 60).then(|| Duration::from_secs(s) + pause))
+            }
+            500..=599 => (SendError::Api(shown_text), failure, Some(pause)),
+            400 if !text.to_lowercase().contains("chat not found") => (SendError::Rejected(shown_text), failure, None),
+            _ => (SendError::Api(shown_text), failure, None),
+        })
+    }
+
+    /// A request with controlled retries (growing pauses, at most [`crate::retry::ATTEMPTS`] attempts). Only the final failure is
+    /// reported to the diagnostics.
+    async fn call(&self, token: &str, method: &str, body: Value) -> std::result::Result<Value, SendError> {
+        let mut attempt = 1;
+        loop {
+            match self.call_once(token, method, &body, attempt).await {
+                Ok(v) => return Ok(v),
+                // long polling has its own loop
+                Err((_, _, Some(pause))) if attempt < crate::retry::ATTEMPTS && method != "getUpdates" => {
+                    tokio::time::sleep(pause).await;
+                    attempt += 1;
+                }
+                Err((e, failure, _)) => {
+                    crate::diag::report(*failure);
+                    return Err(e);
+                }
+            }
         }
-        Err(SendError::Api(crate::errors::tg_description(v["description"].as_str().unwrap_or("unknown error"))))
     }
 
     pub async fn get_me(&self, token: &str) -> Result<Me> {
@@ -85,53 +137,58 @@ impl Telegram {
         Ok(serde_json::from_value(v)?)
     }
 
-    /// Sends an HTML message; waits and retries once on 429.
+    /// Sends an HTML message.
     pub async fn send(&self, token: &str, chat_id: i64, html: &str) -> std::result::Result<(), SendError> {
-        self.send_with(token, chat_id, html, None).await
+        self.send_with(token, chat_id, html, None).await.map(|_| ())
     }
 
     /// Like [`send`](Self::send) with an optional inline keyboard (`reply_markup` JSON).
-    pub async fn send_with(&self, token: &str, chat_id: i64, html: &str, markup: Option<Value>) -> std::result::Result<(), SendError> {
-        let mut body = json!({"chat_id": chat_id, "text": html, "parse_mode": "HTML", "disable_web_page_preview": false});
+    pub async fn send_with(&self, token: &str, chat_id: i64, html: &str, markup: Option<Value>) -> std::result::Result<Sent, SendError> {
+        // the message says it all: a link preview would only repeat the title
+        let mut body = json!({"chat_id": chat_id, "text": html, "parse_mode": "HTML", "link_preview_options": {"is_disabled": true}});
         if let Some(m) = markup {
             body["reply_markup"] = m;
         }
-        match self.call(token, "sendMessage", body.clone()).await {
-            Err(SendError::RateLimited(s)) => {
-                tokio::time::sleep(Duration::from_secs(s.min(60) + 1)).await;
-                self.call(token, "sendMessage", body).await.map(|_| ())
-            }
-            r => r.map(|_| ()),
-        }
+        let v = self.call(token, "sendMessage", body).await?;
+        Ok(Sent { message_id: v["message_id"].as_i64().unwrap_or(0), has_photo: false })
     }
 
-    /// Attach up to two pictures **by URL** (nothing is downloaded here: Telegram fetches them itself).
-    /// One picture → `sendPhoto`, two → one album. Silent (no extra notification sound). If the album is
-    /// refused (typically one bad URL) each picture is tried on its own; `Ok` means at least one arrived,
-    /// so callers may treat an `Err` as "continue without images".
-    pub async fn send_photos(&self, token: &str, chat_id: i64, urls: &[String]) -> std::result::Result<(), SendError> {
-        let call = |method: &'static str, body: Value| async move {
-            match self.call(token, method, body.clone()).await {
-                Err(SendError::RateLimited(s)) => {
-                    tokio::time::sleep(Duration::from_secs(s.min(60) + 1)).await;
-                    self.call(token, method, body).await.map(|_| ())
-                }
-                r => r.map(|_| ()),
+    /// A listing with up to two pictures **by URL** (nothing is downloaded here: Telegram fetches them itself).
+    /// One picture carries the text as its caption; two go first as a silent album, because an album cannot have buttons.
+    /// A picture Telegram cannot fetch never costs the message: the next picture, then the plain text is sent instead.
+    pub async fn send_listing(&self, token: &str, chat_id: i64, text: &str, caption: &str, markup: &Value, photos: &[String]) -> std::result::Result<Sent, SendError> {
+        if let [a, b, ..] = photos {
+            let media = json!([{"type": "photo", "media": a}, {"type": "photo", "media": b}]);
+            match self.call(token, "sendMediaGroup", json!({"chat_id": chat_id, "media": media, "disable_notification": true})).await {
+                Ok(_) => return self.send_with(token, chat_id, text, Some(markup.clone())).await,
+                Err(e) => tracing::debug!("album refused, trying single pictures: {e}"),
             }
+        }
+        for p in photos.iter().take(2) {
+            match self.call(token, "sendPhoto", json!({"chat_id": chat_id, "photo": p, "caption": caption, "parse_mode": "HTML", "reply_markup": markup})).await {
+                Ok(v) => return Ok(Sent { message_id: v["message_id"].as_i64().unwrap_or(0), has_photo: true }),
+                // only a refused picture is worth another try; an unreachable or closed chat is not
+                Err(SendError::Rejected(e)) => tracing::debug!("picture refused: {e}"),
+                Err(e) => return Err(e),
+            }
+        }
+        self.send_with(token, chat_id, text, Some(markup.clone())).await
+    }
+
+    /// Replace the text (or caption) and the buttons of a sent message. "Nothing changed" is a success.
+    pub async fn edit(&self, token: &str, chat_id: i64, m: Sent, html: &str, markup: &Value) -> std::result::Result<(), SendError> {
+        let mut body = json!({"chat_id": chat_id, "message_id": m.message_id, "parse_mode": "HTML", "reply_markup": markup});
+        let method = if m.has_photo {
+            body["caption"] = json!(html);
+            "editMessageCaption"
+        } else {
+            body["text"] = json!(html);
+            body["link_preview_options"] = json!({"is_disabled": true});
+            "editMessageText"
         };
-        let single = |u: &String| json!({"chat_id": chat_id, "photo": u, "disable_notification": true});
-        match urls {
-            [] => Ok(()),
-            [one] => call("sendPhoto", single(one)).await,
-            [a, b, ..] => {
-                let media = json!([{"type": "photo", "media": a}, {"type": "photo", "media": b}]);
-                if call("sendMediaGroup", json!({"chat_id": chat_id, "media": media, "disable_notification": true})).await.is_ok() {
-                    return Ok(());
-                }
-                let first = call("sendPhoto", single(a)).await;
-                let second = call("sendPhoto", single(b)).await;
-                first.or(second)
-            }
+        match self.call(token, method, body).await {
+            Err(SendError::Rejected(e)) if e.contains("not modified") => Ok(()),
+            r => r.map(|_| ()),
         }
     }
 
@@ -171,7 +228,11 @@ impl Telegram {
                     chat_id: chat["id"].as_i64().unwrap_or(0),
                     chat_title: chat["title"].as_str().or(chat["username"].as_str()).or(chat["first_name"].as_str()).unwrap_or("").to_string(),
                     text: String::new(),
-                    callback: cb["id"].as_str().zip(cb["data"].as_str()).map(|(i, d)| (i.to_string(), d.to_string())),
+                    callback: cb["id"].as_str().zip(cb["data"].as_str()).map(|(i, d)| Callback {
+                        id: i.to_string(),
+                        data: d.to_string(),
+                        message: Sent { message_id: cb["message"]["message_id"].as_i64().unwrap_or(0), has_photo: cb["message"]["photo"].is_array() },
+                    }),
                 });
                 continue;
             }
@@ -260,14 +321,15 @@ mod tests {
     async fn callback_presses_and_messages_are_parsed() {
         let s = MockServer::start().await;
         let updates = json!({"ok": true, "result": [
-            {"update_id": 10, "callback_query": {"id": "cbq1", "data": "fav:olx.pl:5", "message": {"chat": {"id": -100123, "title": "Группа"}}}},
+            {"update_id": 10, "callback_query": {"id": "cbq1", "data": "fav:olx.pl:5", "message": {"message_id": 77, "photo": [{}], "chat": {"id": -100123, "title": "Группа"}}}},
             {"update_id": 11, "message": {"chat": {"id": 7, "first_name": "Ann"}, "text": "/top"}},
             {"update_id": 12, "message": {"chat": {"id": 7}, "photo": []}}
         ]});
         Mock::given(path("/bot1:T/getUpdates")).respond_with(ResponseTemplate::new(200).set_body_json(updates)).mount(&s).await;
         let u = Telegram::new(Some(s.uri())).unwrap().get_updates("1:T", 0, 0).await.unwrap();
         assert_eq!(u.len(), 3);
-        assert_eq!((u[0].chat_id, u[0].callback.clone()), (-100123, Some(("cbq1".into(), "fav:olx.pl:5".into()))));
+        let press = Callback { id: "cbq1".into(), data: "fav:olx.pl:5".into(), message: Sent { message_id: 77, has_photo: true } };
+        assert_eq!((u[0].chat_id, u[0].callback.clone()), (-100123, Some(press)));
         assert_eq!((u[1].chat_id, u[1].text.as_str(), u[1].callback.is_none()), (7, "/top", true));
         assert_eq!((u[2].chat_id, u[2].update_id), (0, 12), "non-text messages are returned with chat 0: skipped, but the offset still advances");
         let sent: Value = serde_json::from_slice(&s.received_requests().await.unwrap()[0].body).unwrap();
@@ -281,39 +343,77 @@ mod tests {
         s.received_requests().await.unwrap().iter().map(|r| r.url.path().rsplit('/').next().unwrap().to_string()).collect()
     }
 
-    #[tokio::test]
-    async fn photos_go_out_by_url_as_photo_or_album() {
-        let s = MockServer::start().await;
-        Mock::given(path_regex(r"/bot1:T/(sendPhoto|sendMediaGroup)")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {}}))).mount(&s).await;
-        let t = Telegram::new(Some(s.uri())).unwrap();
-        t.send_photos("1:T", 5, &[]).await.unwrap();
-        assert!(methods(&s).await.is_empty(), "no images: no request at all");
-        t.send_photos("1:T", 5, &urls(1)).await.unwrap();
-        t.send_photos("1:T", 5, &urls(3)).await.unwrap();
-        assert_eq!(methods(&s).await, ["sendPhoto", "sendMediaGroup"], "one → photo, several → one album of the first two");
-        let reqs = s.received_requests().await.unwrap();
-        let photo: Value = serde_json::from_slice(&reqs[0].body).unwrap();
-        assert_eq!((photo["photo"].clone(), photo["disable_notification"].clone()), (json!("https://img.example.com/1.jpg"), json!(true)), "a URL, not file contents");
-        let album: Value = serde_json::from_slice(&reqs[1].body).unwrap();
-        assert_eq!(album["media"].as_array().unwrap().len(), 2, "IMG 1 and IMG 2 only");
-        assert_eq!(album["media"][1]["media"], "https://img.example.com/2.jpg");
-        assert!(reqs[0].headers.get("content-type").unwrap().to_str().unwrap().starts_with("application/json"), "no multipart upload of image data");
+    async fn answer(s: &MockServer, method: &str, status: u16, body: Value, times: u64) {
+        Mock::given(path(format!("/bot1:T/{method}"))).respond_with(ResponseTemplate::new(status).set_body_json(body)).up_to_n_times(times).mount(s).await;
+    }
+    fn refused() -> Value {
+        json!({"ok": false, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"})
     }
 
     #[tokio::test]
-    async fn a_refused_album_falls_back_to_single_photos_and_total_failure_is_reported() {
+    async fn photos_go_out_by_url_as_photo_or_album() {
         let s = MockServer::start().await;
-        let bad = ResponseTemplate::new(400).set_body_json(json!({"ok": false, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"}));
-        Mock::given(path("/bot1:T/sendMediaGroup")).respond_with(bad.clone()).mount(&s).await;
-        Mock::given(path("/bot1:T/sendPhoto")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {}}))).up_to_n_times(1).mount(&s).await;
-        Mock::given(path("/bot1:T/sendPhoto")).respond_with(bad.clone()).mount(&s).await;
+        Mock::given(path_regex(r"/bot1:T/.*")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {"message_id": 8}}))).mount(&s).await;
         let t = Telegram::new(Some(s.uri())).unwrap();
-        t.send_photos("1:T", 5, &urls(2)).await.expect("one of the two pictures arrived");
+        let kb = json!({"inline_keyboard": []});
+        let send = |n| { let (t, kb) = (t.clone(), kb.clone()); async move { t.send_listing("1:T", 5, "long", "short", &kb, &urls(n)).await.unwrap() } };
+        assert_eq!(send(0).await, Sent { message_id: 8, has_photo: false });
+        assert_eq!(send(1).await, Sent { message_id: 8, has_photo: true });
+        assert!(!send(3).await.has_photo, "the text after an album is a message of its own");
+        assert_eq!(methods(&s).await, ["sendMessage", "sendPhoto", "sendMediaGroup", "sendMessage"]);
+        let reqs = s.received_requests().await.unwrap();
+        let photo: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!((photo["photo"].clone(), photo["caption"].clone()), (json!("https://img.example.com/1.jpg"), json!("short")), "a URL, not file contents");
+        let album: Value = serde_json::from_slice(&reqs[2].body).unwrap();
+        assert_eq!(album["media"].as_array().unwrap().len(), 2);
+        assert_eq!((album["media"][1]["media"].clone(), album["disable_notification"].clone()), (json!("https://img.example.com/2.jpg"), json!(true)));
+        assert!(reqs[1].headers.get("content-type").unwrap().to_str().unwrap().starts_with("application/json"), "no multipart upload of image data");
+    }
+
+    #[tokio::test]
+    async fn refused_pictures_fall_back_to_the_next_one_and_then_to_text() {
+        let s = MockServer::start().await;
+        answer(&s, "sendMediaGroup", 400, refused(), 9).await;
+        answer(&s, "sendPhoto", 400, refused(), 1).await;
+        answer(&s, "sendPhoto", 200, json!({"ok": true, "result": {"message_id": 4}}), 1).await;
+        let t = Telegram::new(Some(s.uri())).unwrap();
+        assert!(t.send_listing("1:T", 5, "l", "s", &json!({}), &urls(2)).await.unwrap().has_photo, "the second picture arrived");
         assert_eq!(methods(&s).await, ["sendMediaGroup", "sendPhoto", "sendPhoto"]);
-        // nothing works at all → an error the caller can ignore
-        let s2 = MockServer::start().await;
-        Mock::given(path_regex(r"/bot1:T/.*")).respond_with(bad).mount(&s2).await;
-        assert!(Telegram::new(Some(s2.uri())).unwrap().send_photos("1:T", 5, &urls(2)).await.is_err());
+        // a blocked chat is not asked again and again
+        let s = MockServer::start().await;
+        Mock::given(path_regex(r"/bot1:T/.*")).respond_with(ResponseTemplate::new(403).set_body_json(json!({"ok": false, "error_code": 403, "description": "Forbidden: bot was blocked by the user"}))).mount(&s).await;
+        assert!(Telegram::new(Some(s.uri())).unwrap().send_listing("1:T", 5, "l", "s", &json!({}), &urls(1)).await.is_err());
+        assert_eq!(methods(&s).await, ["sendPhoto"]);
+    }
+
+    #[tokio::test]
+    async fn server_errors_and_short_limits_are_retried_a_bounded_number_of_times() {
+        let s = MockServer::start().await;
+        answer(&s, "sendMessage", 502, json!({"ok": false, "error_code": 502, "description": "Bad Gateway"}), 1).await;
+        answer(&s, "sendMessage", 429, json!({"ok": false, "error_code": 429, "description": "Too Many Requests", "parameters": {"retry_after": 0}}), 1).await;
+        answer(&s, "sendMessage", 200, json!({"ok": true, "result": {"message_id": 4}}), 1).await;
+        let t = Telegram::new(Some(s.uri())).unwrap();
+        t.send("1:T", 5, "hi").await.unwrap();
+        assert_eq!(methods(&s).await.len(), 3);
+        let s = MockServer::start().await;
+        answer(&s, "sendMessage", 502, json!({"ok": false, "error_code": 502, "description": "Bad Gateway"}), 99).await;
+        assert!(Telegram::new(Some(s.uri())).unwrap().send("1:T", 5, "hi").await.is_err());
+        assert_eq!(methods(&s).await.len(), crate::retry::ATTEMPTS as usize, "then it gives up");
+        // a long pause is left to the caller
+        let s = MockServer::start().await;
+        answer(&s, "sendMessage", 429, json!({"ok": false, "error_code": 429, "description": "Too Many Requests", "parameters": {"retry_after": 600}}), 99).await;
+        assert!(matches!(Telegram::new(Some(s.uri())).unwrap().send("1:T", 5, "hi").await, Err(SendError::RateLimited(600))));
+        assert_eq!(methods(&s).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_changes_nothing_is_fine() {
+        let s = MockServer::start().await;
+        answer(&s, "editMessageText", 400, json!({"ok": false, "error_code": 400, "description": "Bad Request: message is not modified: specified new message content and reply markup are exactly the same"}), 9).await;
+        answer(&s, "editMessageCaption", 400, json!({"ok": false, "error_code": 400, "description": "Bad Request: message to edit not found"}), 9).await;
+        let t = Telegram::new(Some(s.uri())).unwrap();
+        t.edit("1:T", 5, Sent { message_id: 1, has_photo: false }, "x", &json!({})).await.unwrap();
+        assert!(matches!(t.edit("1:T", 5, Sent { message_id: 1, has_photo: true }, "x", &json!({})).await, Err(SendError::Rejected(_))));
     }
 
     #[tokio::test]

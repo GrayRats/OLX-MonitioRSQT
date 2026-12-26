@@ -1,0 +1,15 @@
+# Kaspi Shop (product catalogue). A different search source than OLX: own categories, filters and logic.
+domain = "kaspi.kz"
+kind = "kaspi_shop"
+country = "kz"
+language = "ru"
+currency = "KZT"
+site = "https://kaspi.kz"
+api_search = "{SITE}/yml/product-view/pl/filters"
+api_meta = "{SITE}/yml/product-view/pl/results"
+api_cities = "{SITE}/shop/"
+
+[filters]
+price = "client"
+category = "server"
+exclude_words = "client"

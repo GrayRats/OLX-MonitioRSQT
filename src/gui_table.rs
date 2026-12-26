@@ -364,6 +364,7 @@ pub fn card_json(d: &crate::listings::Details, images: &crate::images::ImageSett
     v["row"]["photo"] = serde_json::Value::Null;
     v["images"] = serde_json::json!(urls);
     v["images_enabled"] = serde_json::json!(enabled);
+    v["address"] = serde_json::json!(d.row.address);
     v.to_string()
 }
 
@@ -403,6 +404,7 @@ mod tests {
             photos: vec!["file:///etc/passwd".into(), "https://a.example.com/1.jpg".into(), "https://a.example.com/2.jpg".into(), "https://a.example.com/3.jpg".into()],
             history: vec![],
             description_text: String::new(),
+            ai_history: vec![],
         };
         let on: serde_json::Value = serde_json::from_str(&card_json(&d, &crate::images::ImageSettings { card: true, telegram: false })).unwrap();
         assert_eq!(on["images_enabled"], true);
