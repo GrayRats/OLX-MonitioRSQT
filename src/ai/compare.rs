@@ -178,7 +178,16 @@ async fn ask(store: &Store, keys: &[String]) -> Result<Comparison> {
     let lang = crate::i18n::lang();
     let req = build_request_with(&full, &ctx, lang)?;
     let provider = super::provider::build(&settings)?;
-    let text = provider.analyze(&req).await?;
+    let mut text = provider.analyze(&req).await?;
+    if settings.provider != "mcp" && super::wrong_language(&text, lang) {
+        // once more; a second miss is still a usable report
+        if let Ok(t) = provider.analyze(&super::insist_on_language(&req, lang)).await
+            && !super::wrong_language(&t, lang)
+            && !t.trim().is_empty()
+        {
+            text = t;
+        }
+    }
     let text = text.trim();
     if text.is_empty() {
         bail!("{}", crate::i18n::tr("AI вернул пустой ответ"));

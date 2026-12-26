@@ -1585,6 +1585,46 @@ mod tests {
         assert!(e.core.similar("olx.pl:404").await.is_err());
     }
 
+    /// Real adverts and a real model, the whole way: search → ad pages → scores → comparison → the saved report.
+    /// `OLX_TEST_AI_URL=http://[::1]:8090/v1 OLX_TEST_AI_MODEL=… cargo test --lib live_search_to_comparison -- --ignored --nocapture`
+    /// (`OLX_TEST_AI_NOTHINK=1` switches the thinking off).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "contacts obyavleniya.kaspi.kz and a model"]
+    async fn live_search_to_comparison() {
+        let (Ok(url), Ok(model)) = (std::env::var("OLX_TEST_AI_URL"), std::env::var("OLX_TEST_AI_MODEL")) else {
+            eprintln!("OLX_TEST_AI_URL / OLX_TEST_AI_MODEL not set: skipped");
+            return;
+        };
+        let core = Core::new(Store::memory().unwrap(), OlxClient::new(None, None).unwrap(), Telegram::new(Some("http://127.0.0.1:1".into())).unwrap());
+        let ai = crate::ai::AiSettings { enabled: true, provider: "openai".into(), endpoint: url, model, timeout_s: 300, disable_thinking: std::env::var("OLX_TEST_AI_NOTHINK").is_ok(), ..Default::default() };
+        ai.save(&core.store).unwrap();
+        const D: &str = "obyavleniya.kaspi.kz";
+        let laptops = core.categories(D, false).await.unwrap().into_iter().find(|c| c.path.ends_with("/noutbuki")).unwrap();
+        let input = json!({"domain": D, "query": "macbook air", "max_price": 500000, "city": "Алматы", "filters": {"categories": [{"id": laptops.id, "name": laptops.name}]}});
+        let id = core.save_search(serde_json::from_value(input).unwrap()).await.unwrap();
+        core.run_search(id).await.unwrap();
+        let rows: Vec<_> = core.store.newest_listings(100).unwrap().into_iter().filter(|r| r.title.to_lowercase().contains("air") && r.price.is_some()).take(3).collect();
+        eprintln!("{} listings stored, {} taken", core.store.search(id).unwrap().unwrap().total_listings, rows.len());
+        assert!(rows.len() >= 2);
+        let provider = crate::ai::provider::build(&ai).unwrap();
+        for r in &rows {
+            let similar = core.similar(&r.key()).await.unwrap();
+            let job = crate::ai::queue::Job { id: 0, domain: r.domain.clone(), listing_id: r.listing_id, status: "running".into(), reason: "manual".into(), attempts: 1, error: None, title: None, notify_target: None };
+            let started = std::time::Instant::now();
+            let outcome = core.ai.process(&job, provider.as_ref()).await;
+            let row = core.store.listing_row(&r.domain, r.listing_id).unwrap().unwrap();
+            eprintln!("\n=== {} | {:?} {:?} | {:?} | {:.1} s\nmarket {}\nsimilar {}", row.title, row.price, row.state, outcome, started.elapsed().as_secs_f32(), similar["market"], similar["items"].as_array().unwrap().iter().take(4).map(|i| format!("{} {} {}", i["score"], i["kind"], i["title"])).collect::<Vec<_>>().join(" ; "));
+            outcome.unwrap();
+            eprintln!("{}", Note::from_row(&row, &[]).html(&NotifySettings::default(), &[], true, MAX_TEXT));
+        }
+        let keys: Vec<String> = rows.iter().map(|r| r.key()).collect();
+        let started = std::time::Instant::now();
+        let new = crate::ai::compare::compare_or_saved(&core.store, &keys, false).await.unwrap();
+        eprintln!("\n=== comparison, {:.1} s\n{}", started.elapsed().as_secs_f32(), new.report.result);
+        let again = crate::ai::compare::compare_or_saved(&core.store, &keys, false).await.unwrap();
+        assert!(!new.saved && again.saved && again.report.result == new.report.result);
+    }
+
     #[tokio::test]
     async fn one_picture_carries_the_whole_message_as_its_caption() {
         let e = env().await;

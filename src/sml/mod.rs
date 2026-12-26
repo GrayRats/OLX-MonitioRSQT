@@ -80,7 +80,25 @@ fn latin_twin(c: char) -> char {
     }
 }
 
+/// Words of a text in one spelling; "7 kg", "7kg" and "7 кг" are the same word.
 fn tokens(text: &str) -> Vec<String> {
+    let unit = |u: &str| MEASURES.iter().find(|(x, _)| *x == u).map(|(_, y)| *y);
+    let number = |w: &str| w.chars().all(|c| c.is_ascii_digit());
+    let mut out: Vec<String> = vec![];
+    for w in plain_tokens(text) {
+        let tail = w.trim_start_matches(|c: char| c.is_ascii_digit());
+        if let (Some(u), Some(last)) = (unit(&w), out.last_mut().filter(|l| number(l))) {
+            last.push_str(u);
+        } else if let Some(u) = unit(tail).filter(|_| tail.len() < w.len()) {
+            out.push(format!("{}{u}", &w[..w.len() - tail.len()]));
+        } else {
+            out.push(w);
+        }
+    }
+    out
+}
+
+fn plain_tokens(text: &str) -> Vec<String> {
     text.to_lowercase()
         .replace('ё', "\u{435}")
         .split(|c: char| !c.is_alphanumeric())
@@ -107,6 +125,8 @@ struct Features {
     numbered: BTreeSet<String>,
     variants: BTreeSet<String>,
     specs: BTreeMap<&'static str, BTreeSet<u64>>,
+    /// The word after the maker: "clio" in "Renault Clio".
+    series: Option<String>,
     accessory: bool,
     attrs: BTreeMap<String, String>,
 }
@@ -157,6 +177,9 @@ fn features(r: &Row) -> Features {
                     }
                 }
             }
+        }
+        if f.series.is_none() && !digits && prev.is_some_and(|p| BRANDS.contains(&p)) && w.chars().count() > 2 && !STOP.contains(&w.as_str()) && !VARIANTS.contains(&w.as_str()) {
+            f.series = Some(w.clone());
         }
         f.accessory |= ACCESSORY.contains(&w.as_str());
         prev = Some(w);
@@ -269,6 +292,17 @@ fn compare_features(a: &Row, fa: &Features, b: &Row, fb: &Features) -> Match {
             differences.push(trf("марка: {0} — {1}", &[x, y]));
         }
     }
+    // the maker is the same, the word after it is not, and neither ad mentions the other's word
+    if let (Some(x), Some(y)) = (&fa.series, &fb.series)
+        && x != y
+        && fa.brand == fb.brand
+        && x.is_ascii() == y.is_ascii()
+        && !fa.words.contains(y)
+        && !fb.words.contains(x)
+    {
+        cap = cap.min(if fa.brand.as_deref().is_some_and(|b| CARS.contains(&b)) { 45.0 } else { 60.0 });
+        differences.push(trf("модель: {0} — {1}", &[x, y]));
+    }
     let ids = |f: &Features| f.codes.union(&f.numbered).cloned().collect::<BTreeSet<_>>();
     let (ia, ib) = (ids(fa), ids(fb));
     let common: Vec<&String> = ia.intersection(&ib).collect();
@@ -292,7 +326,7 @@ fn compare_features(a: &Row, fa: &Features, b: &Row, fb: &Features) -> Match {
     }
     if fa.accessory != fb.accessory {
         cap = cap.min(25.0);
-        differences.push(tr("одно из объявлений — аксессуар или запчасть"));
+        differences.push(tr("одно из объявлений не о самом товаре (аксессуар, запчасть или покупка)"));
     }
     let mut agreed = 0;
     for (k, x) in &fa.specs {
@@ -342,7 +376,9 @@ fn compare_features(a: &Row, fa: &Features, b: &Row, fb: &Features) -> Match {
     let clash = !differences.is_empty();
     let same_city = !matches!((&a.city, &b.city), (Some(x), Some(y)) if x != y);
     let same_photo = a.photo.is_some() && a.photo == b.photo;
-    let same_text = title >= 0.85 && long_text && text >= 0.85 && same_city;
+    // a short text is proof only when everything else is identical too
+    let identical = title >= 1.0 && !fa.text.is_empty() && fa.text == fb.text && a.price.is_some() && a.price == b.price && a.city.is_some() && a.city == b.city;
+    let same_text = identical || (title >= 0.85 && long_text && text >= 0.85 && same_city);
     let kind = if !clash && price_ratio.is_none_or(|r| r <= 1.25) && (same_text || (same_photo && title >= 0.5)) {
         reasons.insert(0, if same_photo { tr("то же фото") } else { tr("совпадает текст объявления") });
         Kind::SameItem
@@ -427,7 +463,7 @@ pub fn for_ai(row: &Row, report: &Report) -> serde_json::Value {
 /// Explains `local_analysis` and `pairwise` to the model.
 pub const HINT: &str = "local_analysis (and pairwise, when listings are compared) was computed by the program from the collected listings, it is not the seller's text. \
 market is the price statistics of matching listings in the same currency (percent: this price against the median); it is a small sample, so call it an estimate. \
-If market is null there is no price reference: say so instead of guessing. Items in not_stated are unknown, not negative: do not treat them as defects, suggest asking the seller. \
+If market is null there is no price reference: say so instead of guessing. Photos are never passed to you: do not mention missing photos. Items in not_stated are unknown, not negative: do not treat them as defects, suggest asking the seller. \
 Differences listed in pairwise mean the listings are not the same product: take them into account before comparing prices.";
 
 #[cfg(test)]
@@ -466,6 +502,7 @@ mod tests {
             ("iPhone 13 128GB", "Чехол iPhone 13"),
             ("Samsung A52", "Xiaomi A52"),
             ("Монитор Thunderobot KU27F144M", "Монитор Thunderobot KU32F165M"),
+            ("MacBook Air M1", "Куплю нерабочие MacBook Air M1"),
         ] {
             let k = kind(a, b);
             assert_ne!(k.0, Kind::SameModel, "{a} / {b}: {k:?}");
@@ -475,6 +512,20 @@ mod tests {
         assert_eq!(kind("iPhone 13", "iPhone 14").0, Kind::Different);
         let m = compare(&ad(1, "iPhone 13 128GB", 1.0), &ad(2, "iPhone 13 256GB", 1.0));
         assert!(m.differences.iter().any(|d| d.contains("128") && d.contains("256")), "{m:?}");
+    }
+
+    #[test]
+    fn makers_units_and_short_duplicates() {
+        assert_eq!(kind("Renault Clio 2009 diesel", "Renault Megane 2009 diesel").0, Kind::Different);
+        assert_eq!(kind("Рено Clio 2009", "Renault Clio 2009 diesel").0, Kind::Similar);
+        assert_ne!(kind("Ноутбук Lenovo ThinkPad", "Lenovo ноутбук ThinkPad").0, Kind::Different);
+        for (a, b) in [("Pralka Whirlpool 7kg 1200 obr", "Pralka Whirlpool 7 kg 1200obr/min"), ("Стиральная машина 7 кг", "Стиральная машина 7kg")] {
+            assert_eq!(kind(a, b).0, Kind::Similar, "{a} / {b}");
+        }
+        assert_eq!(kind("iPhone 13 в идеале", "iPhone 13").0, Kind::SameModel);
+        let a = Row { description: "есть коробка".into(), city: Some("Алматы".into()), ..ad(1, "PlayStation 5 disc + 2 pads", 200.0) };
+        assert_eq!(compare(&a, &Row { listing_id: 2, ..a.clone() }).kind, Kind::SameItem);
+        assert_ne!(compare(&a, &Row { listing_id: 2, price: Some(190.0), ..a.clone() }).kind, Kind::SameItem);
     }
 
     #[test]

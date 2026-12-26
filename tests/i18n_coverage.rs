@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 const NOT_INTERFACE: &[&str] = &[
     "Данные объявления (JSON)", "Объявления для сравнения (JSON)", "Тестовое объявление", "Продаю горный", "Алматы",
+    "Напиши весь ответ", "Напиши всю відповідь",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

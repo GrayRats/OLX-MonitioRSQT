@@ -89,6 +89,18 @@ impl Engine {
             }
             Err(e) => Err(e),
         };
+        let lang = crate::i18n::lang();
+        let done = match done {
+            Ok((a, c)) if settings.provider != "mcp" && super::wrong_language(&a.texts(), lang) => {
+                // once; if it does not help the first answer is still a valid one
+                let second = provider.complete(&super::insist_on_language(&req, lang)).await.ok();
+                match second.and_then(|c| Some((scoring::validate(&c.text, &model, &chrono::Utc::now().to_rfc3339()).ok()?, c))).filter(|(a, _)| !super::wrong_language(&a.texts(), lang)) {
+                    Some(better) => Ok(better),
+                    None => Ok((a, c)),
+                }
+            }
+            d => d,
+        };
         usage.ms = started.elapsed().as_millis() as i64;
         usage.ok = done.is_ok();
         let _ = self.store.ai_usage_add(&usage);
@@ -272,6 +284,16 @@ mod tests {
         let a = row.ai.unwrap();
         assert_eq!((a.score, a.verdict.as_str(), a.model.as_str()), (84, "good", "mock-1"));
         assert_eq!((a.pros, a.risks), (vec!["a".to_string()], vec!["b".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn an_answer_in_another_language_is_asked_for_once_more() {
+        let st = store_with(&["Rower"]);
+        let english = r#"{"score": 84, "summary": "A fair price for a used bicycle in a good technical condition, worth a look", "pros": [], "risks": [], "hidden_costs": [], "cost_level": "low", "confidence": 0.9}"#;
+        let (e, p) = (engine(&st), Mock::new(english));
+        assert_eq!(e.process(&job(1, "new"), &p).await.unwrap(), Outcome::Analyzed(84), "still a valid answer");
+        assert_eq!(p.calls.load(Ordering::SeqCst), 2, "once more, not endlessly");
+        assert!(p.asked.lock().unwrap().ends_with("на русском языке."));
     }
 
     #[tokio::test]
