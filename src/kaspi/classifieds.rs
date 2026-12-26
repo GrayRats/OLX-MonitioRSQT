@@ -54,7 +54,7 @@ pub fn parse_adverts(state: &Value, base: &str, category: Option<&str>) -> Vec<L
                     let title = x["title"].as_str()?.to_string();
                     let alias = x["alias"].as_str().filter(|s| !s.is_empty());
                     let price = x["price"].as_str().and_then(parse_price);
-                    let attrs = advert_attrs(x, category);
+                    let attrs = advert_attrs(category);
                     let photo = x["photoUrl"].as_str().filter(|u| u.starts_with("https://")).map(str::to_string);
                     Some(Listing {
                         id,
@@ -86,7 +86,7 @@ pub fn parse_adverts(state: &Value, base: &str, category: Option<&str>) -> Vec<L
 
 /// What the list page tells about an advert beyond its fields. Only the category says something about the item: the region
 /// is the listing's city, and the seller, the number of photos and the date it was bumped are not parameters of the item.
-fn advert_attrs(x: &Value, category: Option<&str>) -> Vec<(String, String)> {
+fn advert_attrs(category: Option<&str>) -> Vec<(String, String)> {
     let mut a: Vec<(String, String)> = vec![];
     let mut put = |k: &str, v: Option<String>| {
         if let Some(v) = v.filter(|v| !v.trim().is_empty()) {
