@@ -18,6 +18,8 @@ pub enum Outcome {
     Cached,
     /// The listing disappeared from the database.
     Gone,
+    /// The last attempt failed (why); nothing was stored.
+    Failed(String),
 }
 
 /// A finished job, for whoever wants to react (Telegram follow-ups, on-demand answers).
@@ -57,7 +59,7 @@ impl Engine {
         let Some(row) = self.store.listing_row(&job.domain, job.listing_id)? else { return Ok(Outcome::Gone) };
         let hash = content_hash(&row);
         let model = provider.model();
-        let forced = matches!(job.reason.as_str(), "manual" | "price_drop");
+        let forced = matches!(job.reason.as_str(), "manual" | "button" | "price_drop");
         if !forced && self.store.ai_cached(&job.domain, job.listing_id)?.is_some_and(|(h, m)| h == hash && m == model) {
             return Ok(Outcome::Cached);
         }
@@ -168,7 +170,12 @@ impl Engine {
                     }
                     Err(e) => {
                         tracing::warn!("ai: job {} ({}:{}) failed: {e}", job.id, job.domain, job.listing_id);
-                        let _ = me.store.ai_fail(job.id, &e.to_string());
+                        // only when no further attempt follows: whoever asked must not wait for nothing
+                        if me.store.ai_fail(job.id, &e.to_string()).unwrap_or(false)
+                            && let Some(tx) = me.events.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        {
+                            let _ = tx.send(AiEvent { job: job.clone(), outcome: Outcome::Failed(e.to_string()) });
+                        }
                     }
                 }
                 (me.changed)();

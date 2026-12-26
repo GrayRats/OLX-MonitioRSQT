@@ -42,6 +42,15 @@ impl Verdict {
             Verdict::HighRisk => "Высокий риск",
         })
     }
+    /// The verdict in one word for short messages: a mark and «положительная / нейтральная / отрицательная».
+    pub fn tone(self) -> (&'static str, String) {
+        let (mark, text) = match self {
+            Verdict::VeryGood | Verdict::Good | Verdict::Interesting => ("🟢", "положительная"),
+            Verdict::Neutral => ("🟡", "нейтральная"),
+            Verdict::Doubtful | Verdict::HighRisk => ("🔴", "отрицательная"),
+        };
+        (mark, crate::i18n::tr(text))
+    }
     /// Inclusive score range of a verdict key (used by the quick filter).
     pub fn range_of(key: &str) -> Option<(i64, i64)> {
         Some(match key {

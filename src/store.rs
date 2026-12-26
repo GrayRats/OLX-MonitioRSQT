@@ -580,6 +580,30 @@ impl Store {
         Ok(())
     }
 
+    // ---- sent notifications ----
+    pub fn tg_message_save(&self, bot_id: i64, chat_id: i64, m: crate::telegram::Sent, domain: &str, listing_id: i64, headline: &str) -> Result<()> {
+        if m.message_id == 0 {
+            return Ok(()); // Telegram did not say which message it is: it cannot be edited later
+        }
+        let c = self.c();
+        c.execute(
+            "INSERT OR REPLACE INTO tg_messages(bot_id,chat_id,message_id,domain,listing_id,has_photo,headline,sent_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![bot_id, chat_id, m.message_id, domain, listing_id, m.has_photo, headline, now()],
+        )?;
+        // nobody scrolls back that far, and the table must not grow forever
+        c.execute("DELETE FROM tg_messages WHERE sent_at < ?1", [(chrono::Utc::now() - chrono::Duration::days(60)).to_rfc3339()])?;
+        Ok(())
+    }
+    /// `(bot, chat, message, headline)` of every remembered message about a listing.
+    pub fn tg_messages_of(&self, domain: &str, listing_id: i64) -> Result<Vec<(i64, i64, crate::telegram::Sent, String)>> {
+        let c = self.c();
+        let mut s = c.prepare("SELECT bot_id,chat_id,message_id,has_photo,headline FROM tg_messages WHERE domain=?1 AND listing_id=?2 ORDER BY sent_at DESC, message_id DESC LIMIT 20")?;
+        let v = s
+            .query_map(params![domain, listing_id], |r| Ok((r.get(0)?, r.get(1)?, crate::telegram::Sent { message_id: r.get(2)?, has_photo: r.get(3)? }, r.get(4)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
     pub fn recent_listings(&self, search_id: i64, n: i64) -> Result<Vec<RecentListing>> {
         let c = self.c();
         let mut s = c.prepare("SELECT listing_id,title,price,currency,url FROM listings WHERE search_id=?1 ORDER BY first_seen DESC, listing_id DESC LIMIT ?2")?;

@@ -84,8 +84,8 @@ impl Store {
         Ok(())
     }
 
-    /// Record a failure: back to the queue with a delay, or `failed` once attempts are exhausted.
-    pub fn ai_fail(&self, job_id: i64, error: &str) -> Result<()> {
+    /// Record a failure: back to the queue with a delay, or `failed` once attempts are exhausted (then `true`).
+    pub fn ai_fail(&self, job_id: i64, error: &str) -> Result<bool> {
         let max_attempts = i64::from(super::AiSettings::load(self).retries); // read before locking: the store has one connection
         let c = self.c();
         let attempts: i64 = c.query_row("SELECT attempts FROM ai_queue WHERE id=?1", [job_id], |r| r.get(0))?;
@@ -96,7 +96,7 @@ impl Store {
             let nb = (chrono::Utc::now() + chrono::Duration::seconds(backoff_secs(attempts))).to_rfc3339();
             c.execute("UPDATE ai_queue SET status='queued', error=?2, not_before=?3 WHERE id=?1", params![job_id, error, nb])?;
         }
-        Ok(())
+        Ok(attempts >= max_attempts)
     }
 
     /// After a crash/restart: jobs that were `running` go back to `queued` (their attempt stays counted).

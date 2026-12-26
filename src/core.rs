@@ -9,7 +9,7 @@ use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::filters::{self, Filters};
-use crate::notify::NotifySettings;
+use crate::notify::{Note, NotifySettings, MAX_CAPTION, MAX_TEXT};
 use crate::olx::{valid_domain, Listing, OlxClient};
 use crate::store::{Pending, Search, Store};
 use crate::telegram::{bot_id_from_token, SendError, Telegram};
@@ -259,10 +259,8 @@ impl Core {
         }
         let Some(token) = self.store.bot_token(t.bot_id)? else { bail!("{}", crate::i18n::tr("бот удалён")) };
         let notify = NotifySettings::load(&self.store);
-        let ai_cfg = crate::ai::AiSettings::load(&self.store);
-        let ai_available = ai_cfg.enabled && ai_cfg.is_ready();
-        let images = crate::images::ImageSettings::load(&self.store);
         let mut sent = 0;
+        let mut refused: Option<SendError> = None;
         // oldest first so the chat reads chronologically
         for p in pending.into_iter().rev() {
             if !notify.allows(&p) {
@@ -270,32 +268,76 @@ impl Core {
                 self.store.mark_delivered(s.id, &p)?;
                 continue;
             }
-            // optional pictures (IMG 1, IMG 2) go first, by URL; any problem only means "no pictures"
-            if images.telegram {
-                let urls = crate::images::pick(&p.listing.photos);
-                if !urls.is_empty() {
-                    match self.tg.send_photos(&token, t.chat_id, &urls).await {
-                        Ok(()) => tokio::time::sleep(Duration::from_millis(1100)).await,
-                        Err(e) => tracing::debug!("notification without images ({}): {e}", p.listing.id),
-                    }
-                }
-            }
             let row = self.store.listing_row(&s.domain, p.listing.id)?;
-            let ai = row.as_ref().and_then(|r| r.ai.clone());
-            let kb = crate::notify::keyboard(&s.domain, p.listing.id, row.as_ref().is_some_and(|r| r.favorite), ai.is_some(), ai_available);
-            match self.tg.send_with(&token, t.chat_id, &crate::notify::listing_message(s, &p, ai.as_ref()), Some(kb)).await {
-                Ok(()) => {
+            let note = Note::from_event(&s.domain, &p, row.as_ref());
+            match self.post_note(&token, t.chat_id, &note, s.id, notify.ai_expanded).await {
+                Ok(_) => {
                     self.store.mark_delivered(s.id, &p)?;
                     sent += 1;
                     tokio::time::sleep(Duration::from_millis(1100)).await;
                 }
+                // one message Telegram does not accept must not hold up the others; it is tried again on the next run
+                Err(e @ SendError::Rejected(_)) => {
+                    tracing::warn!("notification about {} refused: {e}", p.listing.id);
+                    refused = Some(e);
+                }
                 Err(e) => bail!("{}", crate::i18n::trf("отправка в Telegram не удалась (успешно отправлено: {0}): {1}", &[&sent, &e])),
             }
+        }
+        if let Some(e) = refused {
+            bail!("{}", crate::i18n::trf("отправка в Telegram не удалась (успешно отправлено: {0}): {1}", &[&sent, &e]));
         }
         Ok(sent)
     }
 
     // ---------------- Telegram output ----------------
+    fn ai_available(&self) -> bool {
+        let s = crate::ai::AiSettings::load(&self.store);
+        s.enabled && s.is_ready()
+    }
+
+    /// Names of the characteristics the user filters this search by: they come first in its messages.
+    fn wanted_attrs(&self, search_id: i64) -> Vec<String> {
+        crate::ai::search_context(&self.store, search_id)
+            .and_then(|c| c["attributes"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect()))
+            .unwrap_or_default()
+    }
+
+    /// Send a message about a listing (with pictures, if switched on) and remember it, so that the analysis can be shown in it later.
+    async fn post_note(&self, token: &str, chat_id: i64, n: &Note, search_id: i64, expanded: bool) -> std::result::Result<(), SendError> {
+        let cfg = NotifySettings::load(&self.store);
+        let (first, ai_on) = (self.wanted_attrs(search_id), self.ai_available());
+        let expanded = expanded && ai_on && cfg.ai_analysis;
+        let mut photos = crate::images::pick(&n.photos);
+        photos.truncate(cfg.photos as usize);
+        let kb = n.keyboard(&cfg, expanded, ai_on);
+        let sent = self.tg.send_listing(token, chat_id, &n.html(&cfg, &first, expanded, MAX_TEXT), &n.html(&cfg, &first, expanded, MAX_CAPTION), &kb, &photos).await?;
+        let Some(bot_id) = bot_id_from_token(token) else { return Ok(()) };
+        if let Err(e) = self.store.tg_message_save(bot_id, chat_id, sent, &n.domain, n.id, &n.headline) {
+            tracing::warn!("telegram: message not remembered: {e}");
+        }
+        // the analysis may have finished while the message was on its way
+        if n.ai.is_none()
+            && sent.message_id != 0
+            && let Ok(Some(row)) = self.store.listing_row(&n.domain, n.id)
+            && row.ai.is_some()
+        {
+            let late = Note { ai: row.ai, ..n.clone() };
+            if let Err(e) = self.edit_note(token, chat_id, sent, &late, search_id, cfg.ai_expanded).await {
+                tracing::warn!("telegram: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn edit_note(&self, token: &str, chat_id: i64, m: crate::telegram::Sent, n: &Note, search_id: i64, expanded: bool) -> std::result::Result<(), SendError> {
+        let cfg = NotifySettings::load(&self.store);
+        let ai_on = self.ai_available();
+        let expanded = expanded && ai_on && cfg.ai_analysis;
+        let limit = if m.has_photo { MAX_CAPTION } else { MAX_TEXT };
+        self.tg.edit(token, chat_id, m, &n.html(&cfg, &self.wanted_attrs(search_id), expanded, limit), &n.keyboard(&cfg, expanded, ai_on)).await
+    }
+
     pub(crate) async fn send_out(&self, token: &str, chat_id: i64, out: crate::bot::Out) -> std::result::Result<(), SendError> {
         use crate::bot::Out;
         match out {
@@ -305,7 +347,15 @@ impl Core {
                 }
                 Ok(())
             }
-            Out::Keyboard(t, k) => self.tg.send_with(token, chat_id, &t, Some(k)).await,
+            Out::Listing { note, search_id, expanded } => self.post_note(token, chat_id, &note, search_id, expanded).await,
+            Out::Edit { message, note, search_id, expanded } => match self.edit_note(token, chat_id, message, &note, search_id, expanded).await {
+                // the message is gone or too old to be changed: answer with a new one
+                Err(SendError::Rejected(e)) => {
+                    tracing::debug!("message not edited: {e}");
+                    self.post_note(token, chat_id, &Note { photos: vec![], ..*note }, search_id, expanded).await
+                }
+                r => r,
+            },
             Out::Document { name, bytes, caption } => self.tg.send_document(token, chat_id, &name, bytes, &caption).await,
             Out::Toast { id, text } => self.tg.answer_callback(token, &id, &text).await,
         }
@@ -347,7 +397,9 @@ impl Core {
             let res = async {
                 let t = self.share_target(r, &approved)?;
                 let token = self.store.bot_token(t.bot_id)?.ok_or_else(|| anyhow!("{}", crate::i18n::tr("Бот не найден")))?;
-                self.tg.send(&token, t.chat_id, &crate::notify::share_message(r)).await.map_err(|e| anyhow!("{e}"))
+                let photos = self.store.listing_details(&r.domain, r.listing_id)?.map(|d| d.photos).unwrap_or_default();
+                let expanded = NotifySettings::load(&self.store).ai_expanded;
+                self.post_note(&token, t.chat_id, &Note::from_row(r, &photos), r.search_id, expanded).await.map_err(|e| anyhow!("{e}"))
             }
             .await;
             rep_ok.push(&r.key(), res);
@@ -377,24 +429,48 @@ impl Core {
         self.store.searches().unwrap_or_default().into_iter().filter(|s| s.target_id == Some(target_id)).map(|s| s.id).collect()
     }
 
-    /// An analysis finished: answer whoever asked, or send an automatic follow-up for good/risky finds.
+    /// An analysis finished: add it to the messages already in the chats, answer whoever asked, or send an automatic
+    /// follow-up for good/risky finds.
     async fn on_ai_event(&self, ev: crate::ai::analyzer::AiEvent) {
         use crate::ai::analyzer::Outcome;
+        use crate::bot::Out;
+        let asker = ev.job.notify_target.and_then(|id| self.store.target_by_id(id).ok().flatten());
+        if let Outcome::Failed(why) = &ev.outcome {
+            if asker.is_some() {
+                let text = format!("❌ {}", crate::telegram::escape_html(&crate::i18n::trf("AI-анализ не удался: {0}", &[why])));
+                self.send_to_target(ev.job.notify_target.unwrap_or(0), Out::Text(text)).await;
+            }
+            return;
+        }
         let Ok(Some(row)) = self.store.listing_row(&ev.job.domain, ev.job.listing_id) else { return };
         let Some(ai) = row.ai.clone() else { return };
-        let ai_cfg = crate::ai::AiSettings::load(&self.store);
-        let kb = crate::notify::keyboard(&row.domain, row.listing_id, row.favorite, true, ai_cfg.enabled && ai_cfg.is_ready());
+        let cfg = NotifySettings::load(&self.store);
+        let mut answered = false;
+        for (bot_id, chat_id, message, headline) in self.store.tg_messages_of(&row.domain, row.listing_id).unwrap_or_default() {
+            let approved = self.store.target(bot_id, chat_id).ok().flatten().is_some_and(|t| t.approved);
+            let (true, Ok(Some(token))) = (approved, self.store.bot_token(bot_id)) else { continue };
+            // the button was pressed under a message in this chat: open the answer right there
+            let here = ev.job.reason == "button" && asker.as_ref().is_some_and(|t| t.bot_id == bot_id && t.chat_id == chat_id);
+            let note = Note { headline, ..Note::from_row(&row, &[]) };
+            match self.edit_note(&token, chat_id, message, &note, row.search_id, cfg.ai_expanded || here).await {
+                Ok(()) => answered |= here,
+                Err(e) => tracing::debug!("telegram: message {} not updated: {e}", message.message_id),
+            }
+        }
+        let note = |headline: String| Box::new(Note { headline, ..Note::from_row(&row, &[]) });
         if let Some(tid) = ev.job.notify_target {
-            let text = crate::notify::ai_report(&row, &format!("🤖 <b>{}</b>", crate::i18n::tr("AI-анализ по вашему запросу")));
-            return self.send_to_target(tid, crate::bot::Out::Keyboard(text, kb)).await;
+            if !answered {
+                self.send_to_target(tid, Out::Listing { note: note(format!("🤖 <b>{}</b>", crate::i18n::tr("AI-анализ по вашему запросу"))), search_id: row.search_id, expanded: true }).await;
+            }
+            return;
         }
         if !matches!(ev.outcome, Outcome::Analyzed(_)) || !matches!(ev.job.reason.as_str(), "new" | "price_drop") {
             return;
         }
-        let Some(headline) = NotifySettings::load(&self.store).ai_followup(&ai) else { return };
+        let Some(headline) = cfg.ai_followup(&ai) else { return };
         let Ok(Some(search)) = self.store.search(row.search_id) else { return };
         let Some(tid) = search.target_id else { return };
-        self.send_to_target(tid, crate::bot::Out::Keyboard(crate::notify::ai_report(&row, &format!("<b>{headline}</b>")), kb)).await;
+        self.send_to_target(tid, Out::Listing { note: note(format!("<b>{headline}</b>")), search_id: row.search_id, expanded: cfg.ai_expanded }).await;
     }
 
     // ---------------- bot pollers ----------------
@@ -437,8 +513,8 @@ impl Core {
                         offset = offset.max(u.update_id + 1);
                         if u.chat_id == 0 {
                             // e.g. a button on an inline-mode message: just stop the spinner
-                            if let Some((id, _)) = &u.callback {
-                                let _ = self.tg.answer_callback(&token, id, &crate::i18n::tr("Недоступно")).await;
+                            if let Some(cb) = &u.callback {
+                                let _ = self.tg.answer_callback(&token, &cb.id, &crate::i18n::tr("Недоступно")).await;
                             }
                             continue;
                         }
@@ -835,7 +911,7 @@ pub fn filter_excluded(items: Vec<Listing>, exclude: &str) -> Vec<Listing> {
 }
 
 pub fn format_message(s: &Search, p: &Pending) -> String {
-    crate::notify::listing_message(s, p, None)
+    Note::from_event(&s.domain, p, None).html(&NotifySettings::default(), &[], false, MAX_TEXT)
 }
 
 #[cfg(test)]
@@ -892,7 +968,7 @@ mod tests {
         // new listing appears; Telegram fails first
         olx.reset().await;
         Mock::given(path("/api/v1/offers")).respond_with(ResponseTemplate::new(200).set_body_json(body(&[(2, "2999-01-01T00:00:00+00:00"), (1, "2020-01-01T00:00:00+00:00")]))).mount(&olx).await;
-        Mock::given(path("/bot1:T/sendMessage")).respond_with(ResponseTemplate::new(500).set_body_json(json!({"ok":false,"error_code":500,"description":"boom"}))).up_to_n_times(1).mount(&tg).await;
+        Mock::given(path("/bot1:T/sendMessage")).respond_with(ResponseTemplate::new(500).set_body_json(json!({"ok":false,"error_code":500,"description":"boom"}))).up_to_n_times(crate::retry::ATTEMPTS as u64).mount(&tg).await;
         Mock::given(path("/bot1:T/sendMessage")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true,"result":{}}))).mount(&tg).await;
         assert!(core.run_search(sid).await.is_err());
         assert_eq!(core.run_search(sid).await.unwrap(), 1); // retried and delivered
@@ -1086,16 +1162,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notification_carries_buttons_and_the_ai_block_when_an_analysis_exists() {
+    async fn notification_carries_buttons_and_the_score_when_an_analysis_exists() {
         let e = env().await;
         ai_row(&e.core, 1, 92, "low");
         e.core.deliver(&e.search, vec![pending(1, None, false), pending(2, Some(20.0), false)]).await.unwrap();
         let b = bodies(&e).await;
         assert_eq!(b.len(), 2);
         // oldest first: listing 2 (a price drop, no analysis), then listing 1 (new, analysed)
-        assert!(b[0]["text"].as_str().unwrap().contains("📉") && !b[0]["text"].as_str().unwrap().contains("🤖"));
+        assert!(b[0]["text"].as_str().unwrap().contains("📉") && !b[0]["text"].as_str().unwrap().contains("/100"));
         let t = b[1]["text"].as_str().unwrap();
-        assert!(t.contains("<b>92/100</b>") && t.contains("pl:1"), "{t}");
+        assert!(t.contains("<b>92/100</b>") && t.contains("pl:1") && !t.contains("Кратко"), "the score is shown, the analysis is not: {t}");
         assert_eq!(b[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "fav:olx.pl:1");
         assert_eq!(b[1]["reply_markup"]["inline_keyboard"][0].as_array().unwrap().len(), 1, "no AI button while AI is off");
     }
@@ -1114,9 +1190,8 @@ mod tests {
 
     #[tokio::test]
     async fn ai_followups_go_to_the_searchs_chat_only_for_good_or_risky_finds() {
-        use crate::ai::{analyzer::{AiEvent, Outcome}, queue::Job};
+        use crate::ai::analyzer::{AiEvent, Outcome};
         let e = env().await;
-        let job = |id, reason: &str, notify| Job { id: 0, domain: "olx.pl".into(), listing_id: id, status: "running".into(), reason: reason.into(), attempts: 1, error: None, title: None, notify_target: notify };
         ai_row(&e.core, 1, 90, "low");
         ai_row(&e.core, 2, 55, "low");
         e.core.on_ai_event(AiEvent { job: job(1, "new", None), outcome: Outcome::Analyzed(90) }).await;
@@ -1148,26 +1223,43 @@ mod tests {
     const IMG1: &str = "https://frankfurt.apollo.olxcdn.com:443/v1/files/aaa-KZ/image;s=800x600";
     const IMG2: &str = "https://frankfurt.apollo.olxcdn.com:443/v1/files/bbb-KZ/image;s=800x600";
 
-    #[tokio::test]
-    async fn images_are_off_for_telegram_by_default() {
-        let e = env().await;
-        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
-        assert_eq!(calls(&e).await, ["sendMessage"], "no photo request unless the user switched the option on");
+    fn set_photos(e: &Env, photos: u8) {
+        NotifySettings { photos, ..Default::default() }.save(&e.core.store).unwrap();
+    }
+    async fn ok(e: &Env, method: &str, result: Value) {
+        Mock::given(path(format!("/bot1:T/{method}"))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": result}))).mount(&e.tg).await;
+    }
+    async fn sent_bodies(e: &Env, method: &str) -> Vec<Value> {
+        e.tg.received_requests().await.unwrap().iter().filter(|r| r.url.path().ends_with(method)).map(|r| serde_json::from_slice(&r.body).unwrap()).collect()
     }
 
     #[tokio::test]
-    async fn two_images_precede_the_text_and_never_replace_it() {
+    async fn one_picture_carries_the_whole_message_as_its_caption() {
         let e = env().await;
-        Mock::given(path("/bot1:T/sendMediaGroup")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": []}))).mount(&e.tg).await;
-        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        ok(&e, "sendPhoto", json!({"message_id": 70})).await;
+        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
+        assert_eq!(calls(&e).await, ["sendPhoto"], "one message, nothing duplicated");
+        let b = &sent_bodies(&e, "sendPhoto").await[0];
+        assert_eq!(b["photo"], "https://frankfurt.apollo.olxcdn.com/v1/files/aaa-KZ/image;s=800x600", "the original address, normalised");
+        assert!(b["caption"].as_str().unwrap().contains("Rower 1") && b["reply_markup"].is_object() && b["parse_mode"] == "HTML");
+        let m = &e.core.store.tg_messages_of("olx.pl", 1).unwrap()[0];
+        assert_eq!((m.0, m.1, m.2), (1, 42, crate::telegram::Sent { message_id: 70, has_photo: true }));
+    }
+
+    #[tokio::test]
+    async fn pictures_can_be_switched_off_or_doubled() {
+        let e = env().await;
+        set_photos(&e, 0);
+        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
+        assert_eq!(calls(&e).await, ["sendMessage"]);
+        let e = env().await;
+        set_photos(&e, 2);
+        ok(&e, "sendMediaGroup", json!([])).await;
         e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2, "https://x.example.com/third.jpg"])]).await.unwrap();
         assert_eq!(calls(&e).await, ["sendMediaGroup", "sendMessage"]);
-        let reqs = e.tg.received_requests().await.unwrap();
-        let album: Value = serde_json::from_slice(&reqs[0].body).unwrap();
-        assert_eq!(album["media"].as_array().unwrap().len(), 2, "IMG 1 and IMG 2 only");
-        assert_eq!(album["media"][0]["media"], "https://frankfurt.apollo.olxcdn.com/v1/files/aaa-KZ/image;s=800x600", "normalised URL, no :443");
-        let text: Value = serde_json::from_slice(&reqs[1].body).unwrap();
-        assert!(text["text"].as_str().unwrap().contains("Rower 1") && text["reply_markup"].is_object(), "the notification itself is unchanged");
+        assert_eq!(sent_bodies(&e, "sendMediaGroup").await[0]["media"].as_array().unwrap().len(), 2);
+        let text = &bodies(&e).await[0];
+        assert!(text["text"].as_str().unwrap().contains("Rower 1") && text["reply_markup"].is_object());
     }
 
     #[tokio::test]
@@ -1175,18 +1267,82 @@ mod tests {
         let e = env().await;
         let refuse = ResponseTemplate::new(400).set_body_json(json!({"ok": false, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"}));
         Mock::given(path_regex_photo()).respond_with(refuse).mount(&e.tg).await;
-        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        set_photos(&e, 2);
         let sent = e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
         assert_eq!(sent, 1, "text delivered");
-        assert_eq!(calls(&e).await.last().map(String::as_str), Some("sendMessage"));
+        assert_eq!(calls(&e).await, ["sendMediaGroup", "sendPhoto", "sendPhoto", "sendMessage"], "a refusal is not repeated");
         let n: i64 = e.core.store.c().query_row("SELECT COUNT(*) FROM listings WHERE listing_id=1 AND notified=1", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "and remembered as delivered");
     }
 
     #[tokio::test]
+    async fn a_refused_message_does_not_hold_up_the_others() {
+        let e = env().await;
+        e.tg.reset().await;
+        let refuse = ResponseTemplate::new(400).set_body_json(json!({"ok": false, "error_code": 400, "description": "Bad Request: can't parse entities"}));
+        Mock::given(path("/bot1:T/sendMessage")).and(wiremock::matchers::body_string_contains("Rower 2")).respond_with(refuse).mount(&e.tg).await;
+        ok(&e, "sendMessage", json!({"message_id": 5})).await;
+        assert!(e.core.deliver(&e.search, vec![pending(1, None, false), pending(2, None, false)]).await.is_err(), "the problem is reported");
+        let ids: Vec<i64> = { let c = e.core.store.c(); let mut s = c.prepare("SELECT listing_id FROM listings WHERE notified=1").unwrap(); s.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+        assert_eq!(ids, [1]);
+    }
+
+    fn ai_on(core: &Core) {
+        crate::ai::AiSettings { enabled: true, provider: "openai".into(), endpoint: "http://x/v1".into(), model: "m".into(), ..Default::default() }.save(&core.store).unwrap();
+    }
+    fn job(id: i64, reason: &str, notify: Option<i64>) -> crate::ai::queue::Job {
+        crate::ai::queue::Job { id: 0, domain: "olx.pl".into(), listing_id: id, status: "running".into(), reason: reason.into(), attempts: 1, error: None, title: None, notify_target: notify }
+    }
+
+    #[tokio::test]
+    async fn a_finished_analysis_is_added_to_the_message_already_in_the_chat() {
+        use crate::ai::analyzer::{AiEvent, Outcome};
+        let e = env().await;
+        ai_on(&e.core);
+        ok(&e, "sendPhoto", json!({"message_id": 70})).await;
+        ok(&e, "editMessageCaption", json!({})).await;
+        e.core.deliver(&e.search, vec![with_photos(pending(1, Some(20.0), false), &[IMG1])]).await.unwrap();
+        ai_row(&e.core, 1, 55, "low");
+        e.core.on_ai_event(AiEvent { job: job(1, "new", None), outcome: Outcome::Analyzed(55) }).await;
+        assert_eq!(calls(&e).await, ["sendPhoto", "editMessageCaption"], "no second message");
+        let b = &sent_bodies(&e, "editMessageCaption").await[0];
+        let t = b["caption"].as_str().unwrap();
+        assert!(b["message_id"] == 70 && t.contains("<b>55/100</b>") && t.contains("📉") && !t.contains("Кратко"), "{t}");
+        assert_eq!(b["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "show:olx.pl:1");
+        // asked for with the button under the message: opened right there
+        e.core.on_ai_event(AiEvent { job: job(1, "button", Some(1)), outcome: Outcome::Analyzed(55) }).await;
+        let b = sent_bodies(&e, "editMessageCaption").await;
+        assert!(b.len() == 2 && b[1]["caption"].as_str().unwrap().contains("Кратко"));
+        assert_eq!(calls(&e).await.len(), 3, "and not sent once more");
+        // the asker also learns about a failure
+        e.core.on_ai_event(AiEvent { job: job(1, "button", Some(1)), outcome: Outcome::Failed("нет связи".into()) }).await;
+        assert!(bodies(&e).await[0]["text"].as_str().unwrap().contains("нет связи"));
+    }
+
+    #[tokio::test]
+    async fn the_analysis_opens_and_closes_in_place() {
+        let e = env().await;
+        ai_on(&e.core);
+        ai_row(&e.core, 1, 92, "low");
+        ok(&e, "editMessageText", json!({})).await;
+        ok(&e, "answerCallbackQuery", json!(true)).await;
+        let press = |data: &str| crate::telegram::Incoming { update_id: 1, chat_id: 42, chat_title: String::new(), text: String::new(),
+            callback: Some(crate::telegram::Callback { id: "c".into(), data: data.into(), message: crate::telegram::Sent { message_id: 9, has_photo: false } }) };
+        for data in ["show:olx.pl:1", "hide:olx.pl:1"] {
+            for o in crate::bot::handle(&e.core, 1, &press(data)).await {
+                e.core.send_out("1:T", 42, o).await.unwrap();
+            }
+        }
+        let b = sent_bodies(&e, "editMessageText").await;
+        assert!(b[0]["text"].as_str().unwrap().contains("Кратко") && b[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "hide:olx.pl:1");
+        assert!(!b[1]["text"].as_str().unwrap().contains("Кратко") && b[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "show:olx.pl:1");
+        assert!(bodies(&e).await.is_empty(), "nothing new in the chat");
+    }
+
+    #[tokio::test]
     async fn unusable_urls_are_never_sent_to_telegram() {
         let e = env().await;
-        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        set_photos(&e, 2);
         e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &["file:///etc/passwd", "http://127.0.0.1/a.jpg", "javascript:alert(1)"])]).await.unwrap();
         assert_eq!(calls(&e).await, ["sendMessage"], "nothing usable → plain notification");
     }

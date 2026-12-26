@@ -5,7 +5,6 @@ use crate::notify;
 use crate::olx::{valid_domain, Query, Sort};
 use crate::store::Target;
 use crate::telegram::{escape_html, Incoming};
-use serde_json::Value;
 
 /// The `/help` text in the interface language.
 fn help() -> String {
@@ -23,8 +22,10 @@ fn help() -> String {
 #[derive(Debug, Clone)]
 pub enum Out {
     Text(String),
-    /// Text with an inline keyboard.
-    Keyboard(String, Value),
+    /// A message about a listing: text, buttons and (if the note has any) pictures.
+    Listing { note: Box<notify::Note>, search_id: i64, expanded: bool },
+    /// The same message changed in place.
+    Edit { message: crate::telegram::Sent, note: Box<notify::Note>, search_id: i64, expanded: bool },
     Document { name: String, bytes: Vec<u8>, caption: String },
     /// Short pop-up answering an inline-button press.
     Toast { id: String, text: String },
@@ -88,10 +89,10 @@ fn norm_domain(d: &str) -> String {
 /// Everything the bot answers to one incoming update (a command or a button press).
 pub async fn handle(core: &Core, bot_id: i64, u: &Incoming) -> Vec<Out> {
     let target = core.store.target(bot_id, u.chat_id).ok().flatten().filter(|t| t.approved);
-    if let Some((cb_id, data)) = &u.callback {
+    if let Some(cb) = &u.callback {
         // buttons only work in approved chats and only on that chat's own listings
-        let Some(t) = target else { return vec![Out::Toast { id: cb_id.clone(), text: crate::i18n::tr("Чат не подтверждён") }] };
-        return handle_callback(core, &t, cb_id, data).await;
+        let Some(t) = target else { return vec![Out::Toast { id: cb.id.clone(), text: crate::i18n::tr("Чат не подтверждён") }] };
+        return handle_callback(core, &t, cb).await;
     }
     if let Some(t) = target {
         let text = u.text.trim();
@@ -228,15 +229,11 @@ fn ai_ready(core: &Core) -> bool {
     s.enabled && s.is_ready()
 }
 
-fn keyboard_for(core: &Core, r: &Row) -> Value {
-    notify::keyboard(&r.domain, r.listing_id, r.favorite, r.ai.is_some(), ai_ready(core))
-}
-
-/// Ask for an analysis (or show the stored one). `quiet` = answer through a button toast.
-async fn ai_command(core: &Core, t: &Target, row: Row, force: bool) -> Vec<Out> {
-    if let (Some(_), false) = (&row.ai, force) {
-        let kb = keyboard_for(core, &row);
-        return vec![Out::Keyboard(notify::ai_report(&row, &format!("🤖 <b>{}</b>", crate::i18n::tr("AI-анализ"))), kb)];
+/// Ask for an analysis, or show the stored one.
+async fn ai_command(core: &Core, t: &Target, row: Row) -> Vec<Out> {
+    if row.ai.is_some() {
+        let note = Box::new(notify::Note { headline: format!("🤖 <b>{}</b>", crate::i18n::tr("AI-анализ")), ..notify::Note::from_row(&row, &[]) });
+        return vec![Out::Listing { note, search_id: row.search_id, expanded: true }];
     }
     if !ai_ready(core) {
         return vec![Out::Text(crate::i18n::tr("AI выключен или не настроен: включите его на вкладке «AI-анализ» в приложении."))];
@@ -289,7 +286,7 @@ async fn extra_command(core: &Core, t: &Target, cmd: &str, args: &str) -> Option
         }
         "/ai" => match resolve_ref(core, t, args) {
             Err(e) => text(e),
-            Ok(r) => Some(ai_command(core, t, r, false).await),
+            Ok(r) => Some(ai_command(core, t, r).await),
         },
         "/price" => match resolve_ref(core, t, args) {
             Err(e) => text(e),
@@ -352,9 +349,9 @@ async fn extra_command(core: &Core, t: &Target, cmd: &str, args: &str) -> Option
 }
 
 /// Inline buttons under notifications.
-async fn handle_callback(core: &Core, t: &Target, cb_id: &str, data: &str) -> Vec<Out> {
-    let toast = |s: &str| vec![Out::Toast { id: cb_id.to_string(), text: s.to_string() }];
-    let Some((kind, domain, id)) = notify::parse_callback(data) else { return toast(&crate::i18n::tr("Неизвестная кнопка")) };
+async fn handle_callback(core: &Core, t: &Target, cb: &crate::telegram::Callback) -> Vec<Out> {
+    let toast = |s: &str| vec![Out::Toast { id: cb.id.clone(), text: s.to_string() }];
+    let Some((kind, domain, id)) = notify::parse_callback(&cb.data) else { return toast(&crate::i18n::tr("Неизвестная кнопка")) };
     let scope = core.own_search_ids(t.id);
     let Ok(Some(row)) = core.store.listing_in_scope(domain, id, &scope) else { return toast(&crate::i18n::tr("Объявление недоступно")) };
     match kind {
@@ -365,10 +362,28 @@ async fn handle_callback(core: &Core, t: &Target, cb_id: &str, data: &str) -> Ve
             }
             Err(_) => toast(&crate::i18n::tr("Ошибка")),
         },
-        "ai" => {
-            let mut out = toast(&format!("🤖 {}", crate::i18n::tr("Принято")));
-            out.extend(ai_command(core, t, row, true).await);
+        "show" | "hide" => {
+            if kind == "show" && (row.ai.is_none() || !ai_ready(core)) {
+                return toast(&crate::i18n::tr("AI-анализ недоступен"));
+            }
+            let headline = core.store.tg_messages_of(domain, id).unwrap_or_default().into_iter().find(|m| m.1 == t.chat_id && m.2.message_id == cb.message.message_id).map(|m| m.3).unwrap_or_default();
+            let mut out = toast("");
+            out.push(Out::Edit { message: cb.message, note: Box::new(notify::Note { headline, ..notify::Note::from_row(&row, &[]) }), search_id: row.search_id, expanded: kind == "show" });
             out
+        }
+        "ai" => {
+            if !ai_ready(core) {
+                return toast(&crate::i18n::tr("AI выключен или не настроен"));
+            }
+            // the result appears in the message itself, so a short pop-up is enough
+            match core.store.ai_enqueue_for(&row.domain, row.listing_id, "button", Some(t.id)) {
+                Ok(new) => {
+                    core.ai.wake();
+                    core.notify_changed();
+                    toast(&format!("🤖 {}", if new { crate::i18n::tr("Анализирую, результат появится в этом сообщении") } else { crate::i18n::tr("Анализ уже выполняется") }))
+                }
+                Err(_) => toast(&crate::i18n::tr("Ошибка")),
+            }
         }
         _ => toast(&crate::i18n::tr("Неизвестная кнопка")),
     }
@@ -437,11 +452,12 @@ mod tests {
         Incoming { update_id: 1, chat_id: chat, chat_title: String::new(), text: text.into(), callback: None }
     }
     fn press(chat: i64, data: &str) -> Incoming {
-        Incoming { update_id: 1, chat_id: chat, chat_title: String::new(), text: String::new(), callback: Some(("cb1".into(), data.into())) }
+        Incoming { update_id: 1, chat_id: chat, chat_title: String::new(), text: String::new(), callback: Some(crate::telegram::Callback { id: "cb1".into(), data: data.into(), message: crate::telegram::Sent { message_id: 3, has_photo: false } }) }
     }
     fn text_of(out: &[Out]) -> String {
         out.iter().map(|o| match o {
-            Out::Text(t) | Out::Keyboard(t, _) => t.clone(),
+            Out::Text(t) => t.clone(),
+            Out::Listing { note, expanded, .. } | Out::Edit { note, expanded, .. } => note.html(&Default::default(), &[], *expanded, notify::MAX_TEXT),
             Out::Toast { text, .. } => format!("toast:{text}"),
             Out::Document { name, .. } => format!("doc:{name}"),
         }).collect::<Vec<_>>().join("\n")
@@ -501,7 +517,7 @@ mod tests {
     async fn ai_command_shows_stored_analysis_or_queues_one_for_the_asker() {
         let core = world();
         let out = handle(&core, 1, &say(42, "/ai pl:101")).await;
-        assert!(matches!(out[0], Out::Keyboard(..)));
+        assert!(matches!(out[0], Out::Listing { expanded: true, .. }));
         assert!(text_of(&out).contains("92/100"));
         // not analysed + AI off
         assert!(text_of(&handle(&core, 1, &say(42, "/ai pl:103")).await).contains("AI выключен"));
@@ -512,7 +528,12 @@ mod tests {
         assert_eq!((job.listing_id, job.reason.as_str(), job.notify_target), (103, "manual", Some(1)));
         // the button on a notification forces a fresh analysis even when one exists
         let t = text_of(&handle(&core, 1, &press(42, "ai:olx.pl:101")).await);
-        assert!(t.contains("toast:🤖 Принято") && t.contains("Поставил анализ в очередь"), "{t}");
+        assert!(t.starts_with("toast:🤖 Анализирую"), "{t}");
+        let job = core.store.ai_claim_next().unwrap().unwrap();
+        assert_eq!((job.listing_id, job.reason.as_str(), job.notify_target), (101, "button", Some(1)));
+        assert_eq!(text_of(&handle(&core, 1, &press(42, "ai:olx.pl:101")).await), "toast:🤖 Анализ уже выполняется");
+        assert!(text_of(&handle(&core, 1, &press(42, "show:olx.pl:103")).await).contains("недоступен"), "nothing to show yet");
+        assert_eq!(text_of(&handle(&core, 1, &press(77, "show:olx.pl:101")).await), "toast:Объявление недоступно", "another chat's listing");
     }
 
     #[tokio::test]
