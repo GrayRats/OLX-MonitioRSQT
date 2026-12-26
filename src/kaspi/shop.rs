@@ -91,7 +91,7 @@ fn text_of(v: &Value) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
-/// What a search card tells about a product (brand, category, rating, price details, delivery). The seller (`bestMerchant`) is left out.
+/// What a search card tells about a product (brand, category, rating, reviews, price before the discount). The seller, bonuses and delivery are left out.
 fn card_attrs(c: &Value, price: Option<f64>) -> Vec<(String, String)> {
     let mut a: Vec<(String, String)> = vec![];
     let mut put = |k: &str, v: Option<String>| {
@@ -108,8 +108,6 @@ fn card_attrs(c: &Value, price: Option<f64>) -> Vec<(String, String)> {
     {
         put("Цена без скидки", Some(format!("{list:.0}")));
     }
-    put("Цена с бонусами", c["priceMinusBonus"].as_f64().map(|p| format!("{p:.0}")));
-    put("Доставка", text_of(&c["deliveryDuration"]));
     a
 }
 
