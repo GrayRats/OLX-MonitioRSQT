@@ -1,5 +1,6 @@
 //! Kaspi sources. They are independent of OLX and of each other: separate categories, ids, filters and logic
 //! (the profile's `kind` selects the back-end); only the HTTP client, storage, notifications and AI are shared.
+pub mod cities;
 pub mod classifieds;
 pub mod nuxt;
 pub mod robots;

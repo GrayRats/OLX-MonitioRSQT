@@ -482,8 +482,10 @@ impl Core {
         let mut filters = i.filters.clone();
         let kind = self.olx.kind_of(&i.domain);
         if kind != crate::olx::profile::SourceKind::Olx {
-            // the Kaspi sources have no city, region, condition, exchange or attribute filters: never store them
-            filters.cities.clear();
+            // the Kaspi sources have no region, condition, exchange or attribute filters (and Kaspi Объявления no cities): never store them
+            if kind == crate::olx::profile::SourceKind::KaspiClassifieds {
+                filters.cities.clear();
+            }
             filters.region_id = None;
             filters.region_name = None;
             filters.states.clear();
@@ -532,7 +534,7 @@ impl Core {
             max_price: i.max_price,
             city_id,
             city_name,
-            distance: if city_id.is_some() { i.distance } else { None },
+            distance: if city_id.is_some() && kind == crate::olx::profile::SourceKind::Olx { i.distance } else { None },
             sort: if i.sort.is_empty() { "newest".into() } else { i.sort },
             exclude: i.exclude,
             interval_s: i.interval_s.unwrap_or(300),
@@ -937,6 +939,36 @@ mod tests {
         assert!(s.filters.cities.is_empty() && s.filters.states.is_empty(), "OLX-only filters are not stored for Kaspi");
         core.run_search_inner(&s).await.unwrap();
         assert_eq!(core.store.recent_listings(id, 10).unwrap().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kaspi_shop_cities_come_from_the_bundled_list_and_select_the_catalogue_city() {
+        use wiremock::matchers::{method, path, query_param};
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/yml/product-view/pl/filters"))
+            .and(query_param("c", "750000000"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":{"cards":[{"id":"7","title":"Ноутбук","unitPrice":1000,"shopLink":"/p/x-7/"}]}}"#))
+            .expect(1..=3)
+            .mount(&srv)
+            .await;
+        let core = Core::new(Store::memory().unwrap(), OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
+        let found = core.find_cities("kaspi.kz", "алматы").await.unwrap();
+        assert_eq!(found[0].id, 750000000, "{found:?}");
+        let id = core
+            .save_search(SearchInput {
+                domain: "kaspi.kz".into(),
+                query: "ноутбук".into(),
+                distance: Some(30),
+                filters: Filters { cities: vec![filters::CityRef { id: 750000000, name: "Алматы".into() }], region_id: Some(1), ..Default::default() },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let s = core.store.search(id).unwrap().unwrap();
+        assert_eq!((s.filters.cities.len(), s.filters.region_id, s.distance), (1, None, None), "the city stays, region and radius do not");
+        core.run_search_inner(&s).await.unwrap();
+        assert_eq!(core.store.recent_listings(id, 10).unwrap().len(), 1);
     }
 
     fn kz_catalog_body() -> String {

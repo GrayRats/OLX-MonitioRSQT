@@ -7,7 +7,7 @@ use crate::olx::{Category, Listing, OlxClient, Query, Sort};
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 
-/// Almaty; Kaspi's own default city id.
+/// Astana (`kaspi.kz/shop/nur-sultan/`); the default when no city is chosen.
 pub const DEFAULT_CITY: &str = "710000000";
 /// Cards per page (fixed by the site).
 pub const PAGE_SIZE: u32 = 12;
@@ -59,7 +59,7 @@ pub fn params(q: &Query, page: u32) -> Vec<(String, String)> {
     let mut p = vec![
         ("text".to_string(), q.query.clone()),
         ("page".into(), page.to_string()),
-        ("c".into(), DEFAULT_CITY.into()),
+        ("c".into(), q.city_id.map_or_else(|| DEFAULT_CITY.to_string(), |c| c.to_string())),
         ("ui".into(), "d".into()),
         ("sort".into(), sort_param(q.sort).into()),
     ];

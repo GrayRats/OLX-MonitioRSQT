@@ -2056,9 +2056,9 @@ ApplicationWindow {
                     TextField { implicitHeight: 36; id: maxF; Layout.fillWidth: true; placeholderText: tx("макс") }
                 }
 
-                Label { text: tx("Города"); Layout.alignment: Qt.AlignTop; visible: !searchDlg.kaspi }
+                Label { text: tx("Города"); Layout.alignment: Qt.AlignTop; visible: !searchDlg.classifieds }
                 ColumnLayout {
-                    visible: !searchDlg.kaspi
+                    visible: !searchDlg.classifieds
                     Layout.fillWidth: true
                     spacing: 6
 
