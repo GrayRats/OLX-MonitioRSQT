@@ -1574,6 +1574,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_card_gets_similar_listings_without_any_request() {
+        let e = env().await;
+        for (id, title) in [(1, "iPhone 13 128GB"), (2, "Айфон 13 128 гб"), (3, "iPhone 14 128GB"), (4, "Стол")] {
+            e.core.store.c().execute("INSERT INTO listings(search_id,listing_id,title,url,price,currency,price_local,first_seen,notified,domain) VALUES(?1,?2,?3,'https://x/1',10,'PLN',10,'2026-12-01T00:00:00Z',1,'olx.pl')", rusqlite::params![e.search.id, id, title]).unwrap();
+        }
+        let v = e.core.similar("olx.pl:1").await.unwrap();
+        assert_eq!((v["items"].as_array().unwrap().len(), v["items"][0]["key"].as_str(), v["items"][0]["kind"].as_str()), (1, Some("olx.pl:2"), Some("same_model")), "{v}");
+        assert!(v["market"].is_null() && v["details"] == false, "{v}");
+        assert!(e.core.similar("olx.pl:404").await.is_err());
+    }
+
+    #[tokio::test]
     async fn one_picture_carries_the_whole_message_as_its_caption() {
         let e = env().await;
         ok(&e, "sendPhoto", json!({"message_id": 70})).await;

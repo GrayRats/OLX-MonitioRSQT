@@ -5,12 +5,14 @@
 //! Principles: a characteristic counts only when **both** ads state it (a missing one is neither a match nor a mismatch);
 //! a stated contradiction (another model, memory size, area…) limits the result no matter how much text agrees.
 mod specs;
+mod words;
 
 use crate::listings::{Row, strip_html};
 use crate::store::Store;
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use words::*;
 
 /// Newest listings considered for one lookup.
 const CANDIDATES: usize = 3000;
@@ -70,46 +72,6 @@ pub struct Report {
     pub market: Option<Market>,
 }
 
-const STOP: &[&str] = &[
-    "продам", "продаю", "продается", "продажа", "срочно", "куплю", "обмен", "торг", "новый", "новая", "новое", "новые", "бу", "б", "у", "состояние", "состоянии", "идеальное", "идеальном",
-    "отличное", "отличном", "хорошее", "хорошем", "оригинал", "комплект", "полный", "в", "во", "на", "с", "со", "и", "или", "для", "от", "до", "по", "за", "из", "к", "без", "не", "sprzedam",
-    "sprzedaje", "nowy", "nowa", "nowe", "stan", "idealny", "uzywany", "używany", "pilnie", "okazja", "do", "na", "w", "z", "i", "dla", "sale", "new", "used", "for", "the", "a", "and", "with",
-    "in", "продаж", "терміново", "новий", "нова", "стан", "та", "для", "gb", "гб", "tb", "тб", "дюйм", "дюймов", "дюйма", "inch", "cali",
-];
-/// Spoken and Cyrillic spellings of names that are usually written in Latin.
-const ALIASES: &[(&str, &str)] = &[
-    ("айфон", "iphone"), ("айфона", "iphone"), ("iphon", "iphone"), ("айпад", "ipad"), ("макбук", "macbook"), ("эйрподс", "airpods"), ("аирподс", "airpods"), ("эпл", "apple"), ("эппл", "apple"),
-    ("эйр", "air"), ("аир", "air"), ("про", "pro"), ("макс", "max"), ("мини", "mini"), ("плюс", "plus"), ("ультра", "ultra"), ("лайт", "lite"), ("самсунг", "samsung"), ("галакси", "galaxy"),
-    ("гэлакси", "galaxy"), ("сяоми", "xiaomi"), ("ксиоми", "xiaomi"), ("ксяоми", "xiaomi"), ("редми", "redmi"), ("поко", "poco"), ("хуавей", "huawei"), ("хонор", "honor"), ("леново", "lenovo"),
-    ("асус", "asus"), ("сони", "sony"), ("плейстейшен", "ps"), ("плейстейшн", "ps"), ("playstation", "ps"), ("пс", "ps"), ("нот", "note"), ("ноут", "note"), ("тойота", "toyota"), ("камри", "camry"),
-    ("хендай", "hyundai"), ("хундай", "hyundai"), ("киа", "kia"), ("бмв", "bmw"), ("мерседес", "mercedes"), ("ауди", "audi"), ("фольксваген", "volkswagen"), ("vw", "volkswagen"), ("лада", "lada"),
-    ("бош", "bosch"), ("макита", "makita"), ("дайсон", "dyson"), ("нинтендо", "nintendo"), ("свитч", "switch"),
-];
-const BRANDS: &[&str] = &[
-    "apple", "samsung", "xiaomi", "huawei", "honor", "oppo", "vivo", "realme", "oneplus", "nokia", "motorola", "google", "sony", "microsoft", "nintendo", "lenovo", "asus", "acer", "hp", "dell",
-    "msi", "lg", "philips", "bosch", "makita", "dewalt", "dyson", "tefal", "braun", "canon", "nikon", "fujifilm", "gopro", "jbl", "marshall", "garmin", "toyota", "hyundai", "kia", "bmw",
-    "mercedes", "audi", "volkswagen", "skoda", "lada", "ford", "opel", "renault", "nissan", "honda", "mazda", "lexus", "chevrolet", "nike", "adidas", "ikea", "gigabyte", "thunderobot", "tcl",
-    "haier", "hisense", "infinix", "tecno", "nothing", "trek", "giant", "merida", "kross", "romet",
-];
-/// Product families and the brand they belong to.
-const FAMILIES: &[(&str, &str)] = &[
-    ("iphone", "apple"), ("ipad", "apple"), ("macbook", "apple"), ("imac", "apple"), ("airpods", "apple"), ("galaxy", "samsung"), ("redmi", "xiaomi"), ("poco", "xiaomi"), ("ps", "sony"),
-    ("xbox", "microsoft"), ("surface", "microsoft"), ("pixel", "google"), ("switch", "nintendo"), ("thinkpad", "lenovo"), ("legion", "lenovo"), ("ideapad", "lenovo"), ("vivobook", "asus"),
-    ("zenbook", "asus"), ("camry", "toyota"), ("corolla", "toyota"), ("golf", "volkswagen"), ("passat", "volkswagen"), ("note", ""), ("watch", ""), ("series", ""), ("rtx", ""), ("gtx", ""),
-    ("rx", ""), ("ryzen", ""), ("core", ""), ("mi", "xiaomi"),
-];
-const VARIANTS: &[&str] = &["pro", "max", "mini", "plus", "ultra", "air", "neo", "lite", "se", "fe", "slim", "ti", "super", "digital", "oled"];
-/// Words that make an ad one about an accessory, a part or a box rather than about the thing itself.
-const ACCESSORY: &[&str] = &[
-    "чехол", "чехлы", "бампер", "стекло", "пленка", "кабель", "зарядка", "зарядное", "адаптер", "ремешок", "коробка", "запчасти", "запчасть", "плата", "дисплей", "крышка", "корпус", "держатель",
-    "подставка", "etui", "szklo", "szkło", "kabel", "ladowarka", "ładowarka", "pasek", "pudelko", "pudełko", "czesci", "części", "case", "cover", "charger", "strap", "чохол", "скло", "запчастини",
-];
-/// Endings that mark a number as a measure, not as a model code.
-const UNITS: &[&str] = &[
-    "gb", "гб", "tb", "тб", "g", "k", "к", "p", "hz", "гц", "ghz", "ггц", "mm", "мм", "cm", "см", "m", "м", "m2", "м2", "km", "км", "kg", "кг", "w", "вт", "kw", "квт", "v", "в", "mah", "мач", "л",
-    "l", "шт", "мп", "mp", "x", "г", "г.", "bit", "fps", "th", "nd", "rd", "st", "й", "я", "е", "тг", "тыс", "zl", "грн",
-];
-
 /// Cyrillic letters that look like Latin ones: "М1", "А52" are often typed in the wrong layout.
 fn latin_twin(c: char) -> char {
     match c {
@@ -118,7 +80,7 @@ fn latin_twin(c: char) -> char {
     }
 }
 
-fn words(text: &str) -> Vec<String> {
+fn tokens(text: &str) -> Vec<String> {
     text.to_lowercase()
         .replace('ё', "е")
         .split(|c: char| !c.is_alphanumeric())
@@ -153,24 +115,6 @@ fn milli(v: f64) -> u64 {
     (v * 1000.0).round().max(0.0) as u64
 }
 
-/// The characteristic behind the name of an ad's parameter, for values given as a bare number.
-fn spec_of_attr(name: &str) -> Option<&'static str> {
-    let has = |l: &[&str]| l.iter().any(|x| name.contains(x));
-    if has(&["комнат", "кімнат", "pokoi", "rooms"]) {
-        Some("rooms")
-    } else if has(&["общая площадь", "загальна площа", "powierzchnia", "площадь"]) && !has(&["участ", "кух", "жил", "dział"]) {
-        Some("m2")
-    } else if has(&["пробег", "пробіг", "przebieg"]) {
-        Some("km")
-    } else if has(&["год выпуска", "рік випуску", "rok produkcji"]) {
-        Some("year")
-    } else if has(&["диагональ", "діагональ", "przekątna"]) {
-        Some("inch")
-    } else {
-        None
-    }
-}
-
 fn features(r: &Row) -> Features {
     let mut f = Features::default();
     let title = r.title.to_lowercase();
@@ -178,7 +122,7 @@ fn features(r: &Row) -> Features {
         f.specs.entry(k).or_default().insert(milli(v));
     }
     let title_numbers: BTreeSet<u64> = f.specs.values().flatten().copied().collect();
-    let tw = words(&r.title);
+    let tw = tokens(&r.title);
     let mut brand = None;
     let mut prev: Option<&str> = None;
     let mut loose = BTreeSet::new();
@@ -225,8 +169,8 @@ fn features(r: &Row) -> Features {
     let mut given: BTreeMap<&'static str, BTreeSet<u64>> = BTreeMap::new();
     for (n, v) in &r.attrs {
         let (n, v) = (n.to_lowercase(), v.to_lowercase());
-        if n.contains("марка") || n.contains("бренд") || n.contains("marka") || n.contains("производитель") || n == "brand" {
-            brand = words(&v).into_iter().find(|w| BRANDS.contains(&w.as_str())).or(brand);
+        if is_brand_attr(&n) {
+            brand = tokens(&v).into_iter().find(|w| BRANDS.contains(&w.as_str())).or(brand);
         }
         let number = v.split_whitespace().next().and_then(|x| x.replace(',', ".").parse::<f64>().ok());
         if let (Some(k), Some(x)) = (spec_of_attr(&n), number) {
@@ -234,7 +178,7 @@ fn features(r: &Row) -> Features {
         } else {
             for (k, x) in specs::extract_specs(&v) {
                 // a bare number says a year only in a field about years
-                if k != "year" || n.contains("год") || n.contains("рік") || n.contains("rok") {
+                if k != "year" || is_year_attr(&n) {
                     given.entry(k).or_default().insert(milli(x));
                 }
             }
@@ -257,7 +201,7 @@ fn features(r: &Row) -> Features {
             f.specs.entry(k).or_insert(v);
         }
     }
-    f.text = words(&description).into_iter().filter(|w| w.chars().count() > 2 && !STOP.contains(&w.as_str())).collect();
+    f.text = tokens(&description).into_iter().filter(|w| w.chars().count() > 2 && !STOP.contains(&w.as_str())).collect();
     f.brand = brand;
     f
 }

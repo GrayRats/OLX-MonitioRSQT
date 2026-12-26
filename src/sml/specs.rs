@@ -98,13 +98,14 @@ pub fn extract_specs(text: &str) -> Vec<(&'static str, f64)> {
         // "8/256gb": two numbers joined by '/' before a plain gb unit.
         if end + 1 < n && bytes[end] == b'/' && bytes[end + 1].is_ascii_digit() {
             let (end2, value2, _) = scan_number(text, end + 1);
-            if let Some((u, after)) = match_unit(text, end2) {
-                if u.key == "gb" && matches!(u.kind, Kind::Scale(f) if f == 1.0) {
-                    out.push(("gb", value));
-                    out.push(("gb", value2));
-                    i = after;
-                    continue;
-                }
+            if let Some((u, after)) = match_unit(text, end2)
+                && u.key == "gb"
+                && matches!(u.kind, Kind::Scale(f) if f == 1.0)
+            {
+                out.push(("gb", value));
+                out.push(("gb", value2));
+                i = after;
+                continue;
             }
         }
 
@@ -180,14 +181,14 @@ fn match_unit(text: &str, end: usize) -> Option<(Unit, usize)> {
 
 /// True when the char at `at` is missing or not alphanumeric.
 fn is_boundary(text: &str, at: usize) -> bool {
-    text[at..].chars().next().map_or(true, |c| !c.is_alphanumeric())
+    text[at..].chars().next().is_none_or(|c| !c.is_alphanumeric())
 }
 
 /// True when neither neighbour of [start, end) is alphanumeric or one of '.', ',', '-', '/'.
 fn whole_token(text: &str, start: usize, end: usize) -> bool {
     let ok = |c: char| !(c.is_alphanumeric() || matches!(c, '.' | ',' | '-' | '/'));
-    text[..start].chars().next_back().map_or(true, ok)
-        && text[end..].chars().next().map_or(true, ok)
+    text[..start].chars().next_back().is_none_or(ok)
+        && text[end..].chars().next().is_none_or(ok)
 }
 
 /// Applies the unit's conversion and validity rule. `rest` is the text after the unit.

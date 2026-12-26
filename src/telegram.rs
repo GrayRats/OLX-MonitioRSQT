@@ -79,7 +79,7 @@ impl Telegram {
     }
 
     /// One request. The second value says after which pause it may be repeated without the risk of a duplicate.
-    async fn call_once(&self, token: &str, method: &str, body: &Value, attempt: u32) -> std::result::Result<Value, (SendError, crate::diag::Failure, Option<Duration>)> {
+    async fn call_once(&self, token: &str, method: &str, body: &Value, attempt: u32) -> std::result::Result<Value, (SendError, Box<crate::diag::Failure>, Option<Duration>)> {
         let url = format!("{}/bot{}/{}", self.api, token, method);
         let shown = format!("{}/bot***/{}", self.api, method);
         let pause = crate::retry::backoff(self.retry_base, attempt);
@@ -88,7 +88,7 @@ impl Telegram {
             // nothing reached Telegram: safe to repeat. After a time-out the message may well have been delivered.
             let again = (e.is_connect() || !method.starts_with("send")).then_some(pause);
             let msg = crate::errors::net_message(e);
-            (SendError::Net(msg.clone()), crate::diag::Failure::net(crate::diag::Category::Telegram, "Telegram", method, &shown, kind, &msg), again)
+            (SendError::Net(msg.clone()), Box::new(crate::diag::Failure::net(crate::diag::Category::Telegram, "Telegram", method, &shown, kind, &msg)), again)
         };
         let resp = self.http.post(url).json(body).send().await.map_err(net)?;
         let http_status = resp.status().as_u16();
@@ -98,7 +98,7 @@ impl Telegram {
             return Ok(v["result"].clone());
         }
         let code = v["error_code"].as_u64().map(|c| c as u16).unwrap_or(http_status);
-        let failure = crate::diag::Failure::http(crate::diag::Category::Telegram, "Telegram", method, &shown, code, &raw);
+        let failure = Box::new(crate::diag::Failure::http(crate::diag::Category::Telegram, "Telegram", method, &shown, code, &raw));
         let text = v["description"].as_str().unwrap_or("unknown error");
         let shown_text = crate::errors::tg_description(text);
         Err(match code {
@@ -125,7 +125,7 @@ impl Telegram {
                     attempt += 1;
                 }
                 Err((e, failure, _)) => {
-                    crate::diag::report(failure);
+                    crate::diag::report(*failure);
                     return Err(e);
                 }
             }

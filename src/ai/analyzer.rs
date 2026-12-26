@@ -213,6 +213,7 @@ mod tests {
         running: AtomicUsize,
         peak: AtomicUsize,
         fail_title: Option<&'static str>,
+        asked: Mutex<String>,
         answer: Mutex<String>,
         delay: Duration,
     }
@@ -228,6 +229,7 @@ mod tests {
         }
         async fn analyze(&self, req: &AnalysisRequest) -> Result<String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.asked.lock().unwrap() = req.user.clone();
             let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
@@ -270,6 +272,16 @@ mod tests {
         let a = row.ai.unwrap();
         assert_eq!((a.score, a.verdict.as_str(), a.model.as_str()), (84, "good", "mock-1"));
         assert_eq!((a.pros, a.risks), (vec!["a".to_string()], vec!["b".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn the_model_gets_what_the_program_found_out_itself() {
+        let st = store_with(&["iPhone 13 128GB", "Айфон 13 128 гб", "iPhone 13 128GB czarny", "iPhone 13 128gb", "iPhone 14 128GB"]);
+        let (e, p) = (engine(&st), Mock::new(GOOD));
+        e.process(&job(1, "new"), &p).await.unwrap();
+        let asked = p.asked.lock().unwrap().clone();
+        assert!(asked.contains("\"local_analysis\"") && asked.contains("\"median\": 10.0") && asked.contains("\"count\": 3"), "{asked}");
+        assert!(asked.contains("not_stated"), "unknown is marked as unknown");
     }
 
     #[tokio::test]
