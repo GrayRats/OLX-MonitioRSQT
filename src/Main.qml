@@ -219,8 +219,10 @@ ApplicationWindow {
         onVisibleChanged: if (visible) { refreshKeepingScroll(); recount() }
 
         ListingsModel { id: lm }
+        // not Qt.callLater: a timer dies with its pane, a queued call would outlive a closed tab
+        Timer { id: refreshTimer; interval: 0; onTriggered: pane.refreshKeepingScroll() }
 
-        Connections { target: Backend; function onState_changed() { if (pane.visible) Qt.callLater(pane.refreshKeepingScroll) } }
+        Connections { target: Backend; function onState_changed() { if (pane.visible) refreshTimer.restart() } }
         Connections { target: lm; function onColumns_changed() { pane.cols = JSON.parse(lm.columns_json); Qt.callLater(table.forceLayout) } }
         Connections { target: lm; function onStats_changed() { Qt.callLater(pane.recount) } }
         Connections { target: lm; function onModelReset() { Qt.callLater(pane.recount) } }
@@ -390,7 +392,7 @@ ApplicationWindow {
             Layout.rightMargin: 8
             spacing: 12
             Label {
-                height: pane.search ? 36 : implicitHeight
+                height: pane.search ? 36 : undefined
                 verticalAlignment: Text.AlignVCenter
                 text: tx("Всего объявлений: ") + lm.total + "   ·   " + tx("Оценено AI: ") + lm.analyzed + "   ·   "
                     + tx("Шорт-лист (AI ≥ 80): ") + lm.shortlist + "   ·   " + tx("Высокий риск затрат: ") + lm.high_risk
