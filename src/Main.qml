@@ -162,6 +162,7 @@ ApplicationWindow {
         property string glyph: ""
         property string tip: ""
         implicitHeight: 46
+        width: root.iconTabWidth
         ToolTip.visible: hovered && tip !== ""
         ToolTip.delay: 300
         ToolTip.text: tip
@@ -212,13 +213,14 @@ ApplicationWindow {
         property int viewTotal: 0
         property int viewChecked: 0
         property var ctxKeys: []
+        readonly property var search: searchId > 0 ? (root.appState.searches.find(x => x.id === searchId) || null) : null
         spacing: 6
         function tx(s) { return root.tx(s) }
-        onVisibleChanged: if (visible) { lm.refresh(); recount() }
+        onVisibleChanged: if (visible) { refreshKeepingScroll(); recount() }
 
         ListingsModel { id: lm }
 
-        Connections { target: Backend; function onState_changed() { if (pane.visible) Qt.callLater(lm.refresh) } }
+        Connections { target: Backend; function onState_changed() { if (pane.visible) Qt.callLater(pane.refreshKeepingScroll) } }
         Connections { target: lm; function onColumns_changed() { pane.cols = JSON.parse(lm.columns_json); Qt.callLater(table.forceLayout) } }
         Connections { target: lm; function onStats_changed() { Qt.callLater(pane.recount) } }
         Connections { target: lm; function onModelReset() { Qt.callLater(pane.recount) } }
@@ -227,6 +229,15 @@ ApplicationWindow {
         Connections { target: root; function onColumnsApplied(json) { lm.set_columns(json) } }
         Connections { target: root; function onLayoutReset() { lm.reset_layout() } }
         Connections { target: root; function onKeysRemoved(keys) { pane.uncheck(keys) } }
+
+        // new data (older results loaded, a poll) resets the model: stay at the same place in the table
+        function refreshKeepingScroll() {
+            const x = table.contentX, y = table.contentY
+            lm.refresh()
+            table.forceLayout()
+            table.contentX = x
+            table.contentY = Math.max(0, Math.min(y, table.contentHeight - table.height))
+        }
 
         // ---- selection
         function keys() { return Object.keys(checked) }
@@ -304,7 +315,7 @@ ApplicationWindow {
             else if (action === "copy_links") Backend.bulk_links(j, "copy")
             else if (action === "open_links") Backend.bulk_links(j, "open")
             else if (action === "send_tg") Backend.bulk_send_tg(j)
-            else if (action === "compare") { root.statusOk = true; root.status = tx("AI сравнивает объявления…"); Backend.bulk_compare(j) }
+            else if (action === "compare") compareDlg.request(list, false)
         }
         function askDelete(list) { root.bulkPane = pane; deleteDlg.openFor(list || keys(), checkedCount - viewChecked) }
 
@@ -354,7 +365,8 @@ ApplicationWindow {
                 IconButton { glyph: "pin"; text: tx("Статус"); tip: tx("Сменить статус выбранных объявлений"); onClicked: statusMenu.popup() }
                 IconButton { glyph: "copy"; text: ""; tip: tx("Скопировать ссылки выбранных объявлений"); onClicked: pane.issue("copy_links") }
                 IconButton { glyph: "external"; text: ""; tip: tx("Открыть ссылки выбранных объявлений в браузере"); onClicked: pane.issue("open_links") }
-                IconButton { glyph: "sparkle"; text: "AI"; tip: tx("AI сравнит выбранные объявления (от 2 до 6)"); enabled: pane.checkedCount >= 2 && pane.checkedCount <= 6; onClicked: pane.issue("compare") }
+                IconButton { glyph: "sparkle"; text: "AI"; tip: tx("AI сравнит выбранные объявления (от 2 до 6)"); enabled: pane.checkedCount >= 2 && pane.checkedCount <= 6 && !compareDlg.busy; onClicked: pane.issue("compare") }
+                IconButton { glyph: "clock"; text: ""; tip: tx("История сравнений"); onClicked: historyDlg.openIt() }
                 IconButton { glyph: "send"; text: "TG"; tip: tx("Отправить выбранные объявления в Telegram-чат их поиска"); onClicked: pane.issue("send_tg") }
                 IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Удалить выбранные: они исчезнут из списков и поисков (вернуть можно в Настройках)"); onClicked: pane.askDelete() }
                 IconButton { glyph: "x"; text: ""; tip: tx("Снять выбор со всех объявлений"); onClicked: pane.clearChecked() }
@@ -372,11 +384,39 @@ ApplicationWindow {
             }
         }
 
-        Label {
+        Flow {
+            Layout.fillWidth: true
             Layout.leftMargin: 8
-            text: tx("Всего объявлений: ") + lm.total + "   ·   " + tx("Оценено AI: ") + lm.analyzed + "   ·   "
-                + tx("Шорт-лист (AI ≥ 80): ") + lm.shortlist + "   ·   " + tx("Высокий риск затрат: ") + lm.high_risk
-            font.bold: true
+            Layout.rightMargin: 8
+            spacing: 12
+            Label {
+                height: pane.search ? 36 : implicitHeight
+                verticalAlignment: Text.AlignVCenter
+                text: tx("Всего объявлений: ") + lm.total + "   ·   " + tx("Оценено AI: ") + lm.analyzed + "   ·   "
+                    + tx("Шорт-лист (AI ≥ 80): ") + lm.shortlist + "   ·   " + tx("Высокий риск затрат: ") + lm.high_risk
+                font.bold: true
+            }
+            Label {
+                visible: pane.search !== null
+                height: 36
+                verticalAlignment: Text.AlignVCenter
+                text: tx("загружено") + " " + (pane.search ? pane.search.total_listings : 0)
+            }
+            IconButton {
+                visible: pane.search !== null && pane.search.has_more === true
+                enabled: (root.appState.checking || []).indexOf(pane.searchId) < 0
+                glyph: "download"
+                text: tx("Загрузить ещё")
+                tip: tx("Загрузить более старые результаты этого поиска")
+                onClicked: Backend.load_more(String(pane.searchId))
+            }
+            Label {
+                visible: pane.search !== null && pane.search.has_more !== true && !!pane.search.seeded_at
+                height: 36
+                verticalAlignment: Text.AlignVCenter
+                color: root.th.muted
+                text: tx("все результаты загружены")
+            }
         }
 
         // Own header: Qt 6.12's HorizontalHeaderView crashed with a dynamic model here.
@@ -544,26 +584,38 @@ ApplicationWindow {
 
     // ------------------------------------------------ one tab per opened search (saved in ui.open_searches)
     property var openSearches: []
+    // The same ids for the two Repeaters (tab buttons and panes). Rows are only inserted and removed one by one:
+    // an array model would recreate every delegate and drop the ticks and filters of the other tabs.
+    ListModel { id: openTabs }
     readonly property var pageKeys: ["searches", "all", "fav"].concat(openSearches.map(i => "s:" + i), ["ai", "diag", "tg", "settings"])
+    /// `list` keeps the order of the tabs that stay; new ids come at the end.
+    // Result tabs share what the seven icon tabs (56 px each) do not need, but keep the number and the close
+    // button readable; then the bar scrolls. The icon tabs split the rest (1 px: the style overlaps tabs).
+    readonly property real searchTabWidth: Math.max(124, Math.min(260, (width - 7 * 56) / Math.max(1, openSearches.length)))
+    readonly property real iconTabWidth: Math.max(44, (width + 6 - openSearches.length * (searchTabWidth - 1)) / 7)
     function setOpenSearches(list) {
-        const current = pageKeys[tabs.currentIndex]
+        const old = openSearches
+        let current = pageKeys[tabs.currentIndex]
+        for (let i = openTabs.count - 1; i >= 0; --i) if (list.indexOf(openTabs.get(i).sid) < 0) openTabs.remove(i)
         openSearches = list
+        for (let i = openTabs.count; i < list.length; ++i) openTabs.append({ sid: list[i] })
         Backend.set_setting("ui.open_searches", JSON.stringify(list))
-        const idx = pageKeys.indexOf(current)
-        tabs.currentIndex = idx >= 0 ? idx : 1
+        if (pageKeys.indexOf(current) < 0) {
+            // the tab the user stood on is gone: the neighbouring result tab, else the list of searches
+            const at = old.indexOf(Number(String(current).slice(2)))
+            const near = old.slice(at + 1).concat(old.slice(0, at).reverse()).find(i => list.indexOf(i) >= 0)
+            current = near !== undefined ? "s:" + near : "searches"
+        }
+        tabs.currentIndex = pageKeys.indexOf(current)
     }
     function openSearch(id) {
         if (openSearches.indexOf(id) < 0) setOpenSearches(openSearches.concat([id]))
         tabs.currentIndex = pageKeys.indexOf("s:" + id)
     }
-    function closeSearch(id) {
-        const wasCurrent = pageKeys[tabs.currentIndex] === "s:" + id
-        setOpenSearches(openSearches.filter(i => i !== id))
-        if (wasCurrent) tabs.currentIndex = 1
-    }
+    function closeSearch(id) { setOpenSearches(openSearches.filter(i => i !== id)) }
     function searchName(id) {
-        for (const x of appState.searches) if (x.id === id) return "#" + id + " " + x.name
-        return "#" + id
+        for (const x of appState.searches) if (x.id === id) return x.name
+        return ""
     }
     function openLinks(urls) {
         if (urls.length === 0) { root.statusOk = false; root.status = tx("Нет ссылок для открытия"); return }
@@ -586,6 +638,7 @@ ApplicationWindow {
             root.statusOk = ok
             root.status = message
             if (ok && op === "save_search") searchDlg.close()
+            if (!ok && op === "save_search") searchDlg.formError = message
             if (ok && op === "add_bot") tokenField.text = ""
             if (ok && op === "ai_settings") Qt.callLater(root.aiLoaded)
             if (ok && op === "image_settings") { root.status = tx("Настройки изображений сохранены"); Qt.callLater(root.imagesLoaded) }
@@ -602,7 +655,7 @@ ApplicationWindow {
             else if (action === "copy_links") {
                 if (r.urls.length > 0) { root.copyToClipboard(r.urls.join("\n")); root.status = root.tx("Скопировано ссылок") + ": " + r.urls.length }
             } else if (action === "open_links") root.openLinks(r.urls)
-            else if (action === "compare" && r.text) compareDlg.openWith(r.text)
+            else if (action === "compare") compareDlg.answer(r)
             else if (action === "restore") { root.status = root.tx("Объявления возвращены в списки") + ": " + r.ok; Qt.callLater(root.infoChanged) }
             if (r.failed > 0 && action !== "compare") resultDlg.openWith(r)
         }
@@ -621,6 +674,15 @@ ApplicationWindow {
     signal imagesLoaded()
     property var tableWidths: ({})
     property string savedWidths: ""
+    // server timestamps (RFC 3339, possibly with nanoseconds) as a local date
+    function localDate(s) {
+        const d = new Date(String(s).replace(" ", "T").replace(/\.\d+/, ""))
+        return isNaN(d.getTime()) ? String(s) : Qt.formatDateTime(d, "dd.MM.yyyy HH:mm")
+    }
+    function priceText(price, currency) {
+        return price === null || price === undefined ? tx("цена не указана")
+             : price.toLocaleString(Qt.locale("ru_RU"), "f", price % 1 === 0 ? 0 : 2) + " " + (currency || "")
+    }
     function toneColor(t) { return t === "good" ? th.good : t === "info" ? th.info : t === "warn" ? th.warn : t === "bad" ? th.bad : th.text }
     function verdictRu(s) {
         return s >= 90 ? tx("Очень выгодное") : s >= 80 ? tx("Выгодное") : s >= 60 ? tx("Потенциально интересное")
@@ -655,7 +717,7 @@ ApplicationWindow {
                 root.catBusy = false
                 root.catAll = ok ? JSON.parse(json) : []
                 if (!ok) { root.statusOk = false; root.status = json }
-            }
+            } else if (kind === "similar") card.showSimilar(ok, json)
         }
     }
     Component.onCompleted: {
@@ -670,8 +732,9 @@ ApplicationWindow {
         reload()
         try {
             const ids = JSON.parse(Backend.get_setting("ui.open_searches") || "[]")
-            root.openSearches = ids.filter(i => appState.searches.some(x => x.id === i))
-        } catch (e) { root.openSearches = [] }
+            root.setOpenSearches(ids.filter((i, n) => ids.indexOf(i) === n && appState.searches.some(x => x.id === i)))
+            tabs.currentIndex = 0
+        } catch (e) { root.setOpenSearches([]) }
         try { root.tableWidths = JSON.parse(Backend.get_setting("table.widths") || "{}"); root.savedWidths = JSON.stringify(root.tableWidths) } catch (e) { root.tableWidths = ({}) }
         // restore the window size and the tab the user left open
         try {
@@ -689,24 +752,40 @@ ApplicationWindow {
         IconTab { glyph: "list"; tip: tx("Найденные объявления: все поиски вместе") }
         IconTab { glyph: "star-fill"; tip: tx("Избранное: объявления, отмеченные звездой") }
         Repeater {
-            model: root.openSearches
+            model: openTabs
             delegate: TabButton {
                 id: stab
-                required property int modelData
+                required property int sid
+                readonly property string name: root.searchName(sid)
                 implicitHeight: 46
+                leftPadding: 8
+                rightPadding: 6
+                width: root.searchTabWidth
+                Accessible.name: "#" + sid + " " + name
+                ToolTip.visible: hovered && !closeBtn.hovered && nameLabel.truncated
+                ToolTip.delay: 400
+                ToolTip.text: "#" + sid + " " + name
                 contentItem: RowLayout {
                     spacing: 6
-                    Item { Layout.fillWidth: true }
                     SvgIcon { name: "search"; size: 16; color: Qt.alpha(stab.palette.buttonText, 0.75); Layout.alignment: Qt.AlignVCenter }
-                    Label { text: root.searchName(stab.modelData); elide: Text.ElideRight; Layout.maximumWidth: 180; font.bold: stab.checked; color: stab.palette.buttonText; Layout.alignment: Qt.AlignVCenter }
+                    Label { id: idLabel; text: "#" + stab.sid; font.bold: stab.checked; color: stab.palette.buttonText; Layout.alignment: Qt.AlignVCenter }
+                    Label { id: nameLabel; Layout.fillWidth: true; Layout.minimumWidth: 0; text: stab.name; elide: Text.ElideRight; font.bold: stab.checked; color: stab.palette.buttonText; Layout.alignment: Qt.AlignVCenter }
                     ToolButton {
-                        implicitWidth: 26; implicitHeight: 26; padding: 0
-                        contentItem: SvgIcon { name: "x"; size: 14; color: stab.palette.buttonText; anchors.centerIn: parent }
-                        ToolTip.visible: hovered; ToolTip.delay: 400; ToolTip.text: root.tx("Закрыть вкладку поиска")
-                        onClicked: root.closeSearch(stab.modelData)
+                        id: closeBtn
+                        implicitWidth: 28
+                        implicitHeight: 28
+                        padding: 0
+                        Layout.alignment: Qt.AlignVCenter
+                        Accessible.name: root.tx("Закрыть вкладку поиска") + " #" + stab.sid
+                        background: Rectangle { radius: 4; color: closeBtn.down ? Qt.alpha(root.th.bad, 0.32) : closeBtn.hovered || closeBtn.visualFocus ? Qt.alpha(root.th.bad, 0.18) : "transparent" }
+                        contentItem: Item { SvgIcon { anchors.centerIn: parent; name: "x"; size: 14; color: closeBtn.hovered ? root.th.bad : stab.palette.buttonText } }
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 400
+                        ToolTip.text: root.tx("Закрыть вкладку поиска")
+                        onClicked: root.closeSearch(stab.sid)
                     }
-                    Item { Layout.fillWidth: true }
                 }
+                TapHandler { acceptedButtons: Qt.MiddleButton; onTapped: root.closeSearch(stab.sid) }
             }
         }
         IconTab { glyph: "sparkle"; tip: tx("AI-анализ: подключение, модели и результаты") }
@@ -823,8 +902,8 @@ ApplicationWindow {
         ListingsPane { searchId: 0 }
         ListingsPane { searchId: 0; favoritesOnly: true }
         Repeater {
-            model: root.openSearches
-            delegate: ListingsPane { required property int modelData; searchId: modelData }
+            model: openTabs
+            delegate: ListingsPane { required property int sid; searchId: sid }
         }
 
         // ------------------------------------------------ AI Setup Center
@@ -930,6 +1009,7 @@ ApplicationWindow {
                     }
                     Label { visible: aiScroll.visible && root.appState.ai && root.appState.ai.profile; text: tx("Профиль") + ": " + (root.appState.ai ? root.appState.ai.profile : ""); opacity: 0.7 }
                     Item { Layout.fillWidth: true }
+                    IconButton { glyph: "clock"; text: tx("История сравнений"); tip: tx("Сохранённые AI-сравнения объявлений"); onClicked: historyDlg.openIt() }
                     Switch { id: enabledSw; text: checked ? tx("включён") : tx("выключен (мониторинг работает без него)") }
                 }
 
@@ -1548,6 +1628,12 @@ ApplicationWindow {
                         goodSb.value = n.good_min_score || 80
                         riskCb.checked = n.ai_risk !== false
                         riskSb.value = n.risk_below_score !== undefined ? n.risk_below_score : 20
+                        photosBox.currentIndex = n.photos !== undefined ? n.photos : 0
+                        aiInfoCb.checked = n.ai_analysis === true
+                        aiFullCb.checked = n.ai_expanded === true
+                        attrsCb.checked = n.show_attrs === true
+                        maxAttrsSb.value = n.max_attrs || 6
+                        attrsOnlyF.text = n.attrs_only || ""
                     }
 
                     Component.onCompleted: load()
@@ -1612,6 +1698,56 @@ ApplicationWindow {
                             }
                         }
 
+                        Label { text: tx("Что включать в сообщение"); font.bold: true }
+
+                        RowLayout {
+                            Label { text: tx("Фотографии") }
+                            ComboBox {
+                                implicitHeight: 36
+                                id: photosBox
+                                implicitWidth: 220
+                                model: [tx("без фото"), tx("одно фото"), tx("два фото")]
+                            }
+                        }
+
+                        TCheck {
+                            id: aiInfoCb
+                            text: tx("AI-анализ объявления")
+                        }
+
+                        TCheck {
+                            id: aiFullCb
+                            Layout.leftMargin: 28
+                            text: tx("Подробный AI-анализ (плюсы, риски, затраты)")
+                            enabled: aiInfoCb.checked
+                        }
+
+                        RowLayout {
+                            TCheck {
+                                id: attrsCb
+                                text: tx("Параметры объявления, не больше")
+                            }
+                            SpinBox {
+                                implicitHeight: 36
+                                id: maxAttrsSb
+                                from: 1
+                                to: 12
+                                editable: true
+                                enabled: attrsCb.checked
+                            }
+                        }
+
+                        RowLayout {
+                            Label { text: tx("Только эти параметры"); Layout.leftMargin: 28 }
+                            TextField {
+                                implicitHeight: 36
+                                id: attrsOnlyF
+                                Layout.fillWidth: true
+                                enabled: attrsCb.checked
+                                placeholderText: tx("через запятую; пусто — все")
+                            }
+                        }
+
                         IconButton { glyph: "save";
                             text: tx("Сохранить")
                             onClicked: Backend.save_notify_settings(JSON.stringify({
@@ -1621,7 +1757,13 @@ ApplicationWindow {
                                 ai_good: goodCb.checked,
                                 good_min_score: goodSb.value,
                                 ai_risk: riskCb.checked,
-                                risk_below_score: riskSb.value
+                                risk_below_score: riskSb.value,
+                                photos: photosBox.currentIndex,
+                                ai_analysis: aiInfoCb.checked,
+                                ai_expanded: aiFullCb.checked,
+                                show_attrs: attrsCb.checked,
+                                max_attrs: maxAttrsSb.value,
+                                attrs_only: attrsOnlyF.text.trim()
                             }))
                         }
                     }
@@ -1822,7 +1964,6 @@ ApplicationWindow {
                     function load() {
                         var s = root.appState.images || ({})
                         imgCardCb.checked = s.card !== false
-                        imgTgCb.checked = s.telegram === true
                     }
 
                     Component.onCompleted: load()
@@ -1843,11 +1984,6 @@ ApplicationWindow {
                             text: tx("Показывать изображения в карточке объявления (первое и второе)")
                         }
 
-                        TCheck {
-                            id: imgTgCb
-                            text: tx("Прикреплять изображения (до двух) к уведомлениям Telegram")
-                        }
-
                         Label {
                             Layout.fillWidth: true
                             wrapMode: Text.Wrap
@@ -1857,7 +1993,7 @@ ApplicationWindow {
 
                         IconButton { glyph: "save";
                             text: tx("Сохранить")
-                            onClicked: Backend.save_image_settings(JSON.stringify({ card: imgCardCb.checked, telegram: imgTgCb.checked }))
+                            onClicked: Backend.save_image_settings(JSON.stringify({ card: imgCardCb.checked, telegram: (root.appState.images || {}).telegram === true }))
                         }
                     }
                 }
@@ -1915,6 +2051,15 @@ ApplicationWindow {
         readonly property bool shopOnly: kaspi && !classifieds
         property var selCats: []       // [{id, name}]
         property var region: null      // {id, name} | null
+        property string formError: ""
+        property int extraHours: 0     // a saved publication period that is not in the list
+        // fixed while the dialog is open: a state change must not reset the chosen site and recipient
+        property var domains: []
+        property var recipients: []    // [{id, text}]
+        function loadLists() {
+            domains = appState.domains.slice()
+            recipients = approvedTargets().map(t => ({ id: t.id, text: root.targetText(t) }))
+        }
         readonly property var sortKeys: ["newest", "price_asc", "price_desc", "relevance"]
 
         // category attributes (brand, model, year…): choices by definition key
@@ -1934,7 +2079,7 @@ ApplicationWindow {
         }
         function reloadAttrs() {
             root.attrError = ""
-            if (selCats.length === 0) { root.attrDefs = []; root.attrState = true; return }
+            if (selCats.length === 0 || shopOnly || (classifieds && selCats.length !== 1)) { root.attrDefs = []; root.attrState = true; return }
             root.attrBusy = true
             Backend.load_attributes(domBox.currentText, JSON.stringify(selCats.map(c => c.id)), false)
         }
@@ -1959,33 +2104,37 @@ ApplicationWindow {
         function domainChanged() { selCities = []; selCats = []; region = null; root.cityResults = []; root.cityQueried = false; root.catAll = []; attrVals = ({}); attrFrom = ({}); attrTo = ({}); root.attrDefs = [] }
         function openNew() {
             editId = 0
+            formError = ""; extraHours = 0; loadLists()
             nameF.text = ""; queryF.text = ""; minF.text = ""; maxF.text = ""
             distF.text = ""; exclF.text = ""; intF.value = 5; cityQ.text = ""
-            domBox.currentIndex = Math.max(0, appState.domains.indexOf("olx.pl"))
+            domBox.currentIndex = Math.max(0, domains.indexOf("olx.pl"))
             sortBox.currentIndex = 0; dropsBox.checked = true
             newBox.checked = false; usedBox.checked = false
             sellerBox.currentIndex = 0; exchBox.currentIndex = 0; pubBox.currentIndex = 0; pubFromF.text = ""; pubToF.text = ""
             selCities = []; selCats = []; region = null; root.cityResults = []; root.cityQueried = false; root.catAll = []
             attrVals = ({}); attrFrom = ({}); attrTo = ({}); root.attrDefs = []; attrsAll = false
-            tgtBox.currentIndex = approvedTargets().length > 0 ? 1 : 0
+            tgtBox.currentIndex = recipients.length > 0 ? 1 : 0
             open()
         }
         function openEdit(s) {
             editId = s.id
             const f = s.filters || {}
+            formError = ""; loadLists()
             nameF.text = s.name; queryF.text = s.query
             minF.text = s.min_price === null ? "" : String(s.min_price)
             maxF.text = s.max_price === null ? "" : String(s.max_price)
             distF.text = s.distance ? String(s.distance) : ""
             exclF.text = s.exclude; intF.value = Math.round(s.interval_s / 60); cityQ.text = ""
-            domBox.currentIndex = Math.max(0, appState.domains.indexOf(s.domain))
+            domBox.currentIndex = Math.max(0, domains.indexOf(s.domain))
             sortBox.currentIndex = Math.max(0, sortKeys.indexOf(s.sort))
             dropsBox.checked = s.notify_drops
             const st = f.states || []
             newBox.checked = st.indexOf("new") >= 0; usedBox.checked = st.indexOf("used") >= 0
             sellerBox.currentIndex = f.seller === "private" ? 1 : (f.seller === "business" ? 2 : 0)
             exchBox.currentIndex = f.exchange === true ? 1 : (f.exchange === false ? 2 : 0)
-            pubBox.currentIndex = Math.max(0, [null, 168, 720, 2160].indexOf(f.published_within_h))
+            const hours = f.published_within_h || 0
+            extraHours = hours > 0 && [168, 720, 2160].indexOf(hours) < 0 ? hours : 0
+            pubBox.currentIndex = extraHours > 0 ? 5 : Math.max(0, [null, 168, 720, 2160].indexOf(f.published_within_h))
             pubFromF.text = f.published_from || ""
             pubToF.text = f.published_to || ""
             if (f.published_from || f.published_to) pubBox.currentIndex = 4
@@ -1994,35 +2143,62 @@ ApplicationWindow {
             region = f.region_id ? { id: f.region_id, name: f.region_name || ("#" + f.region_id) } : null
             root.cityResults = []; root.cityQueried = false; root.catAll = []
             let i = 0
-            approvedTargets().forEach((t, k) => { if (t.id === s.target_id) i = k + 1 })
+            recipients.forEach((t, k) => { if (t.id === s.target_id) i = k + 1 })
             tgtBox.currentIndex = i
             attrsLoad(f.attrs); attrsAll = false; root.attrDefs = []
             reloadAttrs()
             open()
         }
         function num(t) { const v = parseFloat(t.replace(",", ".")); return isNaN(v) ? null : v }
+        // a date as the core reads it (ДД/ММ/ГГГГ, ДД/ММ/ГГ, ГГГГ-ММ-ДД) → timestamp, null if unreadable
+        function parseDay(t) {
+            let m = /^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/.exec(t), y, mo, d
+            if (m) { d = Number(m[1]); mo = Number(m[2]); y = Number(m[3]); if (m[3].length === 2) y += y < 70 ? 2000 : 1900 }
+            else {
+                m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(t)
+                if (!m) return null
+                y = Number(m[1]); mo = Number(m[2]); d = Number(m[3])
+            }
+            const v = new Date(Date.UTC(y, mo - 1, d))
+            return v.getUTCMonth() === mo - 1 && v.getUTCDate() === d ? v.getTime() : null
+        }
+        function problem() {
+            const lo = num(minF.text), hi = num(maxF.text)
+            if (lo !== null && hi !== null && lo > hi) return tx("Цена «от» больше цены «до»")
+            if (shopOnly || pubBox.currentIndex !== 4) return ""
+            const days = []
+            for (const text of [pubFromF.text.trim(), pubToF.text.trim()]) {
+                const day = text === "" ? null : parseDay(text)
+                if (text !== "" && day === null) return tx("Не понял дату публикации: нужен вид ДД/ММ/ГГГГ") + " («" + text + "»)"
+                days.push(day)
+            }
+            return days[0] !== null && days[1] !== null && days[0] > days[1] ? tx("Дата публикации «от» позже даты «до»") : ""
+        }
         function save() {
-            const tg = approvedTargets()
+            formError = problem()
+            if (formError !== "") return
             const states = []
             // real estate, services and the like have no condition: the site would refuse the filter
-            if (root.attrState && newBox.checked) states.push("new")
-            if (root.attrState && usedBox.checked) states.push("used")
+            if (!kaspi && root.attrState && newBox.checked) states.push("new")
+            if (!kaspi && root.attrState && usedBox.checked) states.push("used")
+            const range = !shopOnly && pubBox.currentIndex === 4
+            const reg = kaspi ? null : region
             Backend.save_search(JSON.stringify({
                 id: editId, name: nameF.text, domain: domBox.currentText, query: queryF.text,
                 min_price: num(minF.text), max_price: num(maxF.text),
-                distance: distF.text ? parseInt(distF.text) : null,
+                distance: !kaspi && distF.text ? parseInt(distF.text) : null,
                 sort: sortKeys[sortBox.currentIndex],
                 exclude: exclF.text, interval_s: intF.value * 60, notify_drops: dropsBox.checked,
-                target_id: tgtBox.currentIndex > 0 ? tg[tgtBox.currentIndex - 1].id : null,
+                target_id: tgtBox.currentIndex > 0 ? recipients[tgtBox.currentIndex - 1].id : null,
                 filters: {
                     cities: selCities, categories: selCats, states: states,
-                    region_id: region ? region.id : null, region_name: region ? region.name : null,
-                    seller: [null, "private", "business"][sellerBox.currentIndex],
-                    exchange: [null, true, false][exchBox.currentIndex],
-                    published_within_h: [null, 168, 720, 2160, null][pubBox.currentIndex],
-                    published_from: pubBox.currentIndex === 4 ? (pubFromF.text.trim() || null) : null,
-                    published_to: pubBox.currentIndex === 4 ? (pubToF.text.trim() || null) : null,
-                    attrs: attrsForSave()
+                    region_id: reg ? reg.id : null, region_name: reg ? reg.name : null,
+                    seller: shopOnly ? null : [null, "private", "business"][sellerBox.currentIndex],
+                    exchange: kaspi ? null : [null, true, false][exchBox.currentIndex],
+                    published_within_h: shopOnly ? null : [null, 168, 720, 2160, null, extraHours][pubBox.currentIndex],
+                    published_from: range ? (pubFromF.text.trim() || null) : null,
+                    published_to: range ? (pubToF.text.trim() || null) : null,
+                    attrs: shopOnly ? [] : attrsForSave()
                 }
             }))
         }
@@ -2032,9 +2208,24 @@ ApplicationWindow {
             IconButton { glyph: "x"; text: tx("Отмена"); DialogButtonBox.buttonRole: DialogButtonBox.RejectRole; onClicked: searchDlg.close() }
         }
 
+        Label {
+            id: formErrorLabel
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            visible: searchDlg.formError !== ""
+            height: visible ? implicitHeight : 0
+            wrapMode: Text.Wrap
+            color: root.th.bad
+            text: "⚠ " + searchDlg.formError
+        }
+
         ScrollView {
             id: dlgScroll
-            anchors.fill: parent
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.bottom: formErrorLabel.top
             contentWidth: availableWidth
             clip: true
 
@@ -2048,29 +2239,32 @@ ApplicationWindow {
                 ComboBox {
                     implicitHeight: 36
                     id: domBox
-                    model: appState.domains
+                    model: searchDlg.domains
                     Layout.fillWidth: true
                     onActivated: searchDlg.domainChanged()
                 }
                 Label { text: tx("Запрос") }
-                TextField { implicitHeight: 36; id: queryF; Layout.fillWidth: true; placeholderText: "iphone 12" }
-                Label { text: tx("Название") }
-                TextField { implicitHeight: 36; id: nameF; Layout.fillWidth: true; placeholderText: tx("(как запрос)") }
+                TextField { implicitHeight: 36; id: queryF; Layout.fillWidth: true; placeholderText: tx("например: iphone 12 128gb") }
+                Item { visible: root.hintsOn; implicitWidth: 1; implicitHeight: 1 }
+                Hint { text: tx("что искать: слова из объявления") }
+                Label { text: tx("Название поиска") }
+                TextField { implicitHeight: 36; id: nameF; Layout.fillWidth: true; placeholderText: tx("как у запроса, если пусто") }
+                Item { visible: root.hintsOn; implicitWidth: 1; implicitHeight: 1 }
+                Hint { text: tx("для списка и вкладки, на результаты не влияет") }
                 Label { text: tx("Цена от / до") }
                 RowLayout {
                     TextField { implicitHeight: 36; id: minF; Layout.fillWidth: true; placeholderText: tx("мин") }
                     TextField { implicitHeight: 36; id: maxF; Layout.fillWidth: true; placeholderText: tx("макс") }
                 }
 
-                Label { text: tx("Города"); Layout.alignment: Qt.AlignTop; visible: !searchDlg.classifieds }
+                Label { text: tx("Города"); Layout.alignment: Qt.AlignTop }
                 ColumnLayout {
-                    visible: !searchDlg.classifieds
                     Layout.fillWidth: true
                     spacing: 6
 
                     Label { text: tx("Выбрано для поиска:"); font.bold: true }
                     Label {
-                        visible: searchDlg.selCities.length === 0 && searchDlg.region === null
+                        visible: searchDlg.selCities.length === 0 && (searchDlg.region === null || searchDlg.kaspi)
                         text: tx("вся страна (ничего не выбрано)")
                         opacity: 0.6
                     }
@@ -2091,7 +2285,7 @@ ApplicationWindow {
                             }
                         }
                         IconButton {
-                            visible: searchDlg.region !== null
+                            visible: searchDlg.region !== null && !searchDlg.kaspi
                             glyph: "x"
                             iconSize: 14
                             implicitHeight: 32
@@ -2106,7 +2300,7 @@ ApplicationWindow {
                             implicitHeight: 36
                             id: cityQ
                             Layout.fillWidth: true
-                            placeholderText: tx("введите название города или региона")
+                            placeholderText: searchDlg.classifieds ? tx("введите название города") : tx("введите название города или региона")
                             onAccepted: if (text.length > 1) Backend.find_cities(domBox.currentText, text)
                             onTextChanged: if (text.length === 0) { root.cityResults = []; root.cityQueried = false }
                         }
@@ -2145,7 +2339,7 @@ ApplicationWindow {
                                         }
                                     }
                                     IconButton { glyph: "pin";
-                                        visible: modelData.region_id !== null
+                                        visible: !searchDlg.kaspi && !!modelData.region_id
                                         text: tx("весь регион")
                                         onClicked: {
                                             searchDlg.region = { id: modelData.region_id, name: modelData.region }
@@ -2176,11 +2370,11 @@ ApplicationWindow {
                     IconButton { glyph: "list"; text: tx("Выбрать…"); onClicked: catDlg.openFor(domBox.currentText) }
                 }
                 Item { visible: searchDlg.classifieds; implicitWidth: 1; implicitHeight: 1 }
-                Label { visible: searchDlg.classifieds && searchDlg.selCats.length === 0; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.bad; text: tx("Для Kaspi Объявлений выберите категорию") }
+                Label { visible: searchDlg.classifieds; Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.65; text: tx("Нужны слова в запросе или категория. Характеристики появятся после выбора ровно одной категории.") }
 
-                Label { text: tx("Характеристики"); Layout.alignment: Qt.AlignTop; visible: !searchDlg.kaspi }
+                Label { text: tx("Характеристики"); Layout.alignment: Qt.AlignTop; visible: !searchDlg.shopOnly }
                 ColumnLayout {
-                    visible: !searchDlg.kaspi
+                    visible: !searchDlg.shopOnly
                     Layout.fillWidth: true
                     spacing: 6
                     RowLayout {
@@ -2226,12 +2420,12 @@ ApplicationWindow {
                     TCheck { id: newBox; text: tx("Новый") }
                     TCheck { id: usedBox; text: tx("Б.У.") }
                 }
-                Label { text: tx("Продавец"); visible: !searchDlg.kaspi }
-                ComboBox { visible: !searchDlg.kaspi; implicitHeight: 36; id: sellerBox; Layout.fillWidth: true; model: [tx("любой"), tx("частное лицо"), tx("компания")] }
+                Label { text: tx("Продавец"); visible: !searchDlg.shopOnly }
+                ComboBox { visible: !searchDlg.shopOnly; implicitHeight: 36; id: sellerBox; Layout.fillWidth: true; model: [tx("любой"), tx("частное лицо"), tx("компания")] }
                 Label { text: tx("Обмен"); visible: !searchDlg.kaspi }
                 ComboBox { visible: !searchDlg.kaspi; implicitHeight: 36; id: exchBox; Layout.fillWidth: true; model: [tx("не важно"), tx("только обмен"), tx("скрыть обмен")] }
                 Label { text: tx("Опубликовано"); visible: !searchDlg.shopOnly }
-                ComboBox { visible: !searchDlg.shopOnly; implicitHeight: 36; id: pubBox; Layout.fillWidth: true; model: [tx("за всё время"), tx("за 7 дней"), tx("за 30 дней"), tx("за 3 месяца"), tx("от") + " – " + tx("до")] }
+                ComboBox { visible: !searchDlg.shopOnly; implicitHeight: 36; id: pubBox; Layout.fillWidth: true; model: [tx("за всё время"), tx("за 7 дней"), tx("за 30 дней"), tx("за 3 месяца"), tx("от") + " – " + tx("до")].concat(searchDlg.extraHours > 0 ? [tx("за") + " " + searchDlg.extraHours + " " + tx("ч")] : []) }
                 RowLayout {
                     visible: !searchDlg.shopOnly && pubBox.currentIndex === 4
                     Layout.columnSpan: 2
@@ -2240,8 +2434,8 @@ ApplicationWindow {
                 }
                 Label { text: tx("Исключить слова") }
                 TextField { implicitHeight: 36; id: exclF; Layout.fillWidth: true; placeholderText: tx("через запятую: etui, case") }
-                Label { text: tx("Сортировка") }
-                ComboBox { implicitHeight: 36; id: sortBox; Layout.fillWidth: true; model: [tx("Новые"), tx("Дешевле"), tx("Дороже"), tx("Релевантность")] }
+                Label { text: tx("Сортировка"); visible: !searchDlg.classifieds }
+                ComboBox { visible: !searchDlg.classifieds; implicitHeight: 36; id: sortBox; Layout.fillWidth: true; model: [tx("Новые"), tx("Дешевле"), tx("Дороже"), tx("Релевантность")] }
                 Label { text: tx("Интервал, мин") }
                 SpinBox { implicitHeight: 36; id: intF; from: 1; to: 1440; value: 5; editable: true }
                 Label { text: tx("Снижение цены") }
@@ -2251,7 +2445,7 @@ ApplicationWindow {
                     implicitHeight: 36
                     id: tgtBox
                     Layout.fillWidth: true
-                    model: [tx("— никому —")].concat(root.approvedTargets().map(t => root.targetText(t)))
+                    model: [tx("— никому —")].concat(searchDlg.recipients.map(t => t.text))
                 }
             }
         }
@@ -2584,6 +2778,13 @@ ApplicationWindow {
         height: Math.min(700, root.height - 40)
         property var d: null
         property var pane: null
+        property string listingKey: ""
+        property var similar: null        // answer of Backend.similar for listingKey
+        property bool oldShown: false
+        readonly property var older: d && d.ai_history ? d.ai_history : []
+        readonly property var similarItems: similar && similar.items ? similar.items.slice(0, 5) : []
+        readonly property var market: similar && similar.market ? similar.market : null
+        function kindText(k) { return k === "same_item" ? tx("тот же товар") : k === "same_model" ? tx("та же модель") : tx("похожее") }
         title: d ? d.row.title : ""
         readonly property var meta: { try { return d && d.row.ai && d.row.ai.meta ? JSON.parse(d.row.ai.meta) : null } catch (e) { return null } }
 
@@ -2592,10 +2793,23 @@ ApplicationWindow {
             const j = p.listingModel.details(key)
             if (j === "") { root.statusOk = false; root.status = tx("Объявление больше недоступно"); return }
             d = JSON.parse(j)
+            listingKey = key
+            similar = null
+            oldShown = false
+            cardScroll.ScrollBar.vertical.position = 0
             open()
+            Backend.similar(key)
+        }
+        function showSimilar(ok, json) {
+            if (!ok || !visible) return
+            const o = JSON.parse(json)
+            if (o.key !== listingKey) return
+            // the ad's own page has just been read: show what it added
+            if (o.details) { const j = pane.listingModel.details(listingKey); if (j !== "") d = JSON.parse(j) }
+            similar = o
         }
         footer: DialogButtonBox {
-            IconButton { glyph: "sparkle"; text: tx("Анализировать (AI)"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: Backend.analyze_keys(JSON.stringify([card.d.row.domain + ":" + card.d.row.listing_id])) }
+            IconButton { glyph: "sparkle"; text: card.d && card.d.row.ai ? tx("Обновить AI-анализ") : tx("Анализировать (AI)"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: Backend.analyze_keys(JSON.stringify([card.d.row.domain + ":" + card.d.row.listing_id])) }
             IconButton { glyph: "external"; text: tx("Открыть на OLX"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: Qt.openUrlExternally(card.d.row.url) }
             IconButton { glyph: "x"; text: tx("Закрыть"); DialogButtonBox.buttonRole: DialogButtonBox.RejectRole; onClicked: card.close() }
         }
@@ -2698,7 +2912,7 @@ ApplicationWindow {
                     Label { text: tx("Продавец"); opacity: 0.7 }
                     Label { text: card.d ? ((card.d.row.seller || "—") + (card.d.row.business === true ? tx(" (компания)") : "")) : "" }
                     Label { text: tx("Город"); opacity: 0.7 }
-                    Label { text: card.d ? (card.d.row.city || "—") : "" }
+                    Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d ? [card.d.row.city, card.d.address].filter(x => !!x).join(", ") || "—" : "" }
                     Label { text: tx("Источник"); opacity: 0.7 }
                     Label { text: card.d ? card.d.row.domain : "" }
                     Label { text: tx("Ссылка"); opacity: 0.7 }
@@ -2758,6 +2972,59 @@ ApplicationWindow {
                                 text: card.meta && card.meta.temperature !== undefined ? tx("температура") + " " + card.meta.temperature + (card.meta.top_p ? ", top_p " + card.meta.top_p : "") + ", " + tx("макс. токенов") + " " + card.meta.max_tokens + (card.meta.context_window ? ", " + tx("контекст") + " " + card.meta.context_window : "") + (card.meta.custom_prompt ? ", " + tx("свой промпт") : "") : "" }
                             Label { opacity: 0.7; visible: card.meta && card.meta.prompt_tokens !== null; text: tx("токены") }
                             Label { visible: card.meta && card.meta.prompt_tokens !== null; text: card.meta ? card.meta.prompt_tokens + " + " + card.meta.completion_tokens : "" }
+                        }
+                    }
+                }
+
+                IconButton {
+                    visible: card.older.length > 0
+                    glyph: card.oldShown ? "chevron-up" : "chevron-down"
+                    text: tx("Прежние оценки") + " (" + card.older.length + ")"
+                    onClicked: card.oldShown = !card.oldShown
+                }
+                Repeater {
+                    model: card.oldShown ? card.older : []
+                    delegate: ColumnLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Label { font.bold: true; text: root.localDate(modelData.analyzed_at) + "  ·  " + modelData.score + " / 100  ·  " + modelData.model }
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.8; text: modelData.summary }
+                    }
+                }
+
+                Label { text: tx("Похожие объявления"); font.bold: true; visible: similarBlock.visible }
+                ColumnLayout {
+                    id: similarBlock
+                    visible: card.market !== null || card.similarItems.length > 0
+                    Layout.fillWidth: true
+                    spacing: 4
+                    Label {
+                        visible: card.market !== null
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: card.market ? tx("Медиана рынка") + ": " + root.priceText(card.market.median, card.d ? card.d.row.currency : "")
+                            + (card.market.percent !== null && card.market.percent !== undefined ? "  ·  " + tx("это объявление") + ": " + (card.market.percent > 0 ? "+" : "") + Math.round(card.market.percent) + "%" : "")
+                            + "  ·  " + tx("объявлений") + ": " + card.market.count : ""
+                    }
+                    Repeater {
+                        model: card.similarItems
+                        delegate: ItemDelegate {
+                            id: simRow
+                            required property var modelData
+                            Layout.fillWidth: true
+                            Accessible.name: modelData.title
+                            ToolTip.visible: hovered && (modelData.reasons || []).length > 0
+                            ToolTip.delay: 400
+                            ToolTip.text: (modelData.reasons || []).join("\n")
+                            onClicked: card.openFor(card.pane, modelData.key)
+                            contentItem: RowLayout {
+                                spacing: 10
+                                Label { Layout.preferredWidth: 44; font.bold: true; text: simRow.modelData.score + "%" }
+                                Label { Layout.preferredWidth: 100; elide: Text.ElideRight; opacity: 0.7; text: card.kindText(simRow.modelData.kind) }
+                                Label { Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight; color: root.th.info; text: simRow.modelData.title + (simRow.modelData.city ? " · " + simRow.modelData.city : "") }
+                                Label { text: root.priceText(simRow.modelData.price, simRow.modelData.currency) }
+                            }
                         }
                     }
                 }
@@ -2854,15 +3121,154 @@ ApplicationWindow {
         anchors.centerIn: parent
         width: Math.min(760, root.width - 40)
         height: Math.min(640, root.height - 40)
-        property string text: ""
-        function openWith(t) { text = t; open() }
+        property var r: null           // the report shown
+        property var asked: []         // keys of the request in flight
+        property bool busy: false
+        property bool refreshing: false
+        property string error: ""
+        function setId(keys) { return (keys || []).slice().sort().join(",") }
+        function display(res) { r = res; error = ""; compareScroll.ScrollBar.vertical.position = 0; open() }
+        function request(keys, force) {
+            busy = true; refreshing = force; asked = keys; error = ""
+            root.statusOk = true; root.status = tx("AI сравнивает объявления…")
+            Backend.bulk_compare(JSON.stringify(keys), force)
+        }
+        function answer(res) {
+            busy = false
+            const same = r !== null && setId(r.keys) === setId(asked)
+            if (res.failed > 0 || !res.text) { if (same) error = res.summary; return }
+            // a refresh only replaces the report it was asked from; it never pops up over something else
+            if (!refreshing || (visible && same)) display(res)
+        }
         footer: DialogButtonBox {
-            IconButton { glyph: "copy"; text: tx("Копировать"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: root.copyToClipboard(compareDlg.text) }
+            IconButton { glyph: "copy"; text: tx("Копировать"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: root.copyToClipboard(compareDlg.r ? compareDlg.r.text : "") }
+            IconButton { glyph: "refresh"; text: tx("Обновить AI-анализ"); enabled: !compareDlg.busy && !!compareDlg.r && !!compareDlg.r.keys; DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: compareDlg.request(compareDlg.r.keys, true) }
+            IconButton { glyph: "clock"; text: tx("История сравнений"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: historyDlg.openIt() }
             IconButton { glyph: "check"; highlighted: true; text: tx("Закрыть"); DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole; onClicked: compareDlg.close() }
         }
-        contentItem: ScrollView {
+        contentItem: ColumnLayout {
+            spacing: 8
+            RowLayout {
+                visible: compareDlg.busy
+                BusyIndicator { running: compareDlg.busy; implicitWidth: 22; implicitHeight: 22 }
+                Label { text: tx("AI сравнивает объявления…") }
+            }
+            Label { visible: compareDlg.error !== ""; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.bad; text: "⚠ " + compareDlg.error }
+            ScrollView {
+                id: compareScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: availableWidth
+                clip: true
+                ColumnLayout {
+                    width: compareScroll.availableWidth
+                    spacing: 8
+                    Rectangle {
+                        visible: !!compareDlg.r && compareDlg.r.saved === true
+                        Layout.fillWidth: true
+                        implicitHeight: banner.implicitHeight + 16
+                        radius: 4
+                        color: Qt.alpha(root.th.info, 0.14)
+                        border.color: root.th.info
+                        Label {
+                            id: banner
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            wrapMode: Text.Wrap
+                            text: visible && compareDlg.r ? tx("Сохранённый отчёт от") + " " + root.localDate(compareDlg.r.created_at) + ", " + tx("модель") + " " + compareDlg.r.model : ""
+                        }
+                    }
+                    Label {
+                        visible: !!compareDlg.r && compareDlg.r.changed === true
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        color: root.th.warn
+                        text: "⚠ " + tx("Объявления изменились после этого отчёта: обновите AI-анализ")
+                    }
+                    Repeater {
+                        model: compareDlg.r && compareDlg.r.items ? compareDlg.r.items : []
+                        delegate: RowLayout {
+                            id: cmpRow
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 10
+                            Label { font.bold: true; text: cmpRow.modelData.position + "." }
+                            Label {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                elide: Text.ElideRight
+                                color: root.th.info
+                                font.underline: linkHover.hovered
+                                text: cmpRow.modelData.title
+                                Accessible.role: Accessible.Link
+                                Accessible.name: cmpRow.modelData.title
+                                HoverHandler { id: linkHover; cursorShape: Qt.PointingHandCursor }
+                                TapHandler { onTapped: Qt.openUrlExternally(cmpRow.modelData.url) }
+                                ToolTip.visible: linkHover.hovered
+                                ToolTip.delay: 400
+                                ToolTip.text: cmpRow.modelData.url
+                            }
+                            Label { text: root.priceText(cmpRow.modelData.price, cmpRow.modelData.currency) }
+                        }
+                    }
+                    TextArea { Layout.fillWidth: true; readOnly: true; wrapMode: TextEdit.Wrap; text: compareDlg.r ? compareDlg.r.text : ""; selectByMouse: true; background: null }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: historyDlg
+        title: tx("История сравнений")
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(700, root.width - 60)
+        height: Math.min(560, root.height - 60)
+        property var items: []
+        function reload() { try { items = JSON.parse(Backend.comparisons()) } catch (e) { items = [] } }
+        function openIt() { reload(); open() }
+        // shows a stored report; never asks the AI
+        function openOne(id) {
+            const j = Backend.comparison(String(id))
+            if (j === "") { root.statusOk = false; root.status = tx("Отчёт больше недоступен"); reload(); return }
+            close()
+            compareDlg.display(JSON.parse(j))
+        }
+        function remove(id) { root.confirm(tx("Удалить этот отчёт о сравнении?"), tx("Удалить"), function () { Backend.comparison_delete(String(id)); Qt.callLater(historyDlg.reload) }) }
+        footer: DialogButtonBox {
+            IconButton { glyph: "check"; highlighted: true; text: tx("Закрыть"); DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole; onClicked: historyDlg.close() }
+        }
+        contentItem: ListView {
             clip: true
-            TextArea { readOnly: true; wrapMode: TextEdit.Wrap; text: compareDlg.text; selectByMouse: true; background: null }
+            spacing: 8
+            model: historyDlg.items
+            ScrollBar.vertical: ScrollBar {}
+            delegate: Frame {
+                id: histRow
+                required property var modelData
+                width: ListView.view.width
+                RowLayout {
+                    anchors.fill: parent
+                    spacing: 8
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Label {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            font.bold: true
+                            text: root.localDate(histRow.modelData.created_at) + "  ·  " + histRow.modelData.model
+                                + (histRow.modelData.versions > 1 ? "  ·  " + tx("версий") + ": " + histRow.modelData.versions : "")
+                                + (histRow.modelData.current ? "  ·  " + tx("текущий") : "")
+                        }
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight; opacity: 0.8; text: (histRow.modelData.titles || []).map((t, n) => (n + 1) + ". " + t).join("\n") }
+                    }
+                    IconButton { glyph: "external"; text: tx("Открыть"); onClicked: historyDlg.openOne(histRow.modelData.id) }
+                    IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Удалить отчёт"); Accessible.name: tip; onClicked: historyDlg.remove(histRow.modelData.id) }
+                }
+            }
+            Label { anchors.centerIn: parent; visible: historyDlg.items.length === 0; opacity: 0.6; text: tx("Сравнений пока нет") }
         }
     }
 
