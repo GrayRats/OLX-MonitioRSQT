@@ -3,7 +3,7 @@
 //! AI columns are read from `ai_analysis`; nothing is shown (and nothing is invented) for ads
 //! that were not analysed.
 use crate::store::Store;
-use crate::verdict::{cost_level_ru, Verdict, SHORTLIST_MIN};
+use crate::verdict::{cost_level_label, Verdict, SHORTLIST_MIN};
 use anyhow::Result;
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,8 @@ pub struct ListingFilter {
     pub search_ids: Vec<i64>,
     #[serde(default)]
     pub favorites_only: bool,
+    /// Workflow status key (`watch`, `contacted`, …).
+    pub status: Option<String>,
     #[serde(default)]
     pub sort: String,
     #[serde(default)]
@@ -62,6 +64,8 @@ pub struct Ai {
     pub confidence: f64,
     pub analyzed_at: String,
     pub model: String,
+    /// What produced the analysis (JSON: provider, profile, parameters, duration); empty for old analyses.
+    pub meta: String,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -86,7 +90,22 @@ pub struct Row {
     pub first_price: Option<f64>,
     pub history_points: i64,
     pub favorite: bool,
+    /// Workflow status, one of [`STATUSES`].
+    pub status: String,
     pub ai: Option<Ai>,
+}
+
+/// Workflow statuses a user can put on a listing (global, like favourites).
+pub const STATUSES: &[&str] = &["new", "watch", "contacted", "rejected", "done"];
+
+pub fn status_label(s: &str) -> String {
+    crate::i18n::tr(match s {
+        "watch" => "Наблюдаю",
+        "contacted" => "Связался",
+        "rejected" => "Отклонено",
+        "done" => "Завершено",
+        _ => "Новое",
+    })
 }
 
 impl Row {
@@ -140,6 +159,7 @@ fn order_expr(key: &str) -> &'static str {
         "city" => "l.city COLLATE NOCASE",
         "price_history" => "(l.price - fp)",
         "source" => "l.domain",
+        "status" => "st",
         _ => "datetime(COALESCE(l.created, l.first_seen))", // "date" and default
     }
 }
@@ -149,7 +169,9 @@ const SELECT: &str = "SELECT l.domain, l.listing_id, l.search_id, l.title, l.url
     (SELECT ph.price FROM price_history ph WHERE ph.search_id=l.search_id AND ph.listing_id=l.listing_id AND ph.price IS NOT NULL ORDER BY ph.at ASC, ph.rowid ASC LIMIT 1) AS fp,
     (SELECT COUNT(*) FROM price_history ph WHERE ph.search_id=l.search_id AND ph.listing_id=l.listing_id AND ph.price IS NOT NULL) AS hn,
     a.score, a.verdict, a.summary, a.pros, a.risks, a.hidden_costs, a.cost_level, a.confidence, a.analyzed_at, a.model,
-    EXISTS(SELECT 1 FROM favorites fv WHERE fv.domain IS l.domain AND fv.listing_id = l.listing_id) AS fav
+    EXISTS(SELECT 1 FROM favorites fv WHERE fv.domain IS l.domain AND fv.listing_id = l.listing_id) AS fav,
+    COALESCE((SELECT m.status FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id = l.listing_id), 'new') AS st,
+    a.meta
   FROM listings l
   LEFT JOIN ai_analysis a ON a.domain IS l.domain AND a.listing_id = l.listing_id";
 
@@ -171,6 +193,7 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
             confidence: r.get(26)?,
             analyzed_at: r.get(27)?,
             model: r.get(28)?,
+            meta: r.get::<_, Option<String>>(31)?.unwrap_or_default(),
         }),
         None => None,
     };
@@ -195,6 +218,7 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         first_price: r.get(17)?,
         history_points: r.get(18)?,
         favorite: r.get::<_, i64>(29)? != 0,
+        status: r.get(30)?,
         ai,
     })
 }
@@ -225,6 +249,11 @@ impl Store {
                 w.raw(&format!("l.rowid = (SELECT MAX(x.rowid) FROM listings x WHERE x.domain IS l.domain AND x.listing_id = l.listing_id AND x.search_id IN ({ids}))"));
             }
             None => w.raw("l.rowid = (SELECT MAX(x.rowid) FROM listings x WHERE x.domain IS l.domain AND x.listing_id = l.listing_id)"),
+        }
+        // Excluded ("deleted") listings leave every list; their history stays in the database.
+        w.raw("NOT EXISTS(SELECT 1 FROM listing_meta x WHERE x.domain IS l.domain AND x.listing_id = l.listing_id AND x.excluded = 1)");
+        if let Some(st) = f.status.as_deref().filter(|s| STATUSES.contains(s)) {
+            w.bind("COALESCE((SELECT m.status FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id = l.listing_id), 'new') = ?", Value::Text(st.into()));
         }
         if f.favorites_only {
             w.raw("EXISTS(SELECT 1 FROM favorites fv WHERE fv.domain IS l.domain AND fv.listing_id = l.listing_id)");
@@ -273,10 +302,10 @@ impl Store {
         drop(c);
 
         // Text search is done here: SQLite's LIKE is only case-insensitive for ASCII, not Cyrillic.
-        let t = f.text.trim().to_lowercase();
+        let t = crate::text::fold(f.text.trim());
         if !t.is_empty() {
             rows.retain(|r| {
-                r.title.to_lowercase().contains(&t) || r.description.to_lowercase().contains(&t) || r.city.as_deref().is_some_and(|c| c.to_lowercase().contains(&t))
+                crate::text::fold(&r.title).contains(&t) || crate::text::fold(&r.description).contains(&t) || r.city.as_deref().is_some_and(|c| crate::text::fold(c).contains(&t))
             });
         }
         let stats = Stats {
@@ -352,6 +381,56 @@ impl Store {
         Ok(true)
     }
 
+    /// Add or remove a favourite explicitly (idempotent); the bulk actions use this, not the toggle.
+    pub fn fav_set(&self, domain: &str, listing_id: i64, on: bool) -> Result<()> {
+        let c = self.c();
+        if on {
+            c.execute("INSERT OR IGNORE INTO favorites(domain,listing_id,added_at) VALUES(?1,?2,?3)", rusqlite::params![domain, listing_id, chrono::Utc::now().to_rfc3339()])?;
+        } else {
+            c.execute("DELETE FROM favorites WHERE domain=?1 AND listing_id=?2", rusqlite::params![domain, listing_id])?;
+        }
+        Ok(())
+    }
+
+    /// Set the workflow status of a listing that exists in the database.
+    pub fn set_status(&self, domain: &str, listing_id: i64, status: &str) -> Result<()> {
+        anyhow::ensure!(STATUSES.contains(&status), "unknown status {status}");
+        let c = self.c();
+        anyhow::ensure!(Self::listing_exists(&c, domain, listing_id)?, "listing not found");
+        c.execute(
+            "INSERT INTO listing_meta(domain,listing_id,status,excluded,updated_at) VALUES(?1,?2,?3,0,?4)
+             ON CONFLICT(domain,listing_id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at",
+            rusqlite::params![domain, listing_id, status, chrono::Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Exclude ("delete") or restore a listing: excluded ones vanish from lists and searches ignore them.
+    pub fn set_excluded(&self, domain: &str, listing_id: i64, excluded: bool) -> Result<()> {
+        let c = self.c();
+        anyhow::ensure!(Self::listing_exists(&c, domain, listing_id)?, "listing not found");
+        c.execute(
+            "INSERT INTO listing_meta(domain,listing_id,status,excluded,updated_at) VALUES(?1,?2,'new',?3,?4)
+             ON CONFLICT(domain,listing_id) DO UPDATE SET excluded=excluded.excluded, updated_at=excluded.updated_at",
+            rusqlite::params![domain, listing_id, excluded as i64, chrono::Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Number of excluded listings (shown in Settings next to the "restore" button).
+    pub fn excluded_count(&self) -> Result<i64> {
+        Ok(self.c().query_row("SELECT COUNT(*) FROM listing_meta WHERE excluded=1", [], |r| r.get(0))?)
+    }
+
+    /// Bring every excluded listing back.
+    pub fn restore_excluded(&self) -> Result<usize> {
+        Ok(self.c().execute("UPDATE listing_meta SET excluded=0, updated_at=?1 WHERE excluded=1", [chrono::Utc::now().to_rfc3339()])?)
+    }
+
+    fn listing_exists(c: &rusqlite::Connection, domain: &str, listing_id: i64) -> Result<bool> {
+        Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM listings WHERE domain IS ?1 AND listing_id=?2)", rusqlite::params![domain, listing_id], |r| r.get::<_, i64>(0))? != 0)
+    }
+
     pub fn delete_setting(&self, key: &str) -> Result<()> {
         self.c().execute("DELETE FROM settings WHERE key=?1", [key])?;
         Ok(())
@@ -384,10 +463,11 @@ pub const COLUMNS: &[(&str, &str)] = &[
     ("date", "Дата"),
     ("price_history", "История цены"),
     ("source", "Источник"),
+    ("status", "Статус"),
 ];
 
-pub fn column_label(key: &str) -> &'static str {
-    COLUMNS.iter().find(|c| c.0 == key).map(|c| c.1).unwrap_or("")
+pub fn column_label(key: &str) -> String {
+    COLUMNS.iter().find(|c| c.0 == key).map(|c| crate::i18n::tr(c.1)).unwrap_or_default()
 }
 
 /// One table cell: shown text, hover text, a colour hint for the delegate and the row identity.
@@ -448,13 +528,13 @@ pub fn fmt_price(p: Option<f64>, cur: Option<&str>) -> String {
     }
 }
 
-pub fn state_label(s: Option<&str>) -> &'static str {
+pub fn state_label(s: Option<&str>) -> String {
     match s {
-        Some("new") => "Новый",
-        Some("used") => "Б.У.",
-        Some("damaged") => "Повреждённый",
-        Some("refurbished") => "Восстановленный",
-        _ => "—",
+        Some("new") => crate::i18n::tr("Новый"),
+        Some("used") => crate::i18n::tr("Б.У."),
+        Some("damaged") => crate::i18n::tr("Повреждённый"),
+        Some("refurbished") => crate::i18n::tr("Восстановленный"),
+        _ => "—".into(),
     }
 }
 
@@ -477,11 +557,11 @@ fn truncate(s: &str, n: usize) -> String {
 
 /// Multi-line explanation shown when hovering the AI score.
 pub fn ai_tooltip(a: &Ai) -> String {
-    let mut t = format!("{} — {}\n{}", a.score, Verdict::from_score(a.score).label_ru(), a.summary);
-    let list = |title: &str, v: &[String]| if v.is_empty() { String::new() } else { format!("\n{title}:\n• {}", v.join("\n• ")) };
+    let mut t = format!("{} — {}\n{}", a.score, Verdict::from_score(a.score).label(), a.summary);
+    let list = |title: &str, v: &[String]| if v.is_empty() { String::new() } else { format!("\n{}:\n• {}", crate::i18n::tr(title), v.join("\n• ")) };
     t += &list("Преимущества", &a.pros);
     t += &list("Риски", &a.risks);
-    t += &format!("\nСкрытые затраты: {}\nУверенность модели: {:.0}%", cost_level_ru(&a.cost_level).to_lowercase(), a.confidence * 100.0);
+    t += &format!("\n{}: {}\n{}: {:.0}%", crate::i18n::tr("Скрытые затраты"), cost_level_label(&a.cost_level).to_lowercase(), crate::i18n::tr("Уверенность модели"), a.confidence * 100.0);
     t
 }
 
@@ -495,17 +575,16 @@ pub fn cell(r: &Row, col: &str) -> CellData {
         "price" => {
             c.display = fmt_price(r.price, r.currency.as_deref());
             if r.price_local.is_some() && r.price_local != r.price {
-                c.tooltip = format!("≈ {} (в местной валюте)", fmt_price(r.price_local, None));
+                c.tooltip = crate::i18n::trf("≈ {0} (в местной валюте)", &[&fmt_price(r.price_local, None)]);
             }
         }
-        "state" => c.display = state_label(r.state.as_deref()).into(),
+        "state" => c.display = state_label(r.state.as_deref()),
         "exchange" => {
-            c.display = match r.exchange {
+            c.display = crate::i18n::tr(match r.exchange {
                 Some(true) => "Да",
                 Some(false) => "Нет",
                 None => "Неизвестно",
-            }
-            .into();
+            });
             if r.exchange == Some(true) {
                 c.tone = "info".into();
             }
@@ -518,12 +597,12 @@ pub fn cell(r: &Row, col: &str) -> CellData {
             }
             None => {
                 c.display = "—".into();
-                c.tooltip = "Объявление ещё не анализировалось".into();
+                c.tooltip = crate::i18n::tr("Объявление ещё не анализировалось");
             }
         },
         "verdict" => {
             if let Some(a) = &r.ai {
-                c.display = Verdict::from_score(a.score).label_ru().into();
+                c.display = Verdict::from_score(a.score).label();
                 c.tone = ai_tone(a.score).into();
                 c.tooltip = a.summary.clone();
             } else {
@@ -540,12 +619,12 @@ pub fn cell(r: &Row, col: &str) -> CellData {
                 c.display = a.risks.join("; ");
                 c.tooltip = format!("• {}", a.risks.join("\n• "));
             }
-            Some(_) => c.display = "не выявлены".into(),
+            Some(_) => c.display = crate::i18n::tr("не выявлены"),
             None => c.display = "—".into(),
         },
         "hidden_costs" => match &r.ai {
             Some(a) => {
-                c.display = cost_level_ru(&a.cost_level).into();
+                c.display = cost_level_label(&a.cost_level);
                 c.tone = match a.cost_level.as_str() {
                     "high" => "bad",
                     "medium" => "warn",
@@ -565,14 +644,30 @@ pub fn cell(r: &Row, col: &str) -> CellData {
                 let pct = (now - first) / first * 100.0;
                 c.display = format!("{} → {} ({:+.0}%)", fmt_price(Some(first), None), fmt_price(Some(now), None), pct);
                 c.tone = if now < first { "good" } else { "bad" }.into();
-                c.tooltip = format!("Изменений цены: {}", r.history_points - 1);
+                c.tooltip = crate::i18n::trf("Изменений цены: {0}", &[&(r.history_points - 1)]);
             }
             _ => c.display = "—".into(),
         },
         "source" => c.display = r.domain.clone(),
+        "status" => {
+            c.display = status_label(&r.status);
+            c.tone = match r.status.as_str() {
+                "watch" => "info",
+                "contacted" => "warn",
+                "rejected" => "bad",
+                "done" => "good",
+                _ => "",
+            }
+            .into();
+        }
         _ => {}
     }
     c
+}
+
+#[cfg(test)]
+pub(crate) fn test_fixture() -> Store {
+    tests::fixture()
 }
 
 #[cfg(test)]
@@ -581,7 +676,7 @@ mod tests {
     use crate::store::Search;
 
     /// Store with two searches (olx.pl and olx.kz) and a handful of listings + AI rows.
-    fn fixture() -> Store {
+    pub(super) fn fixture() -> Store {
         let st = Store::memory().unwrap();
         for (name, domain) in [("a", "olx.pl"), ("b", "olx.kz"), ("c", "olx.pl")] {
             st.add_search(&Search { name: name.into(), domain: domain.into(), query: "q".into(), sort: "newest".into(), interval_s: 300, active: true, ..Default::default() }).unwrap();
@@ -655,6 +750,10 @@ mod tests {
         assert_eq!(q(&st, ListingFilter { text: "ВЕЛОСИПЕД".into(), ..Default::default() }).0, vec![1]);
         assert_eq!(q(&st, ListingFilter { text: "алматы".into(), ..Default::default() }).0, vec![9]);
         assert_eq!(q(&st, ListingFilter { text: "ROWER".into(), ..Default::default() }).1.total, 2);
+        // diacritics: Polish city typed without them, and the other way round
+        assert_eq!(q(&st, ListingFilter { text: "lodz".into(), ..Default::default() }).1.total, 1, "«lodz» finds «Łódź»");
+        assert_eq!(q(&st, ListingFilter { text: "Łódź".into(), ..Default::default() }).1.total, 1);
+        assert_eq!(q(&st, ListingFilter { text: "dzieciecy".into(), ..Default::default() }).1.total, 1, "«dzieciecy» finds «dziecięcy»");
     }
 
     #[test]

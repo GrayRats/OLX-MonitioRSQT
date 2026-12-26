@@ -62,10 +62,32 @@ impl Engine {
             return Ok(Outcome::Cached);
         }
         let history = self.store.price_history_of(row.search_id, row.listing_id)?;
-        let req = super::build_request(super::listing_payload(&row, &history));
-        let raw = provider.analyze(&req).await?;
-        let analysis = scoring::validate(&raw, &model, &chrono::Utc::now().to_rfc3339())?;
+        let settings = AiSettings::load(&self.store);
+        let req = super::build_request_for(&settings, super::listing_payload(&row, &history));
+        let started = Instant::now();
+        let mut usage = super::setup::Usage { provider: settings.provider.clone(), model: model.clone(), kind: "analyze".into(), profile: super::setup::active_profile(&self.store), ..Default::default() };
+        let done = match provider.complete(&req).await {
+            Ok(c) => {
+                usage.prompt_tokens = c.prompt_tokens;
+                usage.completion_tokens = c.completion_tokens;
+                usage.cost = super::setup::cost_of(&settings, c.prompt_tokens, c.completion_tokens);
+                match scoring::validate(&c.text, &model, &chrono::Utc::now().to_rfc3339()) {
+                    Ok(a) => Ok((a, c)),
+                    Err(e) => {
+                        let ev = crate::diag::report(crate::diag::Failure::kind(crate::diag::Category::Api, &settings.provider, "parse", &settings.endpoint, "api_bad_format", &e.to_string()).with_body(&c.text));
+                        Err(anyhow!("{}: {}", ev.title, ev.cause))
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        };
+        usage.ms = started.elapsed().as_millis() as i64;
+        usage.ok = done.is_ok();
+        let _ = self.store.ai_usage_add(&usage);
+        let (analysis, c) = done?;
         self.store.ai_save(&job.domain, job.listing_id, &analysis, &hash)?;
+        let meta = super::setup::meta_json(&settings, &usage.profile, &model, usage.ms, c.prompt_tokens, c.completion_tokens);
+        let _ = self.store.ai_set_meta(&job.domain, job.listing_id, &meta);
         Ok(Outcome::Analyzed(analysis.score))
     }
 
@@ -135,7 +157,7 @@ impl Engine {
             tokio::spawn(async move {
                 let res = match tokio::time::timeout(limit, me.process(&job, provider.as_ref())).await {
                     Ok(r) => r,
-                    Err(_) => Err(anyhow!("время анализа истекло")),
+                    Err(_) => Err(anyhow!("{}", crate::i18n::tr("время анализа истекло"))),
                 };
                 match res {
                     Ok(outcome) => {

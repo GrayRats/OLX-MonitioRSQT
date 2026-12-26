@@ -36,6 +36,9 @@ pub struct Filters {
     pub seller: Option<String>,
     #[serde(default)]
     pub published_within_h: Option<i64>,
+    /// Category-dependent attributes (brand, model, year…). Searches saved before 0.5 have none.
+    #[serde(default)]
+    pub attrs: Vec<crate::olx::attrs::AttrFilter>,
 }
 
 /// Upper bound for city × category requests per run (keeps polling polite).
@@ -55,7 +58,7 @@ pub fn build_queries(s: &crate::store::Search) -> anyhow::Result<Vec<Query>> {
         vec![s.category_id]
     };
     if cities.len() * cats.len() > MAX_COMBOS {
-        anyhow::bail!("слишком много комбинаций город × категория ({}), максимум {MAX_COMBOS}", cities.len() * cats.len());
+        anyhow::bail!("{}", crate::i18n::trf("слишком много комбинаций город × категория ({0}), максимум {1}", &[&(cities.len() * cats.len()), &MAX_COMBOS]));
     }
     let mut out = vec![];
     for c in &cities {
@@ -71,6 +74,7 @@ pub fn build_queries(s: &crate::store::Search) -> anyhow::Result<Vec<Query>> {
                 region_id: if c.is_none() { f.region_id } else { None },
                 states: f.states.clone(),
                 seller: f.seller.clone(),
+                attrs: crate::olx::attrs::query_params(&f.attrs, *k),
                 // polling always reads newest-first, whatever sort the user picked
                 sort: Sort::Newest,
             });
@@ -88,11 +92,11 @@ pub fn merge_unique(pages: Vec<Vec<Listing>>) -> Vec<Listing> {
 /// Local filters: exclude words always, the rest as configured. Unknown values (e.g. exchange not
 /// stated by the ad) are never used to drop a listing unless the filter explicitly asks for them.
 pub fn apply_client(items: Vec<Listing>, f: &Filters, exclude: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<Listing> {
-    let words: Vec<String> = exclude.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect();
+    let words: Vec<String> = exclude.split(',').map(|w| crate::text::fold(w.trim())).filter(|w| !w.is_empty()).collect();
     items
         .into_iter()
         .filter(|l| {
-            let t = l.title.to_lowercase();
+            let t = crate::text::fold(&l.title);
             if words.iter().any(|w| t.contains(w)) {
                 return false;
             }
@@ -149,6 +153,18 @@ mod tests {
     }
 
     #[test]
+    fn exclude_words_ignore_case_and_diacritics_in_every_market_language() {
+        let now = chrono::Utc::now();
+        let items = vec![l(1, "Rower USZKODZONY rama"), l(2, "Telefon stricată ecranul"), l(3, "Велосипед ёлка"), l(4, "Rower w dobrym stanie"), l(5, "Bicicletă bună")];
+        let kept = |ex: &str| apply_client(items.clone(), &Filters::default(), ex, now).into_iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(kept("uszkodzony"), vec![2, 3, 4, 5]);
+        assert_eq!(kept("STRICATA, defect"), vec![1, 3, 4, 5], "Romanian: «stricata» matches «stricată»");
+        assert_eq!(kept("елка"), vec![1, 2, 4, 5], "Russian ё/е");
+        assert_eq!(kept("bicicleta"), vec![1, 2, 3, 4], "«bicicleta» matches «Bicicletă»");
+        assert_eq!(kept("stanie, bună"), vec![1, 2, 3], "the word «bună» typed with its diacritic matches the same title, both sides are folded");
+    }
+
+    #[test]
     fn client_filters() {
         let now = chrono::Utc::now();
         let mut ex = l(1, "Zamiana na iphone");
@@ -165,5 +181,32 @@ mod tests {
         assert_eq!(ids(apply_client(all(), &Filters { published_within_h: Some(24), ..Default::default() }, "", now)), vec![1, 2, 4]);
         assert_eq!(ids(apply_client(all(), &Filters { seller: Some("private".into()), ..Default::default() }, "", now)), vec![1, 2, 3]);
         assert_eq!(ids(apply_client(all(), &Filters::default(), "zamiana, biz", now)), vec![2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod attr_tests {
+    use super::*;
+    use crate::olx::attrs::AttrFilter;
+
+    #[test]
+    fn queries_carry_only_the_attributes_of_their_own_category() {
+        let mut s = crate::store::Search { domain: "olx.kz".into(), query: "x".into(), ..Default::default() };
+        s.filters.categories = vec![CategoryRef { id: 1107, name: "Toyota".into() }, CategoryRef { id: 85, name: "Phones".into() }];
+        s.filters.attrs = vec![
+            AttrFilter { key: "filter_enum_model".into(), values: vec!["camry".into()], category_id: Some(1107), ..Default::default() },
+            AttrFilter { key: "filter_enum_mobile_phone_manufacturer".into(), values: vec!["2065".into()], category_id: Some(85), ..Default::default() },
+        ];
+        let qs = build_queries(&s).unwrap();
+        let keys = |cat: i64| qs.iter().find(|q| q.category_id == Some(cat)).unwrap().attrs.iter().map(|a| a.0.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(1107), ["filter_enum_model[0]"]);
+        assert_eq!(keys(85), ["filter_enum_mobile_phone_manufacturer[0]"]);
+    }
+
+    #[test]
+    fn a_search_without_attributes_builds_the_same_queries_as_before() {
+        let mut s = crate::store::Search { domain: "olx.kz".into(), query: "x".into(), ..Default::default() };
+        s.filters.categories = vec![CategoryRef { id: 44, name: "Phones".into() }];
+        assert!(build_queries(&s).unwrap().iter().all(|q| q.attrs.is_empty()));
     }
 }

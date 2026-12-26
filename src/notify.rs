@@ -1,9 +1,10 @@
 //! What the bot says: notification texts, AI reports, inline keyboards and the user's notification settings.
 //! Pure functions (no network) so every text is unit-tested.
+use crate::i18n::{tr, trf};
 use crate::listings::{fmt_price, state_label, Ai, Row};
 use crate::store::{Pending, Search, Store};
 use crate::telegram::escape_html;
-use crate::verdict::{cost_level_ru, Verdict};
+use crate::verdict::{cost_level_label, Verdict};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -53,11 +54,11 @@ impl NotifySettings {
         }
     }
     /// Does an automatic analysis deserve a follow-up message? Returns the headline if so.
-    pub fn ai_followup(&self, a: &Ai) -> Option<&'static str> {
+    pub fn ai_followup(&self, a: &Ai) -> Option<String> {
         if self.ai_good && a.score >= self.good_min_score {
-            Some("🔥 AI: выгодное предложение")
+            Some(format!("🔥 {}", tr("AI: выгодное предложение")))
         } else if self.ai_risk && (a.score < self.risk_below_score || a.cost_level == "high") {
-            Some("⚠️ AI: высокий риск")
+            Some(format!("⚠️ {}", tr("AI: высокий риск")))
         } else {
             None
         }
@@ -78,7 +79,7 @@ pub fn bullets(items: &[String], max_items: usize, max_chars: usize) -> String {
     }
     let omitted = non_empty.len().saturating_sub(max_items);
     if omitted > 0 {
-        lines.push(format!("… и ещё {omitted}"));
+        lines.push(trf("… и ещё {0}", &[&omitted]));
     }
     lines.join("\n")
 }
@@ -89,21 +90,21 @@ fn link(url: &str, title: &str) -> String {
 
 /// The AI part of a message: score, verdict, summary, pros, risks and hidden costs.
 pub fn ai_block(a: &Ai) -> String {
-    let mut t = format!("🤖 <b>{}/100</b> — {}", a.score, Verdict::from_score(a.score).label_ru());
+    let mut t = format!("🤖 <b>{}/100</b> — {}", a.score, Verdict::from_score(a.score).label());
     if !a.summary.trim().is_empty() {
         t += &format!("\n<i>{}</i>", escape_html(&a.summary.chars().take(300).collect::<String>()));
     }
     if !a.pros.is_empty() {
-        t += &format!("\n✅ <b>Преимущества</b>\n{}", bullets(&a.pros, 3, 120));
+        t += &format!("\n✅ <b>{}</b>\n{}", tr("Преимущества"), bullets(&a.pros, 3, 120));
     }
     if !a.risks.is_empty() {
-        t += &format!("\n⚠️ <b>Риски</b>\n{}", bullets(&a.risks, 3, 120));
+        t += &format!("\n⚠️ <b>{}</b>\n{}", tr("Риски"), bullets(&a.risks, 3, 120));
     }
-    t += &format!("\n💸 <b>Скрытые затраты</b>: {}", cost_level_ru(&a.cost_level).to_lowercase());
+    t += &format!("\n💸 <b>{}</b>: {}", tr("Скрытые затраты"), cost_level_label(&a.cost_level).to_lowercase());
     if !a.hidden_costs.is_empty() {
         t += &format!("\n{}", bullets(&a.hidden_costs, 3, 120));
     }
-    t += &format!("\nУверенность модели: {:.0}%", a.confidence * 100.0);
+    t += &format!("\n{}: {:.0}%", tr("Уверенность модели"), a.confidence * 100.0);
     t
 }
 
@@ -129,9 +130,9 @@ pub fn listing_message(s: &Search, p: &Pending, ai: Option<&Ai>) -> String {
     let head = match (p.old_price, p.reappeared) {
         (Some(old), re) => {
             let pct = l.price.filter(|_| old > 0.0).map(|n| format!(" ({:+.0}%)", (n - old) / old * 100.0)).unwrap_or_default();
-            format!("{}📉 <b>Цена снижена</b>: {} → <b>{}</b>{}", if re { "♻️ Снова в выдаче · " } else { "" }, escape_html(&fmt_price(Some(old), cur)), price, pct)
+            format!("{}📉 <b>{}</b>: {} → <b>{}</b>{}", if re { format!("♻️ {} · ", tr("Снова в выдаче")) } else { String::new() }, tr("Цена снижена"), escape_html(&fmt_price(Some(old), cur)), price, pct)
         }
-        (None, true) => format!("♻️ <b>Снова в выдаче</b> · {price}"),
+        (None, true) => format!("♻️ <b>{}</b> · {price}", tr("Снова в выдаче")),
         (None, false) => format!("🆕 <b>{price}</b>"),
     };
     let mut meta = vec![];
@@ -143,7 +144,7 @@ pub fn listing_message(s: &Search, p: &Pending, ai: Option<&Ai>) -> String {
         meta.push(st.to_string());
     }
     if l.exchange == Some(true) {
-        meta.push("🔄 обмен".into());
+        meta.push(format!("🔄 {}", tr("обмен")));
     }
     let mut t = format!("{head}\n{}", link(&l.url, &l.title));
     if !meta.is_empty() {
@@ -161,21 +162,43 @@ pub fn short_ref(domain: &str, id: i64) -> String {
     format!("{}:{id}", domain.strip_prefix("olx.").unwrap_or(domain))
 }
 
+/// A listing shared by hand ("send to Telegram" in the GUI): link, price, place, condition and the
+/// AI block when there is one.
+pub fn share_message(r: &Row) -> String {
+    let mut t = format!("📌 {}\n<b>{}</b>", link(&r.url, &r.title), escape_html(&fmt_price(r.price, r.currency.as_deref())));
+    let mut meta = vec![];
+    if let Some(c) = r.city.as_deref().filter(|c| !c.is_empty()) {
+        meta.push(format!("📍 {}", escape_html(c)));
+    }
+    let st = state_label(r.state.as_deref());
+    if st != "—" {
+        meta.push(st.to_string());
+    }
+    if !meta.is_empty() {
+        t += &format!("\n{}", meta.join(" · "));
+    }
+    if let Some(a) = &r.ai {
+        t += &format!("\n\n{}", ai_block(a));
+    }
+    t += &format!("\n<code>{}</code>", short_ref(&r.domain, r.listing_id));
+    clip(t)
+}
+
 /// Result of an analysis (follow-up message or an answer to `/ai`).
 pub fn ai_report(r: &Row, headline: &str) -> String {
     let mut t = format!("{headline}\n{}\n{}", link(&r.url, &r.title), escape_html(&fmt_price(r.price, r.currency.as_deref())));
     match &r.ai {
         Some(a) => t += &format!("\n\n{}", ai_block(a)),
-        None => t += "\n\nАнализа пока нет.",
+        None => t += &format!("\n\n{}", tr("Анализа пока нет.")),
     }
     clip(t)
 }
 
 /// Inline buttons under a listing message: favourite toggle and (on demand) AI analysis.
 pub fn keyboard(domain: &str, id: i64, favorite: bool, analysed: bool, ai_available: bool) -> Value {
-    let mut row = vec![json!({"text": if favorite { "★ Из избранного" } else { "⭐ В избранное" }, "callback_data": format!("fav:{domain}:{id}")})];
+    let mut row = vec![json!({"text": if favorite { format!("★ {}", tr("Из избранного")) } else { format!("⭐ {}", tr("В избранное")) }, "callback_data": format!("fav:{domain}:{id}")})];
     if ai_available {
-        row.push(json!({"text": if analysed { "🔁 Анализ заново" } else { "🤖 Анализ" }, "callback_data": format!("ai:{domain}:{id}")}));
+        row.push(json!({"text": if analysed { format!("🔁 {}", tr("Анализ заново")) } else { format!("🤖 {}", tr("Анализ")) }, "callback_data": format!("ai:{domain}:{id}")}));
     }
     json!({"inline_keyboard": [row]})
 }
@@ -298,10 +321,10 @@ mod tests {
         assert!(s.allows(&pend(1.0, None, false)) && s.allows(&pend(1.0, Some(2.0), false)) && s.allows(&pend(1.0, None, true)));
         let off = NotifySettings { new_listing: false, price_drop: false, reappeared: false, ..Default::default() };
         assert!(!off.allows(&pend(1.0, None, false)) && !off.allows(&pend(1.0, Some(2.0), false)) && !off.allows(&pend(1.0, None, true)));
-        assert_eq!(s.ai_followup(&ai(80, "low")), Some("🔥 AI: выгодное предложение"));
+        assert_eq!(s.ai_followup(&ai(80, "low")).as_deref(), Some("🔥 AI: выгодное предложение"));
         assert_eq!(s.ai_followup(&ai(79, "low")), None, "79 is below the default 80");
-        assert_eq!(s.ai_followup(&ai(50, "high")), Some("⚠️ AI: высокий риск"), "high hidden costs");
-        assert_eq!(s.ai_followup(&ai(19, "low")), Some("⚠️ AI: высокий риск"));
+        assert_eq!(s.ai_followup(&ai(50, "high")).as_deref(), Some("⚠️ AI: высокий риск"), "high hidden costs");
+        assert_eq!(s.ai_followup(&ai(19, "low")).as_deref(), Some("⚠️ AI: высокий риск"));
         assert_eq!(NotifySettings { ai_good: false, ai_risk: false, ..Default::default() }.ai_followup(&ai(99, "high")), None);
         let st = Store::memory().unwrap();
         assert_eq!(NotifySettings::load(&st), s);

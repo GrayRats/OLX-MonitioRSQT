@@ -7,6 +7,7 @@ currency = "UZS"
 site = "https://www.{DOMAIN}"
 api_search = "{SITE}/api/v1/offers"
 api_meta = "{SITE}/api/v1/offers/metadata/search/"
+api_filters = "{SITE}/api/v1/offers/metadata/filters/"
 api_cities = "{SITE}/api/v1/geo-encoder/location-autocomplete/"
 
 # server = sent to the API, client = applied locally on the parsed response, none = unavailable
@@ -21,3 +22,4 @@ seller_type = "server"
 published = "client"
 exchange = "client"
 exclude_words = "client"
+attributes = "server"

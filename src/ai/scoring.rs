@@ -70,15 +70,15 @@ fn clean_list(v: Option<&Value>) -> Vec<String> {
 /// `strengths`/`hidden_cost_risk` spelling.
 pub fn validate(raw_text: &str, model: &str, now: &str) -> Result<Analysis> {
     let snippet = || raw_text.trim().chars().take(120).collect::<String>().replace('\n', " ");
-    let json = extract_json_object(raw_text).ok_or_else(|| anyhow!("в ответе модели нет JSON-объекта: «{}»", snippet()))?;
-    let v: Value = serde_json::from_str(json).map_err(|e| anyhow!("ответ модели — невалидный JSON ({e}): «{}»", snippet()))?;
+    let json = extract_json_object(raw_text).ok_or_else(|| anyhow!("{}", crate::i18n::trf("в ответе модели нет JSON-объекта: «{0}»", &[&snippet()])))?;
+    let v: Value = serde_json::from_str(json).map_err(|e| anyhow!("{}", crate::i18n::trf("ответ модели — невалидный JSON ({0}): «{1}»", &[&e, &snippet()])))?;
     let score = match v.get("score") {
-        Some(Value::Number(n)) => n.as_f64().ok_or_else(|| anyhow!("score не число"))?,
-        Some(Value::String(s)) => s.trim().parse::<f64>().map_err(|_| anyhow!("score не число"))?,
-        _ => bail!("в ответе модели нет поля score"),
+        Some(Value::Number(n)) => n.as_f64().ok_or_else(|| anyhow!("{}", crate::i18n::tr("score не число")))?,
+        Some(Value::String(s)) => s.trim().parse::<f64>().map_err(|_| anyhow!("{}", crate::i18n::tr("score не число")))?,
+        _ => bail!("{}", crate::i18n::tr("в ответе модели нет поля score")),
     };
     if !score.is_finite() {
-        bail!("score не является конечным числом");
+        bail!("{}", crate::i18n::tr("score не является конечным числом"));
     }
     let score = score.round().clamp(0.0, 100.0) as i64;
     let summary: String = v.get("summary").and_then(Value::as_str).unwrap_or("").trim().chars().take(MAX_SUMMARY_CHARS).collect();
@@ -111,16 +111,17 @@ fn list_schema(description: &str) -> Value {
 
 /// JSON Schema for providers that can enforce structured output.
 pub fn response_schema() -> Value {
+    let language = super::answer_language(crate::i18n::lang());
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["score", "summary", "pros", "risks", "hidden_costs", "cost_level", "confidence"],
         "properties": {
             "score": {"type": "integer", "minimum": 0, "maximum": 100},
-            "summary": {"type": "string", "maxLength": MAX_SUMMARY_CHARS, "description": "Краткий вывод на русском языке"},
-            "pros": list_schema("Преимущества, по-русски"),
-            "risks": list_schema("Риски, по-русски"),
-            "hidden_costs": list_schema("Возможные скрытые расходы, по-русски"),
+            "summary": {"type": "string", "maxLength": MAX_SUMMARY_CHARS, "description": format!("Short verdict in {language}")},
+            "pros": list_schema(&format!("Advantages, in {language}")),
+            "risks": list_schema(&format!("Risks, in {language}")),
+            "hidden_costs": list_schema(&format!("Possible hidden costs, in {language}")),
             "cost_level": {"type": "string", "enum": ["low", "medium", "high"]},
             "confidence": {"type": "number", "minimum": 0, "maximum": 1}
         }

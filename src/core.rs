@@ -28,6 +28,10 @@ pub struct Core {
     last_export: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
     /// Searches being polled right now (shown as "проверяется…" in the GUI).
     checking: std::sync::Mutex<std::collections::BTreeSet<i64>>,
+    /// Filter catalogues already read this run (the database copy is refreshed weekly).
+    catalogs: std::sync::Mutex<HashMap<String, Arc<Vec<crate::olx::attrs::FilterDef>>>>,
+    /// `domain:category` whose sub-categories were already requested this run (a leaf has none: do not ask again).
+    expanded: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Where the database and profiles live (set once by the binary; shown in «О программе»).
@@ -64,9 +68,18 @@ fn yes() -> bool {
 
 impl Core {
     pub fn new(store: Store, olx: OlxClient, tg: Telegram) -> Arc<Self> {
+        // the interface language also decides the language of Telegram messages, also in --headless
+        if let Some(l) = store.get_setting("ui.lang").ok().flatten() {
+            crate::i18n::set_lang(&l);
+        }
         let (changed, _) = broadcast::channel(16);
         let store = Arc::new(store);
         let tx = changed.clone();
+        let tx_diag = changed.clone();
+        crate::diag::install(store.clone(), move || {
+            let _ = tx_diag.send(());
+        });
+        refresh_secrets(&store);
         let ai = crate::ai::analyzer::Engine::new(
             store.clone(),
             Arc::new(crate::ai::provider::build),
@@ -74,7 +87,11 @@ impl Core {
                 let _ = tx.send(());
             }),
         );
-        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(Default::default()) })
+        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(Default::default()), catalogs: std::sync::Mutex::new(HashMap::new()), expanded: std::sync::Mutex::new(Default::default()) })
+    }
+
+    pub fn refresh_secrets(&self) {
+        refresh_secrets(&self.store);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
@@ -127,7 +144,7 @@ impl Core {
     /// One poll of one search. Serialised so manual "run now" never overlaps the scheduler.
     pub async fn run_search(&self, id: i64) -> Result<usize> {
         let _g = self.running.lock().await;
-        let Some(s) = self.store.search(id)? else { bail!("поиск №{id} не найден") };
+        let Some(s) = self.store.search(id)? else { bail!("{}", crate::i18n::trf("поиск №{0} не найден", &[&id])) };
         self.set_checking(id, true);
         let res = self.run_search_inner(&s).await;
         self.set_checking(id, false);
@@ -139,8 +156,26 @@ impl Core {
         res
     }
 
+    /// Drop the condition filter from requests for categories that do not have one: the marketplace answers
+    /// HTTP 400 ("filter_enum_state not applicable") instead of ignoring it. Without a catalogue nothing is dropped.
+    async fn adapt_queries(&self, domain: &str, queries: &mut [crate::olx::Query]) {
+        if queries.iter().all(|q| q.states.is_empty()) {
+            return;
+        }
+        let Ok(defs) = self.filter_catalog(domain, false).await else { return };
+        for q in queries.iter_mut() {
+            if let Some(c) = q.category_id
+                && let Ok(scope) = self.scope_with_subtree(domain, &[c]).await
+                && !crate::olx::attrs::supports(&defs, crate::olx::attrs::STATE_KEY, &scope)
+            {
+                q.states.clear();
+            }
+        }
+    }
+
     async fn run_search_inner(&self, s: &Search) -> Result<usize> {
-        let queries = filters::build_queries(s)?;
+        let mut queries = filters::build_queries(s)?;
+        self.adapt_queries(&s.domain, &mut queries).await;
         let now = chrono::Utc::now();
         if s.seeded_at.is_none() {
             let mut pages = vec![];
@@ -195,15 +230,19 @@ impl Core {
         if pending.is_empty() {
             return Ok(0);
         }
-        let Some(tid) = s.target_id else { bail!("не выбран чат Telegram, ждут отправки уведомлений: {}", pending.len()) };
-        let Some(t) = self.store.target_by_id(tid)? else { bail!("назначенный чат удалён") };
+        let Some(tid) = s.target_id else {
+            crate::diag::report(crate::diag::Failure::kind(crate::diag::Category::Telegram, "Telegram", "deliver", "", "tg_no_chat", &s.name));
+            bail!("{}", crate::i18n::trf("не выбран чат Telegram, ждут отправки уведомлений: {0}", &[&pending.len()])) };
+        let Some(t) = self.store.target_by_id(tid)? else { bail!("{}", crate::i18n::tr("назначенный чат удалён")) };
         if !t.approved {
-            bail!("чат {} ещё не подтверждён", t.chat_id);
+            crate::diag::report(crate::diag::Failure::kind(crate::diag::Category::Telegram, "Telegram", "deliver", "", "tg_not_approved", &t.chat_id.to_string()));
+            bail!("{}", crate::i18n::trf("чат {0} ещё не подтверждён", &[&t.chat_id]));
         }
-        let Some(token) = self.store.bot_token(t.bot_id)? else { bail!("бот удалён") };
+        let Some(token) = self.store.bot_token(t.bot_id)? else { bail!("{}", crate::i18n::tr("бот удалён")) };
         let notify = NotifySettings::load(&self.store);
         let ai_cfg = crate::ai::AiSettings::load(&self.store);
         let ai_available = ai_cfg.enabled && ai_cfg.is_ready();
+        let images = crate::images::ImageSettings::load(&self.store);
         let mut sent = 0;
         // oldest first so the chat reads chronologically
         for p in pending.into_iter().rev() {
@@ -211,6 +250,16 @@ impl Core {
                 // switched off in the settings: remember it as handled so it is not re-evaluated forever
                 self.store.mark_delivered(s.id, &p)?;
                 continue;
+            }
+            // optional pictures (IMG 1, IMG 2) go first, by URL; any problem only means "no pictures"
+            if images.telegram {
+                let urls = crate::images::pick(&p.listing.photos);
+                if !urls.is_empty() {
+                    match self.tg.send_photos(&token, t.chat_id, &urls).await {
+                        Ok(()) => tokio::time::sleep(Duration::from_millis(1100)).await,
+                        Err(e) => tracing::debug!("notification without images ({}): {e}", p.listing.id),
+                    }
+                }
             }
             let row = self.store.listing_row(&s.domain, p.listing.id)?;
             let ai = row.as_ref().and_then(|r| r.ai.clone());
@@ -221,7 +270,7 @@ impl Core {
                     sent += 1;
                     tokio::time::sleep(Duration::from_millis(1100)).await;
                 }
-                Err(e) => bail!("отправка в Telegram не удалась (успешно отправлено: {sent}): {e}"),
+                Err(e) => bail!("{}", crate::i18n::trf("отправка в Telegram не удалась (успешно отправлено: {0}): {1}", &[&sent, &e])),
             }
         }
         Ok(sent)
@@ -255,6 +304,44 @@ impl Core {
         }
     }
 
+    /// Chat that should receive a listing shared by hand: the one its search reports to, otherwise the
+    /// only approved chat there is. `Err` explains why there is none.
+    fn share_target(&self, row: &crate::listings::Row, approved: &[crate::store::Target]) -> Result<crate::store::Target> {
+        let own = self.store.search(row.search_id)?.and_then(|s| s.target_id);
+        if let Some(t) = own.and_then(|id| approved.iter().find(|t| t.id == id)) {
+            return Ok(t.clone());
+        }
+        match approved {
+            [only] => Ok(only.clone()),
+            [] => bail!("{}", crate::i18n::tr("Нет подтверждённого Telegram-чата")),
+            _ => bail!("{}", crate::i18n::tr("У поиска нет чата, а подтверждённых чатов несколько")),
+        }
+    }
+
+    /// "Send to TG": every listing goes to its own search's chat; failures are reported per listing and
+    /// never stop the rest. Messages are spaced out to stay inside Telegram's per-chat limit.
+    pub async fn bulk_send_tg(&self, keys: &[String]) -> crate::bulk::Report {
+        let (rows, mut rep) = crate::bulk::rows(&self.store, keys);
+        let approved: Vec<_> = self.store.targets().unwrap_or_default().into_iter().filter(|t| t.approved).collect();
+        let mut rep_ok = crate::bulk::Report::default();
+        for (i, r) in rows.iter().enumerate() {
+            let res = async {
+                let t = self.share_target(r, &approved)?;
+                let token = self.store.bot_token(t.bot_id)?.ok_or_else(|| anyhow!("{}", crate::i18n::tr("Бот не найден")))?;
+                self.tg.send(&token, t.chat_id, &crate::notify::share_message(r)).await.map_err(|e| anyhow!("{e}"))
+            }
+            .await;
+            rep_ok.push(&r.key(), res);
+            if i + 1 < rows.len() {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+            }
+        }
+        // parse/lookup failures first, then the sending outcome
+        rep.ok = rep_ok.ok;
+        rep.failed.extend(rep_ok.failed);
+        rep
+    }
+
     /// Rate limit for Telegram exports: one per chat per minute.
     pub fn export_allowed(&self, target_id: i64) -> bool {
         let mut m = self.last_export.lock().unwrap_or_else(|e| e.into_inner());
@@ -279,7 +366,7 @@ impl Core {
         let ai_cfg = crate::ai::AiSettings::load(&self.store);
         let kb = crate::notify::keyboard(&row.domain, row.listing_id, row.favorite, true, ai_cfg.enabled && ai_cfg.is_ready());
         if let Some(tid) = ev.job.notify_target {
-            let text = crate::notify::ai_report(&row, "🤖 <b>AI-анализ по вашему запросу</b>");
+            let text = crate::notify::ai_report(&row, &format!("🤖 <b>{}</b>", crate::i18n::tr("AI-анализ по вашему запросу")));
             return self.send_to_target(tid, crate::bot::Out::Keyboard(text, kb)).await;
         }
         if !matches!(ev.outcome, Outcome::Analyzed(_)) || !matches!(ev.job.reason.as_str(), "new" | "price_drop") {
@@ -332,7 +419,7 @@ impl Core {
                         if u.chat_id == 0 {
                             // e.g. a button on an inline-mode message: just stop the spinner
                             if let Some((id, _)) = &u.callback {
-                                let _ = self.tg.answer_callback(&token, id, "Недоступно").await;
+                                let _ = self.tg.answer_callback(&token, id, &crate::i18n::tr("Недоступно")).await;
                             }
                             continue;
                         }
@@ -356,15 +443,16 @@ impl Core {
     pub async fn add_bot(&self, token: &str) -> Result<String> {
         let token = token.trim();
         let Some(id) = bot_id_from_token(token) else {
-            bail!("Нужен токен бота вида 123456:ABC-DEF: по одному ID сообщения отправить нельзя. Токен выдаёт @BotFather.")
+            bail!("{}", crate::i18n::tr("Нужен токен бота вида 123456:ABC-DEF: по одному ID сообщения отправить нельзя. Токен выдаёт @BotFather."))
         };
         let me = self.tg.get_me(token).await?;
         if me.id != id {
-            bail!("токен не соответствует ID бота");
+            bail!("{}", crate::i18n::tr("токен не соответствует ID бота"));
         }
         self.store.upsert_bot(me.id, &me.first_name, me.username.as_deref(), token)?;
+        self.refresh_secrets();
         self.notify_changed();
-        Ok(format!("Бот @{} (ID {}) добавлен", me.username.unwrap_or_default(), me.id))
+        Ok(crate::i18n::trf("Бот @{0} (ID {1}) добавлен", &[&me.username.unwrap_or_default(), &me.id]))
     }
 
     pub async fn add_chat(&self, bot_id: i64, chat_id: i64) -> Result<i64> {
@@ -374,32 +462,34 @@ impl Core {
     }
 
     pub async fn test_target(&self, target_id: i64) -> Result<()> {
-        let t = self.store.target_by_id(target_id)?.ok_or_else(|| anyhow!("чат не найден"))?;
-        let token = self.store.bot_token(t.bot_id)?.ok_or_else(|| anyhow!("бот не найден"))?;
-        self.tg.send(&token, t.chat_id, "✅ <b>OLX Radar</b>: тестовое сообщение").await.map_err(|e: SendError| anyhow!("{e}"))
+        let t = self.store.target_by_id(target_id)?.ok_or_else(|| anyhow!("{}", crate::i18n::tr("чат не найден")))?;
+        let token = self.store.bot_token(t.bot_id)?.ok_or_else(|| anyhow!("{}", crate::i18n::tr("бот не найден")))?;
+        self.tg.send(&token, t.chat_id, &format!("✅ <b>OLX Radar</b>: {}", crate::i18n::tr("тестовое сообщение"))).await.map_err(|e: SendError| anyhow!("{e}"))
     }
 
     pub async fn save_search(&self, i: SearchInput) -> Result<i64> {
         if !valid_domain(&i.domain) {
-            bail!("площадка {} не поддерживается (доступны: {})", i.domain, crate::olx::domains().join(", "));
+            bail!("{}", crate::i18n::trf("{0} (доступны: {1})", &[&crate::olx::profile::domain_error(&i.domain), &crate::olx::domains().join(", ")]));
         }
         let mut filters = i.filters.clone();
         // ids from another marketplace must never leak into this one
         for c in &filters.cities {
             if !self.store.city_known(&i.domain, c.id)? && !self.store.city_in_use(&i.domain, c.id)? {
-                bail!("город «{}» ({}) неизвестен для площадки {}", c.name, c.id, i.domain);
+                bail!("{}", crate::i18n::trf("город «{0}» ({1}) неизвестен для площадки {2}", &[&c.name, &c.id, &i.domain]));
             }
         }
         if self.store.categories_loaded(&i.domain)? {
             for c in &filters.categories {
                 if !self.store.category_known(&i.domain, c.id)? {
-                    bail!("категория «{}» ({}) неизвестна для площадки {}", c.name, c.id, i.domain);
+                    bail!("{}", crate::i18n::trf("категория «{0}» ({1}) неизвестна для площадки {2}", &[&c.name, &c.id, &i.domain]));
                 }
             }
         }
         filters.states.retain(|s| s == "new" || s == "used");
+        filters.attrs.retain(|a| !a.is_empty());
+        self.validate_attrs(&i.domain, &filters).await?;
         if i.query.trim().is_empty() {
-            bail!("пустой поисковый запрос");
+            bail!("{}", crate::i18n::tr("пустой поисковый запрос"));
         }
         let (mut city_id, mut city_name) = (None, None);
         if !i.city.trim().is_empty() {
@@ -409,7 +499,7 @@ impl Core {
                     city_id = Some(c.id);
                     city_name = Some(c.name);
                 }
-                None => bail!("город «{}» не найден на площадке {}", i.city, i.domain),
+                None => bail!("{}", crate::i18n::trf("город «{0}» не найден на площадке {1}", &[&i.city, &i.domain])),
             }
         }
         let s = Search {
@@ -445,7 +535,7 @@ impl Core {
     /// City suggestions: live lookup (cached for later), falling back to the local cache offline.
     pub async fn find_cities(&self, domain: &str, text: &str) -> Result<Vec<crate::olx::City>> {
         if !valid_domain(domain) {
-            bail!("площадка {domain} не поддерживается");
+            bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
         }
         match self.olx.search_cities(domain, text).await {
             Ok(v) => {
@@ -462,7 +552,7 @@ impl Core {
     /// Category tree from the cache; crawled from OLX on first use or on `refresh`.
     pub async fn categories(&self, domain: &str, refresh: bool) -> Result<Vec<crate::olx::Category>> {
         if !valid_domain(domain) {
-            bail!("площадка {domain} не поддерживается");
+            bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
         }
         if refresh || !self.store.categories_loaded(domain)? {
             let tree = self.olx.fetch_categories(domain).await?;
@@ -475,15 +565,116 @@ impl Core {
     /// into the cached tree.
     pub async fn expand_category(&self, domain: &str, id: i64) -> Result<Vec<crate::olx::Category>> {
         if !valid_domain(domain) {
-            bail!("площадка {domain} не поддерживается");
+            bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
         }
         if !self.store.category_known(domain, id)? {
-            bail!("категория {id} неизвестна для площадки {domain}");
+            bail!("{}", crate::i18n::trf("категория {0} неизвестна для площадки {1}", &[&id, &domain]));
         }
         let fetched = self.olx.fetch_subtree(domain, id).await?;
         let merged = crate::olx::refs::merge_tree(self.store.categories(domain, None)?, fetched);
         self.store.replace_categories(domain, &merged)?;
         self.store.categories(domain, None)
+    }
+
+    /// The marketplace's filter catalogue: memory → database (fresh for a week) → the API.
+    /// A failed refresh falls back to an older copy rather than losing the feature.
+    pub async fn filter_catalog(&self, domain: &str, refresh: bool) -> Result<Arc<Vec<crate::olx::attrs::FilterDef>>> {
+        if !valid_domain(domain) {
+            bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
+        }
+        if !refresh && let Some(c) = self.catalogs.lock().unwrap_or_else(|e| e.into_inner()).get(domain) {
+            return Ok(c.clone());
+        }
+        let cached = self.store.filter_catalog_load(domain)?;
+        // a copy saved before the condition filter was kept in it is refreshed at once
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|(at, d)| d.iter().any(|x| x.key == crate::olx::attrs::STATE_KEY) && chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_days() < 7));
+        let defs = if fresh && !refresh {
+            cached.map(|c| c.1).unwrap_or_default()
+        } else {
+            match self.olx.fetch_filter_catalog(domain).await {
+                Ok(d) => {
+                    self.store.filter_catalog_save(domain, &d)?;
+                    d
+                }
+                Err(e) => match cached {
+                    Some((_, d)) => {
+                        tracing::warn!("filter catalogue of {domain} not refreshed: {e}");
+                        d
+                    }
+                    None => return Err(e),
+                },
+            }
+        };
+        let arc = Arc::new(defs);
+        self.catalogs.lock().unwrap_or_else(|e| e.into_inner()).insert(domain.to_string(), arc.clone());
+        Ok(arc)
+    }
+
+    /// The categories (with everything below them) an attribute choice is valid for.
+    fn attr_scope(&self, domain: &str, f: &Filters, a: &crate::olx::attrs::AttrFilter) -> Result<std::collections::HashSet<i64>> {
+        let roots: Vec<i64> = match a.category_id {
+            Some(c) => vec![c],
+            None => f.categories.iter().map(|c| c.id).collect(),
+        };
+        self.store.category_scope(domain, &roots)
+    }
+
+    /// Reject attribute choices that the marketplace would refuse (HTTP 400) or silently turn into an empty result.
+    async fn validate_attrs(&self, domain: &str, f: &Filters) -> Result<()> {
+        if f.attrs.is_empty() {
+            return Ok(());
+        }
+        let defs = self.filter_catalog(domain, false).await?;
+        for a in &f.attrs {
+            if let Some(c) = a.category_id
+                && !f.categories.iter().any(|x| x.id == c)
+            {
+                bail!("{}", crate::i18n::tr("Характеристика привязана к категории, которой нет в поиске"));
+            }
+            let scope = self.attr_scope(domain, f, a)?;
+            if let Err(m) = crate::olx::attrs::validate(&defs, a, &scope) {
+                bail!("{m}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The categories and everything below them. Sub-categories that are not in the cached tree yet are requested
+    /// once per run (brand-like filters and the condition are defined on the leaves, so a parent needs its subtree).
+    async fn scope_with_subtree(&self, domain: &str, ids: &[i64]) -> Result<std::collections::HashSet<i64>> {
+        let scope = self.store.category_scope(domain, ids)?;
+        if scope.len() > ids.len() || !self.store.categories_loaded(domain)? {
+            return Ok(scope);
+        }
+        for id in ids {
+            let first_time = self.expanded.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{domain}:{id}"));
+            if first_time && self.store.category_known(domain, *id)? {
+                let _ = self.expand_category(domain, *id).await;
+            }
+        }
+        self.store.category_scope(domain, ids)
+    }
+
+    /// What the search dialog offers for the chosen categories: attribute definitions and whether the condition
+    /// (new / used) applies to them at all.
+    pub async fn search_options(&self, domain: &str, category_ids: &[i64], refresh: bool) -> Result<serde_json::Value> {
+        let attrs = self.attributes_for(domain, category_ids, refresh).await?;
+        let defs = self.filter_catalog(domain, false).await?;
+        let scope = self.scope_with_subtree(domain, category_ids).await?;
+        // a parent category shows the condition when any of its sub-categories has it
+        let state = category_ids.is_empty() || crate::olx::attrs::supports(&defs, crate::olx::attrs::STATE_KEY, &scope);
+        Ok(json!({"attrs": attrs, "state": state}))
+    }
+
+    /// Attribute definitions for the chosen categories (what the search dialog offers), best first.
+    /// If a category has no known sub-categories yet its subtree is loaded once, because brand-like filters
+    /// are defined on the leaves.
+    pub async fn attributes_for(&self, domain: &str, category_ids: &[i64], refresh: bool) -> Result<Vec<crate::olx::attrs::FilterDef>> {
+        let defs = self.filter_catalog(domain, refresh).await?;
+        let scope = self.scope_with_subtree(domain, category_ids).await?;
+        Ok(crate::olx::attrs::applicable(&defs, &scope).into_iter().cloned().collect())
     }
 
     /// Settings, queue counters and recent jobs for the AI tab.
@@ -493,6 +684,7 @@ impl Core {
             "settings": crate::ai::AiSettings::load(&self.store),
             "queued": queued, "running": running, "failed": failed,
             "jobs": self.store.ai_jobs(50).unwrap_or_default(),
+            "profile": crate::ai::setup::active_profile(&self.store),
         })
     }
 
@@ -500,10 +692,10 @@ impl Core {
     pub fn analyze_keys(&self, keys: &[String]) -> Result<usize> {
         let s = crate::ai::AiSettings::load(&self.store);
         if !s.enabled {
-            bail!("AI выключен: включите его на вкладке «AI»");
+            bail!("{}", crate::i18n::tr("AI выключен: включите его на вкладке «AI»"));
         }
         if !s.is_ready() {
-            bail!("AI не настроен: укажите провайдера, модель и адрес");
+            bail!("{}", crate::i18n::tr("AI не настроен: укажите провайдера, модель и адрес"));
         }
         let mut n = 0;
         for k in keys {
@@ -516,6 +708,33 @@ impl Core {
         Ok(n)
     }
 
+    /// "Repeat" in the Diagnostics tab: run the cheapest real check for the category and report the outcome.
+    pub async fn diag_retry(&self, category: &str) -> (bool, String) {
+        self.refresh_secrets();
+        if category == "telegram" {
+            let bots = self.store.bots().unwrap_or_default();
+            if bots.is_empty() {
+                return (false, crate::i18n::tr("Боты не добавлены"));
+            }
+            let mut bad = vec![];
+            for b in &bots {
+                let Ok(Some(token)) = self.store.bot_token(b.id) else { continue };
+                if let Err(e) = self.tg.get_me(&token).await {
+                    bad.push(format!("{}: {e}", b.name));
+                }
+            }
+            self.notify_changed();
+            return if bad.is_empty() { (true, crate::i18n::trf("Боты отвечают: {0}", &[&bots.len()])) } else { (false, bad.join("; ")) };
+        }
+        let s = crate::ai::AiSettings::load(&self.store);
+        if !s.is_ready() {
+            return (false, crate::i18n::tr("AI не настроен: укажите провайдера, модель и адрес"));
+        }
+        let rep = crate::ai::setup::test_connection(&s).await;
+        self.notify_changed();
+        (rep.ok, rep.message)
+    }
+
     /// One analysis of a built-in sample ad to check the connection and the answer format (stores nothing).
     pub async fn test_ai(&self) -> Result<String> {
         let s = crate::ai::AiSettings::load(&self.store);
@@ -523,9 +742,9 @@ impl Core {
         let listing = json!({"title": "Тестовое объявление: велосипед горный, 21 скорость", "price": 15000, "currency": "KZT", "condition": "used",
             "description": "Продаю горный велосипед, пользовался два сезона. Небольшие царапины на раме. Самовывоз.", "city": "Алматы"});
         let req = crate::ai::build_request(listing);
-        let raw = tokio::time::timeout(std::time::Duration::from_secs(s.timeout_s + 15), provider.analyze(&req)).await.map_err(|_| anyhow!("превышено время ожидания"))??;
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(s.timeout_s + 15), provider.analyze(&req)).await.map_err(|_| anyhow!("{}", crate::i18n::tr("превышено время ожидания")))??;
         let a = crate::ai::scoring::validate(&raw, &provider.model(), &chrono::Utc::now().to_rfc3339())?;
-        Ok(format!("Подключение работает: оценка тестового объявления {} — {}", a.score, crate::verdict::Verdict::from_score(a.score).label_ru()))
+        Ok(crate::i18n::trf("Подключение работает: оценка тестового объявления {0} — {1}", &[&a.score, &crate::verdict::Verdict::from_score(a.score).label()]))
     }
 
     /// Full UI state as JSON (never contains bot tokens).
@@ -538,11 +757,19 @@ impl Core {
             "ai": self.ai_state(),
             "checking": self.checking.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect::<Vec<_>>(),
             "notify": NotifySettings::load(&self.store),
+            "images": crate::images::ImageSettings::load(&self.store),
         })
     }
 }
 
 /// Exact name matches first, then prefix matches; duplicates (same id) removed.
+/// Tell the diagnostics which exact values are secret (bot tokens, the AI key) so they are masked everywhere.
+pub fn refresh_secrets(store: &Store) {
+    let mut v: Vec<String> = store.bots().unwrap_or_default().into_iter().filter_map(|b| store.bot_token(b.id).ok().flatten()).collect();
+    v.extend(crate::ai::AiSettings::load(store).api_key());
+    crate::diag::set_known_secrets(v);
+}
+
 pub fn rank_cities(mut v: Vec<crate::olx::City>, text: &str) -> Vec<crate::olx::City> {
     let t = text.trim().to_lowercase();
     let mut seen = std::collections::HashSet::new();
@@ -660,6 +887,66 @@ mod tests {
         assert!(e.contains("неизвестен для площадки olx.kz"), "{e}");
     }
 
+    fn kz_catalog_body() -> String {
+        std::fs::read_to_string(format!("{}/fixtures/olx.kz.filters.json", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+    fn kz_tree() -> Vec<crate::olx::Category> {
+        let c = |id, parent_id, name: &str, depth| crate::olx::Category { id, parent_id, name: name.into(), path: name.into(), depth };
+        vec![c(37, None, "Электроника", 1), c(44, Some(37), "Телефоны", 2), c(85, Some(44), "Смартфоны", 3), c(108, None, "Легковые", 1), c(1107, Some(108), "Toyota", 2)]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attributes_are_offered_validated_cached_and_saved_with_the_search() {
+        use wiremock::matchers::{method, path};
+        let srv = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/v1/offers/metadata/filters/")).respond_with(ResponseTemplate::new(200).set_body_string(kz_catalog_body())).expect(1).mount(&srv).await;
+        let store = Store::memory().unwrap();
+        store.replace_categories("olx.kz", &kz_tree()).unwrap();
+        let core = Core::new(store, OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
+        // phones: the parent category offers the leaf's brand filter
+        let defs = core.attributes_for("olx.kz", &[44], false).await.unwrap();
+        assert!(defs.iter().any(|d| d.key == "filter_enum_mobile_phone_manufacturer") && !defs.iter().any(|d| d.key == "filter_float_motor_year"));
+        // the catalogue is cached (the mock expects exactly one request)
+        assert!(core.attributes_for("olx.kz", &[1107], false).await.unwrap().iter().any(|d| d.key == "filter_enum_model"));
+        let mk = |attrs: Vec<crate::olx::attrs::AttrFilter>, cats: Vec<i64>| SearchInput {
+            domain: "olx.kz".into(),
+            query: "phone".into(),
+            filters: Filters { categories: cats.into_iter().map(|id| filters::CategoryRef { id, name: id.to_string() }).collect(), attrs, ..Default::default() },
+            ..Default::default()
+        };
+        let brand = |v: &str, cat| crate::olx::attrs::AttrFilter { key: "filter_enum_mobile_phone_manufacturer".into(), values: vec![v.into()], category_id: cat, ..Default::default() };
+        let id = core.save_search(mk(vec![brand("2065", Some(44))], vec![44])).await.unwrap();
+        assert_eq!(core.store.search(id).unwrap().unwrap().filters.attrs[0].values, ["2065"], "stored with the search and read back");
+        // a brand that does not exist, a filter of another category, an empty choice
+        assert!(core.save_search(mk(vec![brand("999999", Some(44))], vec![44])).await.is_err());
+        let e = core.save_search(mk(vec![brand("2065", Some(1107))], vec![44, 1107])).await.unwrap_err().to_string();
+        assert!(e.contains("не подходит"), "{e}");
+        let id2 = core.save_search(mk(vec![brand("  ", None)], vec![44])).await.unwrap();
+        assert!(core.store.search(id2).unwrap().unwrap().filters.attrs.is_empty(), "empty choices are dropped");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_condition_filter_is_dropped_where_the_marketplace_has_no_such_filter() {
+        use wiremock::matchers::{method, path};
+        let srv = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/v1/offers/metadata/filters/")).respond_with(ResponseTemplate::new(200).set_body_string(kz_catalog_body())).mount(&srv).await;
+        let store = Store::memory().unwrap();
+        let mut tree = kz_tree();
+        let c = |id, parent_id, name: &str, depth| crate::olx::Category { id, parent_id, name: name.into(), path: name.into(), depth };
+        tree.extend([c(38, Some(37), "Компьютеры", 2), c(1, None, "Недвижимость", 1), c(2982, Some(1), "Продажа квартир", 2)]);
+        store.replace_categories("olx.kz", &tree).unwrap();
+        let core = Core::new(store, OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
+        let q = |cat: Option<i64>| crate::olx::Query { domain: "olx.kz".into(), category_id: cat, states: vec!["used".into()], ..Default::default() };
+        let mut qs = vec![q(Some(38)), q(Some(1)), q(Some(2982)), q(None)];
+        core.adapt_queries("olx.kz", &mut qs).await;
+        let kept: Vec<bool> = qs.iter().map(|q| !q.states.is_empty()).collect();
+        assert_eq!(kept, [true, false, false, true], "electronics keep the condition, real estate loses it (the site would answer HTTP 400), no category = unchanged");
+        // what the search dialog is told
+        assert_eq!(core.search_options("olx.kz", &[1], false).await.unwrap()["state"], false);
+        assert_eq!(core.search_options("olx.kz", &[38], false).await.unwrap()["state"], true);
+        assert_eq!(core.search_options("olx.kz", &[], false).await.unwrap()["state"], true);
+    }
+
     // ---------------------------------------------------------------- Telegram delivery
     use crate::store::Search as S;
     use serde_json::Value;
@@ -753,5 +1040,81 @@ mod tests {
         let b = bodies(&e).await;
         assert_eq!(b.len(), 3);
         assert!(b[2]["text"].as_str().unwrap().contains("по вашему запросу"));
+    }
+
+    // ---------------------------------------------------------------- optional images in notifications
+    fn with_photos(mut p: Pending, urls: &[&str]) -> Pending {
+        p.listing.photos = urls.iter().map(|u| u.to_string()).collect();
+        p
+    }
+    async fn calls(e: &Env) -> Vec<String> {
+        e.tg.received_requests().await.unwrap().iter().map(|r| r.url.path().rsplit('/').next().unwrap().to_string()).collect()
+    }
+    const IMG1: &str = "https://frankfurt.apollo.olxcdn.com:443/v1/files/aaa-KZ/image;s=800x600";
+    const IMG2: &str = "https://frankfurt.apollo.olxcdn.com:443/v1/files/bbb-KZ/image;s=800x600";
+
+    #[tokio::test]
+    async fn images_are_off_for_telegram_by_default() {
+        let e = env().await;
+        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
+        assert_eq!(calls(&e).await, ["sendMessage"], "no photo request unless the user switched the option on");
+    }
+
+    #[tokio::test]
+    async fn two_images_precede_the_text_and_never_replace_it() {
+        let e = env().await;
+        Mock::given(path("/bot1:T/sendMediaGroup")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": []}))).mount(&e.tg).await;
+        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2, "https://x.example.com/third.jpg"])]).await.unwrap();
+        assert_eq!(calls(&e).await, ["sendMediaGroup", "sendMessage"]);
+        let reqs = e.tg.received_requests().await.unwrap();
+        let album: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(album["media"].as_array().unwrap().len(), 2, "IMG 1 and IMG 2 only");
+        assert_eq!(album["media"][0]["media"], "https://frankfurt.apollo.olxcdn.com/v1/files/aaa-KZ/image;s=800x600", "normalised URL, no :443");
+        let text: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert!(text["text"].as_str().unwrap().contains("Rower 1") && text["reply_markup"].is_object(), "the notification itself is unchanged");
+    }
+
+    #[tokio::test]
+    async fn telegram_refusing_the_pictures_does_not_lose_the_notification() {
+        let e = env().await;
+        let refuse = ResponseTemplate::new(400).set_body_json(json!({"ok": false, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"}));
+        Mock::given(path_regex_photo()).respond_with(refuse).mount(&e.tg).await;
+        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        let sent = e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &[IMG1, IMG2])]).await.unwrap();
+        assert_eq!(sent, 1, "text delivered");
+        assert_eq!(calls(&e).await.last().map(String::as_str), Some("sendMessage"));
+        let n: i64 = e.core.store.c().query_row("SELECT COUNT(*) FROM listings WHERE listing_id=1 AND notified=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "and remembered as delivered");
+    }
+
+    #[tokio::test]
+    async fn unusable_urls_are_never_sent_to_telegram() {
+        let e = env().await;
+        crate::images::ImageSettings { card: true, telegram: true }.save(&e.core.store).unwrap();
+        e.core.deliver(&e.search, vec![with_photos(pending(1, None, false), &["file:///etc/passwd", "http://127.0.0.1/a.jpg", "javascript:alert(1)"])]).await.unwrap();
+        assert_eq!(calls(&e).await, ["sendMessage"], "nothing usable → plain notification");
+    }
+
+    #[tokio::test]
+    async fn bulk_send_goes_to_the_searchs_chat_and_reports_each_failure() {
+        let e = env().await;
+        ai_row(&e.core, 1, 92, "low");
+        let rep = e.core.bulk_send_tg(&["olx.pl:1".into(), "olx.pl:2".into(), "olx.pl:99".into(), "junk".into()]).await;
+        assert_eq!((rep.ok.len(), rep.failed.len()), (2, 2), "{rep:?}");
+        let b = bodies(&e).await;
+        assert_eq!(b.len(), 2);
+        assert!(b.iter().all(|m| m["chat_id"] == 42));
+        assert!(b[0]["text"].as_str().unwrap().contains("92/100") && b[0]["text"].as_str().unwrap().contains("pl:1"));
+        // a chat that is not approved receives nothing
+        let tid = e.core.store.targets().unwrap()[0].id;
+        e.core.store.approve_target(tid, false).unwrap();
+        let rep = e.core.bulk_send_tg(&["olx.pl:1".into()]).await;
+        assert_eq!((rep.ok.len(), rep.failed.len()), (0, 1));
+        assert_eq!(bodies(&e).await.len(), 2, "nothing more was sent");
+    }
+
+    fn path_regex_photo() -> wiremock::matchers::PathRegexMatcher {
+        wiremock::matchers::path_regex(r"/bot1:T/(sendPhoto|sendMediaGroup)")
     }
 }

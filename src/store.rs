@@ -16,6 +16,9 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("004_listings_view", include_str!("../migrations/004_listings_view.sql")),
     ("005_ai_queue", include_str!("../migrations/005_ai_queue.sql")),
     ("006_favorites_notify", include_str!("../migrations/006_favorites_notify.sql")),
+    ("007_listing_meta", include_str!("../migrations/007_listing_meta.sql")),
+    ("008_diag_ai", include_str!("../migrations/008_diag_ai.sql")),
+    ("009_filter_defs", include_str!("../migrations/009_filter_defs.sql")),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -85,7 +88,7 @@ pub fn schema_version(conn: &Connection) -> Result<usize> {
 pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<()> {
     let current = schema_version(conn)?;
     if current > MIGRATIONS.len() {
-        anyhow::bail!("схема базы данных v{current} новее, чем поддерживает это приложение (v{}): обновите приложение", MIGRATIONS.len());
+        anyhow::bail!("{}", crate::i18n::trf("схема базы данных v{0} новее, чем поддерживает это приложение (v{1}): обновите приложение", &[&current, &MIGRATIONS.len()]));
     }
     if current == MIGRATIONS.len() {
         return Ok(());
@@ -104,7 +107,7 @@ pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<()> {
     }
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(current) {
         let tx = conn.transaction()?;
-        tx.execute_batch(sql).map_err(|e| anyhow::anyhow!("миграция {name}: {e}"))?;
+        tx.execute_batch(sql).map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("миграция {0}: {1}", &[&name, &e])))?;
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
         tracing::info!("applied migration {name}");
@@ -370,6 +373,34 @@ impl Store {
     pub fn category_known(&self, domain: &str, id: i64) -> Result<bool> {
         Ok(self.c().query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE domain=?1 AND id=?2)", params![domain, id], |r| r.get(0))?)
     }
+    /// Cached filter catalogue of a marketplace and when it was fetched.
+    pub fn filter_catalog_load(&self, domain: &str) -> Result<Option<(String, Vec<crate::olx::attrs::FilterDef>)>> {
+        let row: Option<(String, String)> = self.c().query_row("SELECT fetched_at, body FROM filter_catalog WHERE domain=?1", [domain], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(row.and_then(|(at, body)| serde_json::from_str(&body).ok().map(|d| (at, d))))
+    }
+    pub fn filter_catalog_save(&self, domain: &str, defs: &[crate::olx::attrs::FilterDef]) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO filter_catalog(domain,fetched_at,defs,body) VALUES(?1,?2,?3,?4) ON CONFLICT(domain) DO UPDATE SET fetched_at=?2, defs=?3, body=?4",
+            params![domain, now(), defs.len() as i64, serde_json::to_string(defs)?],
+        )?;
+        Ok(())
+    }
+    /// The category ids below `roots` (inclusive) in the cached tree.
+    pub fn category_scope(&self, domain: &str, roots: &[i64]) -> Result<std::collections::HashSet<i64>> {
+        let mut scope: std::collections::HashSet<i64> = roots.iter().copied().collect();
+        let all = self.categories(domain, None)?;
+        loop {
+            let before = scope.len();
+            for c in &all {
+                if c.parent_id.is_some_and(|p| scope.contains(&p)) {
+                    scope.insert(c.id);
+                }
+            }
+            if scope.len() == before {
+                return Ok(scope);
+            }
+        }
+    }
     pub fn categories_loaded(&self, domain: &str) -> Result<bool> {
         Ok(self.c().query_row("SELECT EXISTS(SELECT 1 FROM refs_meta WHERE domain=?1 AND kind='categories')", [domain], |r| r.get(0))?)
     }
@@ -410,6 +441,14 @@ impl Store {
         let seeded = search.seeded_at.clone().unwrap_or_default();
         let mut pending = vec![];
         for l in items {
+            let excluded: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM listing_meta WHERE domain IS (SELECT domain FROM searches WHERE id=?1) AND listing_id=?2 AND excluded=1)",
+                params![search.id, l.id],
+                |r| r.get::<_, i64>(0),
+            )? != 0;
+            if excluded {
+                continue; // deleted by the user: no refresh, no alert
+            }
             let existing: Option<(Option<f64>, i64, Option<String>)> = tx
                 .query_row(
                     "SELECT price,notified,last_seen FROM listings WHERE search_id=?1 AND listing_id=?2",
@@ -581,6 +620,22 @@ mod tests {
         assert_eq!(st.diff(&s, &[l(1, 80.0, "2020-01-01T00:00:00+00:00")]).unwrap().len(), 1);
         st.mark_delivered(s.id, &p[0]).unwrap();
         assert!(st.diff(&s, &[l(1, 80.0, "2020-01-01T00:00:00+00:00")]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn excluded_listings_are_ignored_by_searches_until_restored() {
+        let st = Store::memory().unwrap();
+        let s = mk(&st, "a");
+        st.seed(s.id, &[l(1, 100.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        let s = st.search(s.id).unwrap().unwrap();
+        st.set_excluded("olx.pl", 1, true).unwrap();
+        // a price drop of an excluded ad raises no alert and is not recorded; an excluded new ad is not even stored
+        assert!(st.diff(&s, &[l(1, 50.0, "2020-01-01T00:00:00+00:00"), l(2, 5.0, "2999-01-01T00:00:00+00:00")]).unwrap().len() == 1);
+        st.set_excluded("olx.pl", 2, true).unwrap();
+        assert!(st.diff(&s, &[l(2, 4.0, "2999-01-01T00:00:00+00:00")]).unwrap().is_empty());
+        assert_eq!(st.restore_excluded().unwrap(), 2);
+        let p = st.diff(&s, &[l(1, 40.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        assert_eq!(p[0].old_price, Some(100.0), "the stored price was left untouched while excluded");
     }
 
     #[test]

@@ -7,18 +7,17 @@ use crate::store::Target;
 use crate::telegram::{escape_html, Incoming};
 use serde_json::Value;
 
-const HELP: &str = "<b>OLX Radar</b>\n\
-/add [домен] запрос | мин-макс | город,км — добавить отслеживание\n\
-  пример: <code>/add pl iphone 12 | 100-500 | Warszawa,30</code>\n\
-/list — ваши поиски\n/search [домен] запрос — разовый поиск\n\
-/pause ID · /resume ID · /del ID\n\
-/favorites — избранное · /fav <code>pl:123</code> — добавить/убрать\n\
-/top [N] — лучшие по AI-оценке\n\
-/ai <code>pl:123</code> — AI-анализ объявления\n\
-/price <code>pl:123</code> — история цены\n\
-/export [csv|xlsx] [all|rated|ai] — файл с объявлениями\n\
-/id — ID этого чата\n\
-<i>ID объявления указан внизу каждого уведомления.</i>";
+/// The `/help` text in the interface language.
+fn help() -> String {
+    let t = crate::i18n::tr;
+    format!(
+        "<b>OLX Radar</b>\n/add [{}] {} | {} | {} — {}\n  {}: <code>/add pl iphone 12 | 100-500 | Warszawa,30</code>\n/list — {}\n/search [{}] {} — {}\n/pause ID · /resume ID · /del ID\n/favorites — {} · /fav <code>pl:123</code> — {}\n/top [N] — {}\n/ai <code>pl:123</code> — {}\n/price <code>pl:123</code> — {}\n/export [csv|xlsx] [all|rated|ai] — {}\n/id — {}\n<i>{}</i>",
+        t("домен"), t("запрос"), t("мин-макс"), t("город,км"), t("добавить отслеживание"), t("пример"), t("ваши поиски"),
+        t("домен"), t("запрос"), t("разовый поиск"), t("избранное"), t("добавить/убрать"), t("лучшие по AI-оценке"),
+        t("AI-анализ объявления"), t("история цены"), t("файл с объявлениями"), t("ID этого чата"),
+        t("ID объявления указан внизу каждого уведомления.")
+    )
+}
 
 /// One thing the bot sends back.
 #[derive(Debug, Clone)]
@@ -45,19 +44,25 @@ pub struct AddSpec {
 pub fn parse_add(args: &str) -> Result<AddSpec, String> {
     let mut parts = args.split('|').map(str::trim);
     let first = parts.next().unwrap_or("");
+    // an explicitly named but blocked marketplace must be refused, not silently searched on olx.pl
+    if let Some((d, _)) = first.split_once(' ')
+        && let Some(why) = crate::olx::profile::unavailable_reason(&norm_domain(d))
+    {
+        return Err(why.to_string());
+    }
     let (domain, query) = match first.split_once(' ') {
         Some((d, rest)) if valid_domain(&norm_domain(d)) => (norm_domain(d), rest.trim()),
         _ => ("olx.pl".to_string(), first),
     };
     if query.is_empty() {
-        return Err("Укажите запрос: /add pl iphone 12 | 100-500 | Warszawa,30".into());
+        return Err(crate::i18n::trf("Укажите запрос: /add pl iphone 12 | 100-500 | Warszawa,30", &[]));
     }
     let (mut min, mut max, mut city, mut distance) = (None, None, String::new(), None);
     if let Some(range) = parts.next().filter(|r| !r.is_empty()) {
         let (a, b) = range.split_once('-').unwrap_or((range, ""));
         let num = |s: &str| -> Result<Option<f64>, String> {
             let s = s.trim();
-            if s.is_empty() { Ok(None) } else { s.replace(',', ".").parse().map(Some).map_err(|_| format!("Неверная цена: {s}")) }
+            if s.is_empty() { Ok(None) } else { s.replace(',', ".").parse().map(Some).map_err(|_| crate::i18n::trf("Неверная цена: {0}", &[&s])) }
         };
         min = num(a)?;
         max = num(b)?;
@@ -84,7 +89,7 @@ pub async fn handle(core: &Core, bot_id: i64, u: &Incoming) -> Vec<Out> {
     let target = core.store.target(bot_id, u.chat_id).ok().flatten().filter(|t| t.approved);
     if let Some((cb_id, data)) = &u.callback {
         // buttons only work in approved chats and only on that chat's own listings
-        let Some(t) = target else { return vec![Out::Toast { id: cb_id.clone(), text: "Чат не подтверждён".into() }] };
+        let Some(t) = target else { return vec![Out::Toast { id: cb_id.clone(), text: crate::i18n::tr("Чат не подтверждён") }] };
         return handle_callback(core, &t, cb_id, data).await;
     }
     if let Some(t) = target {
@@ -112,20 +117,20 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
     }
     let target = match core.store.target(bot_id, u.chat_id) {
         Ok(t) => t,
-        Err(e) => return Some(format!("Ошибка: {}", escape_html(&e.to_string()))),
+        Err(e) => return Some(format!("{}: {}", crate::i18n::tr("Ошибка"), escape_html(&e.to_string()))),
     };
     let Some(target) = target.filter(|t| t.approved) else {
         // Unknown chat: register as pending (visible in the GUI) but never execute commands.
         if cmd == "/start" {
             let _ = core.store.add_target(bot_id, u.chat_id, &u.chat_title, false);
             core.notify_changed();
-            return Some(format!("⏳ Чат <code>{}</code> ожидает подтверждения в приложении OLX Radar.", u.chat_id));
+            return Some(crate::i18n::trf("⏳ Чат <code>{0}</code> ожидает подтверждения в приложении OLX Radar.", &[&u.chat_id]));
         }
         return None;
     };
 
     let reply = match cmd.as_str() {
-        "/start" | "/help" => HELP.to_string(),
+        "/start" | "/help" => help(),
         "/add" => match parse_add(args) {
             Err(e) => escape_html(&e),
             Ok(a) => {
@@ -134,7 +139,7 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
                     city: a.city, distance: a.distance, target_id: Some(target.id), notify_drops: true, ..Default::default()
                 };
                 match core.save_search(input).await {
-                    Ok(id) => format!("✅ Поиск #{id} добавлен: <b>{}</b> ({}). Первый прогон молча запомнит текущие объявления.", escape_html(&a.query), a.domain),
+                    Ok(id) => crate::i18n::trf("✅ Поиск #{0} добавлен: <b>{1}</b> ({2}). Первый прогон молча запомнит текущие объявления.", &[&id, &escape_html(&a.query), &a.domain]),
                     Err(e) => format!("❌ {}", escape_html(&e.to_string())),
                 }
             }
@@ -142,14 +147,14 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
         "/list" => {
             let mine: Vec<_> = core.store.searches().unwrap_or_default().into_iter().filter(|s| s.target_id == Some(target.id)).collect();
             if mine.is_empty() {
-                "Поисков пока нет. /add".into()
+                crate::i18n::tr("Поисков пока нет. /add")
             } else {
-                mine.iter().map(|s| format!("{} <b>#{}</b> {} · {} ({} объявл.){}", if s.active { "▶️" } else { "⏸" }, s.id, escape_html(&s.query), s.domain, s.total_listings,
+                mine.iter().map(|s| format!("{} <b>#{}</b> {} · {} ({} {}){}", if s.active { "▶️" } else { "⏸" }, s.id, escape_html(&s.query), s.domain, s.total_listings, crate::i18n::tr("объявл."),
                     s.last_error.as_deref().map(|e| format!("\n   ⚠️ {}", escape_html(e))).unwrap_or_default())).collect::<Vec<_>>().join("\n")
             }
         }
         "/pause" | "/resume" | "/del" => match args.trim_start_matches('#').parse::<i64>() {
-            Err(_) => format!("Использование: {cmd} ID"),
+            Err(_) => crate::i18n::trf("Использование: {0} ID", &[&cmd]),
             Ok(id) => match core.store.search(id) {
                 Ok(Some(s)) if s.target_id == Some(target.id) => {
                     let r = match cmd.as_str() {
@@ -158,9 +163,9 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
                         _ => core.store.delete_search(id),
                     };
                     core.notify_changed();
-                    match r { Ok(()) => format!("✅ Готово (#{id})"), Err(e) => format!("❌ {}", escape_html(&e.to_string())) }
+                    match r { Ok(()) => crate::i18n::trf("✅ Готово (#{0})", &[&id]), Err(e) => format!("❌ {}", escape_html(&e.to_string())) }
                 }
-                _ => "Поиск не найден".into(),
+                _ => crate::i18n::tr("Поиск не найден"),
             },
         },
         "/search" => match parse_add(args) {
@@ -168,7 +173,7 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
             Ok(a) => {
                 let q = Query { domain: a.domain, query: a.query, min_price: a.min, max_price: a.max, sort: Sort::Newest, ..Default::default() };
                 match core.olx.search(&q, 0, 5).await {
-                    Ok(v) if v.is_empty() => "Ничего не найдено".into(),
+                    Ok(v) if v.is_empty() => crate::i18n::tr("Ничего не найдено"),
                     Ok(v) => v.iter().map(|l| format!("<a href=\"{}\">{}</a> — {}", escape_html(&l.url).replace('"', "&quot;"), escape_html(&l.title),
                         l.price.map(|p| format!("{p} {}", l.currency.clone().unwrap_or_default())).unwrap_or("—".into()))).collect::<Vec<_>>().join("\n"),
                     Err(e) => format!("❌ {}", escape_html(&e.to_string())),
@@ -182,7 +187,9 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
 
 // ------------------------------------------------------------------ commands that read listings
 
-const NOT_FOUND: &str = "Объявление не найдено среди поисков этого чата.";
+fn not_found() -> String {
+    crate::i18n::tr("Объявление не найдено среди поисков этого чата.")
+}
 
 fn tail_line(r: &Row) -> String {
     let ai = r.ai.as_ref().map(|a| format!(" · 🤖 {}", a.score)).unwrap_or_default();
@@ -193,26 +200,26 @@ fn tail_line(r: &Row) -> String {
 fn resolve_ref(core: &Core, t: &Target, arg: &str) -> Result<Row, String> {
     let arg = arg.trim();
     if arg.is_empty() {
-        return Err("Укажите объявление, например <code>/ai pl:1120601373</code> (ID внизу уведомления).".into());
+        return Err(crate::i18n::tr("Укажите объявление, например <code>/ai pl:1120601373</code> (ID внизу уведомления)."));
     }
     let scope = core.own_search_ids(t.id);
     let (domain, id) = match arg.rsplit_once(':') {
         Some((d, i)) => (Some(norm_domain(d.trim())), i.trim()),
         None => (None, arg),
     };
-    let id: i64 = id.parse().map_err(|_| "ID объявления — число, например <code>pl:1120601373</code>.".to_string())?;
+    let id: i64 = id.parse().map_err(|_| crate::i18n::tr("ID объявления — число, например <code>pl:1120601373</code>."))?;
     let domain = match domain {
         Some(d) => d,
         None => {
             let ds = core.store.domains_of_listing(id, &scope).map_err(|e| escape_html(&e.to_string()))?;
             match ds.len() {
-                0 => return Err(NOT_FOUND.into()),
+                0 => return Err(not_found()),
                 1 => ds[0].clone(),
-                _ => return Err(format!("Такой ID есть на нескольких площадках, укажите домен: {}", ds.iter().map(|d| format!("<code>{}</code>", notify::short_ref(d, id))).collect::<Vec<_>>().join(", "))),
+                _ => return Err(crate::i18n::trf("Такой ID есть на нескольких площадках, укажите домен: {0}", &[&ds.iter().map(|d| format!("<code>{}</code>", notify::short_ref(d, id))).collect::<Vec<_>>().join(", ")])),
             }
         }
     };
-    core.store.listing_in_scope(&domain, id, &scope).map_err(|e| escape_html(&e.to_string()))?.ok_or_else(|| NOT_FOUND.to_string())
+    core.store.listing_in_scope(&domain, id, &scope).map_err(|e| escape_html(&e.to_string()))?.ok_or_else(not_found)
 }
 
 fn ai_ready(core: &Core) -> bool {
@@ -228,16 +235,16 @@ fn keyboard_for(core: &Core, r: &Row) -> Value {
 async fn ai_command(core: &Core, t: &Target, row: Row, force: bool) -> Vec<Out> {
     if let (Some(_), false) = (&row.ai, force) {
         let kb = keyboard_for(core, &row);
-        return vec![Out::Keyboard(notify::ai_report(&row, "🤖 <b>AI-анализ</b>"), kb)];
+        return vec![Out::Keyboard(notify::ai_report(&row, &format!("🤖 <b>{}</b>", crate::i18n::tr("AI-анализ"))), kb)];
     }
     if !ai_ready(core) {
-        return vec![Out::Text("AI выключен или не настроен: включите его на вкладке «AI-анализ» в приложении.".into())];
+        return vec![Out::Text(crate::i18n::tr("AI выключен или не настроен: включите его на вкладке «AI-анализ» в приложении."))];
     }
     match core.store.ai_enqueue_for(&row.domain, row.listing_id, "manual", Some(t.id)) {
         Ok(_) => {
             core.ai.wake();
             core.notify_changed();
-            vec![Out::Text("🤖 Поставил анализ в очередь, пришлю результат сюда.".into())]
+            vec![Out::Text(crate::i18n::tr("🤖 Поставил анализ в очередь, пришлю результат сюда."))]
         }
         Err(e) => vec![Out::Text(format!("❌ {}", escape_html(&e.to_string())))],
     }
@@ -248,24 +255,24 @@ async fn extra_command(core: &Core, t: &Target, cmd: &str, args: &str) -> Option
     let text = |s: String| Some(vec![Out::Text(s)]);
     // An empty scope must never mean "no restriction": a chat without searches sees no listings at all.
     if scope.is_empty() && matches!(cmd, "/favorites" | "/top") {
-        return text("У этого чата нет поисков, поэтому показывать нечего. Добавьте поиск командой /add.".into());
+        return text(crate::i18n::tr("У этого чата нет поисков, поэтому показывать нечего. Добавьте поиск командой /add."));
     }
     match cmd {
         "/favorites" => {
             let rows = core.store.query_listings_all(&ListingFilter { search_ids: scope.clone(), favorites_only: true, sort: "date".into(), desc: true, ..Default::default() }).unwrap_or_default();
             if rows.is_empty() {
-                return text("В избранном пока пусто. Нажмите «⭐ В избранное» под уведомлением или отправьте <code>/fav pl:123</code>.".into());
+                return text(crate::i18n::tr("В избранном пока пусто. Нажмите «⭐ В избранное» под уведомлением или отправьте <code>/fav pl:123</code>."));
             }
             let shown: Vec<String> = rows.iter().take(10).enumerate().map(|(i, r)| format!("{}. {}", i + 1, tail_line(r))).collect();
-            let more = if rows.len() > 10 { format!("\n… и ещё {}", rows.len() - 10) } else { String::new() };
-            text(format!("⭐ <b>Избранное</b> ({})\n{}{}", rows.len(), shown.join("\n"), more))
+            let more = if rows.len() > 10 { format!("\n{}", crate::i18n::trf("… и ещё {0}", &[&(rows.len() - 10)])) } else { String::new() };
+            text(format!("⭐ <b>{}</b> ({})\n{}{}", crate::i18n::tr("Избранное"), rows.len(), shown.join("\n"), more))
         }
         "/fav" => match resolve_ref(core, t, args) {
             Err(e) => text(e),
             Ok(r) => match core.store.fav_toggle(&r.domain, r.listing_id) {
                 Ok(on) => {
                     core.notify_changed();
-                    text(format!("{} {}", if on { "⭐ Добавлено в избранное:" } else { "Убрано из избранного:" }, escape_html(&r.title)))
+                    text(format!("{} {}", if on { format!("⭐ {}:", crate::i18n::tr("Добавлено в избранное")) } else { format!("{}:", crate::i18n::tr("Убрано из избранного")) }, escape_html(&r.title)))
                 }
                 Err(e) => text(format!("❌ {}", escape_html(&e.to_string()))),
             },
@@ -274,10 +281,10 @@ async fn extra_command(core: &Core, t: &Target, cmd: &str, args: &str) -> Option
             let n: usize = args.trim().parse::<usize>().unwrap_or(5).clamp(1, 10);
             let rows = core.store.query_listings_all(&ListingFilter { search_ids: scope.clone(), only_analyzed: true, sort: "ai".into(), desc: true, ..Default::default() }).unwrap_or_default();
             if rows.is_empty() {
-                return text("Пока нет объявлений с AI-оценкой (AI выключен или анализ ещё не выполнен).".into());
+                return text(crate::i18n::tr("Пока нет объявлений с AI-оценкой (AI выключен или анализ ещё не выполнен)."));
             }
             let lines: Vec<String> = rows.iter().take(n).enumerate().map(|(i, r)| format!("{}. {}", i + 1, tail_line(r))).collect();
-            text(format!("🏆 <b>Лучшие по AI-оценке</b>\n{}", lines.join("\n")))
+            text(format!("🏆 <b>{}</b>\n{}", crate::i18n::tr("Лучшие по AI-оценке"), lines.join("\n")))
         }
         "/ai" => match resolve_ref(core, t, args) {
             Err(e) => text(e),
@@ -289,13 +296,13 @@ async fn extra_command(core: &Core, t: &Target, cmd: &str, args: &str) -> Option
                 let hist = core.store.price_history_of(r.search_id, r.listing_id).unwrap_or_default();
                 let pts: Vec<(String, f64)> = hist.into_iter().filter_map(|(at, p)| Some((crate::listings::fmt_date(Some(&at)), p?))).collect();
                 let cur = r.currency.as_deref();
-                let head = format!("💹 <b>История цены</b>\n<a href=\"{}\">{}</a>", escape_html(&r.url).replace('"', "&quot;"), escape_html(&r.title));
+                let head = format!("💹 <b>{}</b>\n<a href=\"{}\">{}</a>", crate::i18n::tr("История цены"), escape_html(&r.url).replace('"', "&quot;"), escape_html(&r.title));
                 if pts.len() <= 1 {
-                    return text(format!("{head}\nЦена не менялась: <b>{}</b>", escape_html(&fmt_price(r.price, cur))));
+                    return text(format!("{head}\n{}: <b>{}</b>", crate::i18n::tr("Цена не менялась"), escape_html(&fmt_price(r.price, cur))));
                 }
                 let (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(lo, hi), (_, p)| (lo.min(*p), hi.max(*p)));
                 let lines: Vec<String> = pts.iter().rev().take(12).map(|(d, p)| format!("{d} — {}", escape_html(&fmt_price(Some(*p), cur)))).collect();
-                text(format!("{head}\n{}\nМин. {} · макс. {} · изменений: {}", lines.join("\n"), escape_html(&fmt_price(Some(lo), cur)), escape_html(&fmt_price(Some(hi), cur)), pts.len() - 1))
+                text(format!("{head}\n{}\n{}", lines.join("\n"), crate::i18n::trf("Мин. {0} · макс. {1} · изменений: {2}", &[&escape_html(&fmt_price(Some(lo), cur)), &escape_html(&fmt_price(Some(hi), cur)), &(pts.len() - 1)])))
             }
         },
         "/export" => {
@@ -307,14 +314,14 @@ async fn extra_command(core: &Core, t: &Target, cmd: &str, args: &str) -> Option
                     "all" => mode = crate::export::Mode::All,
                     "rated" => mode = crate::export::Mode::Rated,
                     "ai" => mode = crate::export::Mode::WithAi,
-                    other => return text(format!("Не понял «{}». Использование: /export [csv|xlsx] [all|rated|ai]", escape_html(other))),
+                    other => return text(crate::i18n::trf("Не понял «{0}». Использование: /export [csv|xlsx] [all|rated|ai]", &[&escape_html(other)])),
                 }
             }
             if !core.export_allowed(t.id) {
-                return text("Экспорт можно запрашивать не чаще раза в минуту.".into());
+                return text(crate::i18n::tr("Экспорт можно запрашивать не чаще раза в минуту."));
             }
             if scope.is_empty() {
-                return text("У этого чата нет поисков, экспортировать нечего.".into());
+                return text(crate::i18n::tr("У этого чата нет поисков, экспортировать нечего."));
             }
             let req = crate::export::Request {
                 format: fmt,
@@ -333,7 +340,7 @@ async fn extra_command(core: &Core, t: &Target, cmd: &str, args: &str) -> Option
             match built {
                 Ok(Ok((n, bytes))) => {
                     let ext = if fmt == crate::export::Format::Csv { "csv" } else { "xlsx" };
-                    Some(vec![Out::Document { name: format!("olx-radar-{}.{ext}", chrono::Local::now().format("%Y-%m-%d")), bytes, caption: format!("Экспорт: {n} объявл.") }])
+                    Some(vec![Out::Document { name: format!("olx-radar-{}.{ext}", chrono::Local::now().format("%Y-%m-%d")), bytes, caption: crate::i18n::trf("Экспорт: {0} объявл.", &[&n]) }])
                 }
                 Ok(Err(e)) => text(format!("❌ {}", escape_html(&e.to_string()))),
                 Err(e) => text(format!("❌ {}", escape_html(&e.to_string()))),
@@ -346,23 +353,23 @@ async fn extra_command(core: &Core, t: &Target, cmd: &str, args: &str) -> Option
 /// Inline buttons under notifications.
 async fn handle_callback(core: &Core, t: &Target, cb_id: &str, data: &str) -> Vec<Out> {
     let toast = |s: &str| vec![Out::Toast { id: cb_id.to_string(), text: s.to_string() }];
-    let Some((kind, domain, id)) = notify::parse_callback(data) else { return toast("Неизвестная кнопка") };
+    let Some((kind, domain, id)) = notify::parse_callback(data) else { return toast(&crate::i18n::tr("Неизвестная кнопка")) };
     let scope = core.own_search_ids(t.id);
-    let Ok(Some(row)) = core.store.listing_in_scope(domain, id, &scope) else { return toast("Объявление недоступно") };
+    let Ok(Some(row)) = core.store.listing_in_scope(domain, id, &scope) else { return toast(&crate::i18n::tr("Объявление недоступно")) };
     match kind {
         "fav" => match core.store.fav_toggle(domain, id) {
             Ok(on) => {
                 core.notify_changed();
-                toast(if on { "⭐ Добавлено в избранное" } else { "Убрано из избранного" })
+                toast(&if on { format!("⭐ {}", crate::i18n::tr("Добавлено в избранное")) } else { crate::i18n::tr("Убрано из избранного") })
             }
-            Err(_) => toast("Ошибка"),
+            Err(_) => toast(&crate::i18n::tr("Ошибка")),
         },
         "ai" => {
-            let mut out = toast("🤖 Принято");
+            let mut out = toast(&format!("🤖 {}", crate::i18n::tr("Принято")));
             out.extend(ai_command(core, t, row, true).await);
             out
         }
-        _ => toast("Неизвестная кнопка"),
+        _ => toast(&crate::i18n::tr("Неизвестная кнопка")),
     }
 }
 
@@ -380,6 +387,11 @@ mod tests {
         assert_eq!((c.domain.as_str(), c.min, c.max), ("olx.ua", None, Some(2000.0)));
         assert!(parse_add("pl | 1-2").is_err() || parse_add("   ").is_err());
         assert!(parse_add("x | abc-2").is_err());
+        for line in ["by iphone", "olx.by iphone | 10-20", "BY телефон"] {
+            let e = parse_add(line).unwrap_err();
+            assert!(e.contains("недоступна") && e.contains("olx.by"), "{line}: {e}");
+        }
+        assert_eq!(parse_add("bystro rower").unwrap().domain, "olx.pl", "an ordinary first word that merely starts with «by» is a query");
     }
 
     // ------------------------------------------------------------ command behaviour (no network needed)

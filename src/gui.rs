@@ -46,6 +46,12 @@ impl Backend {
 
     #[qsignal]
     fn state_changed(&mut self);
+    /// Outcome of a bulk action: `action` + JSON (`ok`, `failed`, `summary`, `details`, `failures`, plus `text`/`urls` when the action produces them).
+    #[qsignal]
+    fn bulk_result(&mut self, action: String, json: String);
+    /// Answer of an AI Setup Center action: `kind` = connection | model | benchmark | retry, `json` = report.
+    #[qsignal]
+    fn setup_result(&mut self, kind: String, json: String);
     #[qsignal]
     fn op_result(&mut self, op: String, ok: bool, message: String);
     /// Reference-data answer: kind = "cities" | "categories", json = list or error text.
@@ -64,12 +70,140 @@ impl Backend {
         });
     }
 
+    /// SVG path data of an interface icon as JSON (`{"d": "...", "fill": bool}`); empty for unknown names.
+    #[qslot]
+    fn icon(&self, name: String) -> String {
+        crate::icons::json(&name)
+    }
+    /// All icon names (JSON array).
+    #[qslot]
+    fn icon_names(&self) -> String {
+        serde_json::to_string(&crate::icons::names()).unwrap_or_default()
+    }
+
+    // ---- language ----
+    /// `[{code, name}]` for the language selector.
+    #[qslot]
+    fn languages(&self) -> String {
+        serde_json::to_string(&crate::i18n::LANGUAGES.iter().map(|(c, n)| serde_json::json!({"code": c, "name": n})).collect::<Vec<_>>()).unwrap_or_default()
+    }
+    /// Language code currently in use.
+    #[qslot]
+    fn language(&self) -> String {
+        crate::i18n::lang().to_string()
+    }
+    /// Dictionary (`{russian text: translation}`) of a language for the QML `T()` function; `{}` for Russian.
+    #[qslot]
+    fn dictionary(&self, lang: String) -> String {
+        crate::i18n::raw(&lang).unwrap_or("{}").to_string()
+    }
+    /// Switch the language of the whole program at runtime and remember it.
+    #[qslot]
+    fn set_language(&mut self, lang: String) {
+        if !crate::i18n::supported(&lang) {
+            return;
+        }
+        crate::i18n::set_lang(&lang);
+        let _ = self.core.store.set_setting("ui.lang", &lang);
+        self.core.notify_changed();
+    }
+
+    // ---- bulk actions on listings (keys = JSON array of "domain:id") ----
+    fn spawn_bulk<F>(&self, action: &'static str, fut: F)
+    where
+        F: Future<Output = serde_json::Value> + Send + 'static,
+    {
+        let h = self.get_thread_handle();
+        self.get_thread_handle().invoke_mut(|b| b.bump_busy(1));
+        rt().spawn(async move {
+            let v = fut.await;
+            h.invoke_mut(move |b| {
+                b.bump_busy(-1);
+                b.bulk_result(action.to_string(), v.to_string());
+                b.state_changed();
+            });
+        });
+    }
+    /// A quick database action off the GUI thread.
+    fn bulk_db<F>(&self, action: &'static str, f: F)
+    where
+        F: FnOnce(&crate::store::Store) -> crate::bulk::Report + Send + 'static,
+    {
+        let store = self.core.store.clone();
+        self.spawn_bulk(action, async move {
+            let rep = tokio::task::spawn_blocking(move || f(&store)).await.unwrap_or_default();
+            rep.to_json()
+        });
+    }
+    #[qslot]
+    fn bulk_favorite(&self, keys_json: String, on: bool) {
+        let keys = parse_keys(&keys_json);
+        self.bulk_db(if on { "favorite_add" } else { "favorite_remove" }, move |st| crate::bulk::set_favorite(st, &keys, on));
+    }
+    #[qslot]
+    fn bulk_status(&self, keys_json: String, status: String) {
+        let keys = parse_keys(&keys_json);
+        self.bulk_db("status", move |st| crate::bulk::set_status(st, &keys, &status));
+    }
+    #[qslot]
+    fn bulk_delete(&self, keys_json: String) {
+        let keys = parse_keys(&keys_json);
+        self.bulk_db("delete", move |st| crate::bulk::exclude(st, &keys));
+    }
+    /// Links of the listings for "copy links" / "open links" (answer comes through `bulk_result`).
+    #[qslot]
+    fn bulk_links(&self, keys_json: String, action: String) {
+        let keys = parse_keys(&keys_json);
+        let store = self.core.store.clone();
+        let action: &'static str = if action == "open" { "open_links" } else { "copy_links" };
+        self.spawn_bulk(action, async move {
+            tokio::task::spawn_blocking(move || {
+                let (urls, rep) = crate::bulk::urls(&store, &keys);
+                let mut v = rep.to_json();
+                v["urls"] = serde_json::json!(urls);
+                v
+            })
+            .await
+            .unwrap_or_default()
+        });
+    }
+    #[qslot]
+    fn bulk_send_tg(&self, keys_json: String) {
+        let keys = parse_keys(&keys_json);
+        let c = self.core.clone();
+        self.spawn_bulk("send_tg", async move { c.bulk_send_tg(&keys).await.to_json() });
+    }
+    #[qslot]
+    fn bulk_compare(&self, keys_json: String) {
+        let keys = parse_keys(&keys_json);
+        let store = self.core.store.clone();
+        self.spawn_bulk("compare", async move {
+            match crate::ai::compare::compare(&store, &keys).await {
+                Ok(text) => serde_json::json!({"ok": keys.len(), "failed": 0, "summary": crate::i18n::tr("Сравнение готово"), "details": "", "failures": [], "text": text}),
+                Err(e) => serde_json::json!({"ok": 0, "failed": keys.len(), "summary": e.to_string(), "details": "", "failures": [], "text": ""}),
+            }
+        });
+    }
+    /// Bring back every listing deleted from the lists.
+    #[qslot]
+    fn restore_excluded(&self) {
+        self.bulk_db("restore", |st| {
+            let mut rep = crate::bulk::Report::default();
+            match st.restore_excluded() {
+                Ok(n) => rep.ok = (0..n).map(|i| i.to_string()).collect(),
+                Err(e) => rep.failed.push(("restore".into(), e.to_string())),
+            }
+            rep
+        });
+    }
+
     /// Version and data location for the «О программе» block (JSON).
     #[qslot]
     fn app_info(&self) -> String {
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "data_dir": crate::core::DATA_DIR.get().map(|p| p.display().to_string()).unwrap_or_default(),
+            "excluded": self.core.store.excluded_count().unwrap_or(0),
         })
         .to_string()
     }
@@ -138,6 +272,17 @@ impl Backend {
         }
     }
 
+    // ---- category attributes (brand, model, year…) ----
+    /// Attribute definitions valid for the given categories: JSON `[FilterDef]` through `refs_result("attributes")`.
+    #[qslot]
+    fn load_attributes(&self, domain: String, categories_json: String, refresh: bool) {
+        let c = self.core.clone();
+        self.spawn_refs("attributes", async move {
+            let ids: Vec<i64> = serde_json::from_str(&categories_json)?;
+            Ok(c.search_options(&domain, &ids, refresh).await?.to_string())
+        });
+    }
+
     // ---- reference data ----
     #[qslot]
     fn find_cities(&self, domain: String, text: String) {
@@ -154,6 +299,13 @@ impl Backend {
     fn expand_category(&self, domain: String, id: String) {
         let c = self.core.clone();
         self.spawn_refs("categories", async move { Ok(serde_json::to_string(&c.expand_category(&domain, id.parse()?).await?)?) });
+    }
+
+    // ---- images (optional) ----
+    #[qslot]
+    fn save_image_settings(&mut self, json: String) {
+        let r = serde_json::from_str::<crate::images::ImageSettings>(&json).map_err(anyhow::Error::from).and_then(|s| s.save(&self.core.store));
+        self.sync_op("image_settings", r);
     }
 
     // ---- favourites and notification settings ----
@@ -176,7 +328,146 @@ impl Backend {
     #[qslot]
     fn save_ai_settings(&mut self, json: String) {
         let r = serde_json::from_str::<crate::ai::AiSettings>(&json).map_err(anyhow::Error::from).and_then(|s| s.save(&self.core.store));
+        self.core.refresh_secrets();
         self.sync_op("ai_settings", r);
+    }
+
+    /// Run `fut` in the background and deliver its JSON to `setup_result(kind, …)`.
+    fn spawn_setup<F>(&self, kind: &'static str, fut: F)
+    where
+        F: Future<Output = serde_json::Value> + Send + 'static,
+    {
+        let h = self.get_thread_handle();
+        self.get_thread_handle().invoke_mut(|b| b.bump_busy(1));
+        rt().spawn(async move {
+            let v = fut.await;
+            h.invoke_mut(move |b| {
+                b.bump_busy(-1);
+                b.setup_result(kind.to_string(), v.to_string());
+                b.state_changed();
+            });
+        });
+    }
+    fn settings_from(json: &str) -> Result<crate::ai::AiSettings, serde_json::Value> {
+        serde_json::from_str::<crate::ai::AiSettings>(json).map(|s| s.sanitized()).map_err(|e| serde_json::json!({"ok": false, "message": e.to_string()}))
+    }
+    /// Test the provider with the settings currently in the form (saved or not). Lists models / MCP tools.
+    #[qslot]
+    fn ai_test_connection(&self, json: String) {
+        let c = self.core.clone();
+        self.spawn_setup("connection", async move {
+            c.refresh_secrets();
+            match Self::settings_from(&json) {
+                Ok(s) => serde_json::to_value(crate::ai::setup::test_connection(&s).await).unwrap_or_default(),
+                Err(v) => v,
+            }
+        });
+    }
+    /// One test request of the sample listing to the model (answer format is validated).
+    #[qslot]
+    fn ai_test_model(&self, json: String) {
+        let c = self.core.clone();
+        self.spawn_setup("model", async move {
+            match Self::settings_from(&json) {
+                Ok(s) => serde_json::to_value(crate::ai::setup::test_model(&c.store, &s, "test").await).unwrap_or_default(),
+                Err(v) => v,
+            }
+        });
+    }
+    /// Run the same sample listing through several models (`models_json` = JSON array of names).
+    #[qslot]
+    fn ai_benchmark(&self, json: String, models_json: String) {
+        let c = self.core.clone();
+        self.spawn_setup("benchmark", async move {
+            let models: Vec<String> = serde_json::from_str(&models_json).unwrap_or_default();
+            match Self::settings_from(&json) {
+                Ok(s) => serde_json::json!({"rows": crate::ai::setup::benchmark(&c.store, &s, &models).await}),
+                Err(v) => v,
+            }
+        });
+    }
+    #[qslot]
+    fn ai_capabilities(&self, provider: String) -> String {
+        crate::ai::AiSettings::capabilities(&provider).to_string()
+    }
+    #[qslot]
+    fn ai_default_prompt(&self) -> String {
+        crate::ai::with_language(crate::ai::SYSTEM_PROMPT, crate::i18n::lang())
+    }
+    /// Is the saved configuration fully local? (badge in the AI tab)
+    #[qslot]
+    fn ai_is_local(&self, json: String) -> bool {
+        Self::settings_from(&json).map(|s| s.is_local()).unwrap_or(false)
+    }
+    #[qslot]
+    fn ai_profiles(&self) -> String {
+        serde_json::to_string(&crate::ai::setup::profile_list(&self.core.store)).unwrap_or_default()
+    }
+    #[qslot]
+    fn ai_profile_save(&mut self, name: String) {
+        let r = crate::ai::setup::profile_save(&self.core.store, &name);
+        self.sync_op("ai_profile", r);
+    }
+    #[qslot]
+    fn ai_profile_activate(&mut self, name: String) {
+        let r = crate::ai::setup::profile_activate(&self.core.store, &name);
+        self.core.refresh_secrets();
+        self.sync_op("ai_settings", r);
+    }
+    #[qslot]
+    fn ai_profile_delete(&mut self, name: String) {
+        let r = crate::ai::setup::profile_delete(&self.core.store, &name);
+        self.sync_op("ai_profile", r);
+    }
+    #[qslot]
+    fn ai_stats(&self) -> String {
+        self.core.store.ai_usage_stats().map(|v| v.to_string()).unwrap_or_default()
+    }
+    #[qslot]
+    fn ai_stats_clear(&mut self) {
+        let r = self.core.store.ai_usage_clear().map(|_| ());
+        self.sync_op("ai_stats", r);
+    }
+    /// The built-in model catalog (families, example names, notes) as JSON.
+    #[qslot]
+    fn ai_catalog(&self) -> String {
+        include_str!("../assets/ai_models.json").to_string()
+    }
+    /// The built-in help (topics in Russian; the GUI translates them with the dictionary).
+    #[qslot]
+    fn help_topics(&self) -> String {
+        include_str!("../assets/help.json").to_string()
+    }
+
+    // ---- diagnostics ----
+    /// History as JSON: `category` = api | mcp | telegram | "" (all).
+    #[qslot]
+    fn diag_list(&self, category: String) -> String {
+        let cat = (!category.is_empty()).then_some(category.as_str());
+        serde_json::to_string(&self.core.store.diag_list(cat, 200).unwrap_or_default()).unwrap_or_default()
+    }
+    /// Plain-text report without secrets: one event (`id` > 0) or the whole filtered history.
+    #[qslot]
+    fn diag_report(&self, category: String, id: String) -> String {
+        let events = match id.parse::<i64>().ok().filter(|i| *i > 0) {
+            Some(i) => self.core.store.diag_get(i).ok().flatten().into_iter().collect(),
+            None => self.core.store.diag_list((!category.is_empty()).then_some(category.as_str()), 200).unwrap_or_default(),
+        };
+        crate::diag::report_text(&events)
+    }
+    #[qslot]
+    fn diag_clear(&mut self) {
+        let r = self.core.store.diag_clear().map(|_| ());
+        self.sync_op("diag", r);
+    }
+    /// Repeat the check behind an event: AI / MCP → connection test, Telegram → ask every bot "who are you".
+    #[qslot]
+    fn diag_retry(&self, category: String) {
+        let c = self.core.clone();
+        self.spawn_setup("retry", async move {
+            let (ok, message) = c.diag_retry(&category).await;
+            serde_json::json!({"ok": ok, "message": message})
+        });
     }
     #[qslot]
     fn test_ai(&self) {
@@ -187,7 +478,7 @@ impl Backend {
     fn analyze_keys(&mut self, keys_json: String) {
         let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
         match self.core.analyze_keys(&keys) {
-            Ok(n) => self.op_result("analyze".into(), true, format!("В очередь AI поставлено объявлений: {n}")),
+            Ok(n) => self.op_result("analyze".into(), true, crate::i18n::trf("В очередь AI поставлено объявлений: {0}", &[&n])),
             Err(e) => self.op_result("analyze".into(), false, e.to_string()),
         }
     }
@@ -227,7 +518,7 @@ impl Backend {
         self.spawn_op("add_chat", async move {
             let (b, ch) = (bot_id.trim().parse()?, chat_id.trim().parse()?);
             c.add_chat(b, ch).await?;
-            Ok("Чат добавлен".into())
+            Ok(crate::i18n::tr("Чат добавлен"))
         });
     }
     #[qslot]
@@ -245,7 +536,7 @@ impl Backend {
         let c = self.core.clone();
         self.spawn_op("test", async move {
             c.test_target(id.parse()?).await?;
-            Ok("Тестовое сообщение отправлено".into())
+            Ok(crate::i18n::tr("Тестовое сообщение отправлено"))
         });
     }
 
@@ -256,7 +547,7 @@ impl Backend {
         self.spawn_op("save_search", async move {
             let input: SearchInput = serde_json::from_str(&json)?;
             let id = c.save_search(input).await?;
-            Ok(format!("Поиск №{id} сохранён"))
+            Ok(crate::i18n::trf("Поиск №{0} сохранён", &[&id]))
         });
     }
     #[qslot]
@@ -274,9 +565,13 @@ impl Backend {
         let c = self.core.clone();
         self.spawn_op("run", async move {
             let n = c.run_search(id.parse()?).await?;
-            Ok(format!("Проверка завершена, отправлено уведомлений: {n}"))
+            Ok(crate::i18n::trf("Проверка завершена, отправлено уведомлений: {0}", &[&n]))
         });
     }
+}
+
+fn parse_keys(json: &str) -> Vec<String> {
+    serde_json::from_str(json).unwrap_or_default()
 }
 
 /// A usable scale factor from the saved setting (garbage and absurd values are ignored).

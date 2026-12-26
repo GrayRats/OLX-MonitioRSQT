@@ -23,6 +23,9 @@ impl From<CellData> for Cell {
 const SETTING_COLUMNS: &str = "table.columns";
 const SETTING_SORT: &str = "table.sort";
 
+/// Key of the leading selection column (not a data column: it never appears in the column lists).
+pub const SELECT_COLUMN: &str = "select";
+
 fn default_columns() -> Vec<String> {
     listings::COLUMNS.iter().map(|c| c.0.to_string()).collect()
 }
@@ -113,7 +116,7 @@ pub mod listings_model {
             self.rows.len()
         }
         fn column_count(&self) -> usize {
-            self.columns.len()
+            self.columns.len() + 1 // + the leading selection column
         }
         fn get(&self, index: (usize, usize)) -> Option<&Cell> {
             self.rows.get(index.0)?.get(index.1)
@@ -182,7 +185,7 @@ pub mod listings_model {
         pub fn export_to(&mut self, file_url: String, request_json: String) {
             let req: crate::export::Request = match serde_json::from_str(&request_json) {
                 Ok(r) => r,
-                Err(e) => return self.export_done(false, format!("Некорректные параметры экспорта: {e}")),
+                Err(e) => return self.export_done(false, crate::i18n::trf("Некорректные параметры экспорта: {0}", &[&e])),
             };
             let path = path_from_url(&file_url, req.format);
             let (store, filter) = (self.core.store.clone(), self.filter.clone());
@@ -190,8 +193,8 @@ pub mod listings_model {
             crate::gui::rt().spawn_blocking(move || {
                 let r = crate::export::export_to_file(&store, &req, &filter, &[], &path);
                 handle.invoke_mut(move |m| match r {
-                    Ok(n) => m.export_done(true, format!("Экспортировано объявлений: {n} → {}", path.display())),
-                    Err(e) => m.export_done(false, format!("Экспорт не удался: {e}")),
+                    Ok(n) => m.export_done(true, crate::i18n::trf("Экспортировано объявлений: {0} → {1}", &[&n, &path.display()])),
+                    Err(e) => m.export_done(false, crate::i18n::trf("Экспорт не удался: {0}", &[&e])),
                 });
             });
         }
@@ -208,7 +211,13 @@ pub mod listings_model {
                     return;
                 }
             };
-            let cells: Vec<Vec<Cell>> = rows.iter().map(|r| self.columns.iter().map(|c| Cell::from(listings::cell(r, c))).collect()).collect();
+            let cells: Vec<Vec<Cell>> = rows
+                .iter()
+                .map(|r| {
+                    let select = Cell { key: r.key(), ..Default::default() };
+                    std::iter::once(select).chain(self.columns.iter().map(|c| Cell::from(listings::cell(r, c)))).collect()
+                })
+                .collect();
             let sig = signature(&cells, &self.columns);
             let stats_same = stats == self.stats;
             self.stats = stats;
@@ -290,6 +299,21 @@ pub mod listings_model {
             self.run_query(true);
         }
 
+        /// Keys of every listing in the current view (what "select all" selects), JSON array.
+        #[qslot]
+        pub fn all_keys(&self) -> String {
+            let keys: Vec<&str> = self.rows.iter().filter_map(|r| r.first()).map(|c| c.key.as_str()).collect();
+            serde_json::to_string(&keys).unwrap_or_default()
+        }
+
+        /// How many of the given keys are in the current view (the rest are selected but filtered out).
+        #[qslot]
+        pub fn count_in_view(&self, keys_json: String) -> i32 {
+            let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
+            let view: std::collections::HashSet<&str> = self.rows.iter().filter_map(|r| r.first()).map(|c| c.key.as_str()).collect();
+            keys.iter().filter(|k| view.contains(k.as_str())).count() as i32
+        }
+
         #[qslot]
         pub fn row_key(&self, row: i32) -> String {
             usize::try_from(row).ok().and_then(|r| self.rows.get(r)).and_then(|r| r.first()).map(|c| c.key.clone()).unwrap_or_default()
@@ -300,7 +324,7 @@ pub mod listings_model {
         pub fn details(&self, key: String) -> String {
             let Some((domain, id)) = key.rsplit_once(':').and_then(|(d, i)| Some((d, i.parse::<i64>().ok()?))) else { return String::new() };
             match self.core.store.listing_details(domain, id) {
-                Ok(Some(d)) => serde_json::to_string(&d).unwrap_or_default(),
+                Ok(Some(d)) => card_json(&d, &crate::images::ImageSettings::load(&self.core.store)),
                 _ => String::new(),
             }
         }
@@ -309,12 +333,11 @@ pub mod listings_model {
         #[qslot]
         pub fn copy_text(&self, keys_json: String) -> String {
             let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
-            let (rows, _) = self.core.store.query_listings(&ListingFilter::default()).unwrap_or_default();
-            keys.iter()
-                .filter_map(|k| rows.iter().find(|r| &r.key() == k))
+            let (rows, _) = crate::bulk::rows(&self.core.store, &keys);
+            rows.iter()
                 .map(|r| {
                     let price = listings::fmt_price(r.price, r.currency.as_deref());
-                    let ai = r.ai.as_ref().map(|a| format!("\nAI: {} — {}", a.score, crate::verdict::Verdict::from_score(a.score).label_ru())).unwrap_or_default();
+                    let ai = r.ai.as_ref().map(|a| format!("\nAI: {} — {}", a.score, crate::verdict::Verdict::from_score(a.score).label())).unwrap_or_default();
                     format!("{}\n{} · {} · {}{}\n{}", r.title, price, r.city.clone().unwrap_or_default(), r.domain, ai, r.url)
                 })
                 .collect::<Vec<_>>()
@@ -325,14 +348,24 @@ pub mod listings_model {
         #[qslot]
         pub fn urls(&self, keys_json: String) -> String {
             let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
-            let (rows, _) = self.core.store.query_listings(&ListingFilter::default()).unwrap_or_default();
-            let urls: Vec<String> = keys.iter().filter_map(|k| rows.iter().find(|r| &r.key() == k)).map(|r| r.url.clone()).collect();
-            serde_json::to_string(&urls).unwrap_or_default()
+            serde_json::to_string(&crate::bulk::urls(&self.core.store, &keys).0).unwrap_or_default()
         }
     }
 }
 
 pub use listings_model::ListingsModel;
+
+/// Card data as JSON. Picture addresses are included only when the user enabled them (`images`), and
+/// only the validated first two; the raw photo list never reaches the interface.
+pub fn card_json(d: &crate::listings::Details, images: &crate::images::ImageSettings) -> String {
+    let (enabled, urls) = crate::images::for_card(images, &d.photos);
+    let mut v = serde_json::to_value(d).unwrap_or_default();
+    v["photos"] = serde_json::json!([]);
+    v["row"]["photo"] = serde_json::Value::Null;
+    v["images"] = serde_json::json!(urls);
+    v["images_enabled"] = serde_json::json!(enabled);
+    v.to_string()
+}
 
 /// `file:///home/u/My%20Files/x` → `/home/u/My Files/x`; a missing extension is added.
 pub fn path_from_url(url: &str, format: crate::export::Format) -> std::path::PathBuf {
@@ -360,6 +393,25 @@ mod tests {
         assert_eq!(sanitize_columns(vec!["price".into(), "nope".into(), "price".into(), "ai".into()]), vec!["price", "ai"]);
         assert_eq!(sanitize_columns(vec![]).len(), listings::COLUMNS.len());
         assert_eq!(sanitize_columns(vec!["x".into()]).len(), listings::COLUMNS.len());
+    }
+
+    #[test]
+    fn card_gets_two_validated_urls_or_none_when_switched_off() {
+        let row = crate::listings::Row { photo: Some("https://a.example.com/small.jpg".into()), ..Default::default() };
+        let d = crate::listings::Details {
+            row,
+            photos: vec!["file:///etc/passwd".into(), "https://a.example.com/1.jpg".into(), "https://a.example.com/2.jpg".into(), "https://a.example.com/3.jpg".into()],
+            history: vec![],
+            description_text: String::new(),
+        };
+        let on: serde_json::Value = serde_json::from_str(&card_json(&d, &crate::images::ImageSettings { card: true, telegram: false })).unwrap();
+        assert_eq!(on["images_enabled"], true);
+        assert_eq!(on["images"], serde_json::json!(["https://a.example.com/1.jpg", "https://a.example.com/2.jpg"]), "IMG 1 and IMG 2, the unsafe one skipped");
+        assert_eq!(on["photos"], serde_json::json!([]), "the raw list is not exposed");
+        assert!(on["row"]["photo"].is_null());
+        let off: serde_json::Value = serde_json::from_str(&card_json(&d, &crate::images::ImageSettings { card: false, telegram: true })).unwrap();
+        assert_eq!((off["images_enabled"].clone(), off["images"].clone()), (serde_json::json!(false), serde_json::json!([])));
+        assert!(!off.to_string().contains("a.example.com"), "switched off: no picture address anywhere in the card data");
     }
 
     #[test]

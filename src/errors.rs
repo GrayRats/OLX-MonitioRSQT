@@ -5,13 +5,13 @@ use reqwest::StatusCode;
 
 pub fn net_message(e: reqwest::Error) -> String {
     if e.is_timeout() {
-        "превышено время ожидания ответа".into()
+        crate::i18n::tr("превышено время ожидания ответа")
     } else if e.is_connect() {
-        "нет соединения с сервером (проверьте интернет, адрес и прокси)".into()
+        crate::i18n::tr("нет соединения с сервером (проверьте интернет, адрес и прокси)")
     } else if e.is_decode() {
-        "не удалось разобрать ответ сервера".into()
+        crate::i18n::tr("не удалось разобрать ответ сервера")
     } else {
-        format!("сетевая ошибка: {}", e.without_url())
+        crate::i18n::trf("сетевая ошибка: {0}", &[&e.without_url()])
     }
 }
 
@@ -19,10 +19,10 @@ pub fn net_message(e: reqwest::Error) -> String {
 pub fn http_message(service: &str, status: StatusCode, body: &str) -> String {
     let tail: String = body.chars().take(160).collect::<String>().replace('\n', " ");
     match status.as_u16() {
-        401 | 403 => format!("{service}: доступ запрещён (HTTP {}). Проверьте ключ или не заблокирован ли ваш адрес. {tail}", status.as_u16()),
-        404 => format!("{service}: адрес не найден (HTTP 404). Проверьте URL. {tail}"),
-        429 => format!("{service}: слишком много запросов (HTTP 429), увеличьте интервал проверки. {tail}"),
-        500..=599 => format!("{service}: сервер временно недоступен (HTTP {}). {tail}", status.as_u16()),
+        401 | 403 => crate::i18n::trf("{0}: доступ запрещён (HTTP {1}). Проверьте ключ или не заблокирован ли ваш адрес. {2}", &[&service, &status.as_u16(), &tail]),
+        404 => crate::i18n::trf("{0}: адрес не найден (HTTP 404). Проверьте URL. {1}", &[&service, &tail]),
+        429 => crate::i18n::trf("{0}: слишком много запросов (HTTP 429), увеличьте интервал проверки. {1}", &[&service, &tail]),
+        500..=599 => crate::i18n::trf("{0}: сервер временно недоступен (HTTP {1}). {2}", &[&service, &status.as_u16(), &tail]),
         c => format!("{service}: HTTP {c}. {tail}"),
     }
     .trim_end()
@@ -44,7 +44,7 @@ pub fn tg_description(d: &str) -> String {
     ];
     for (needle, text) in known {
         if l.contains(needle) {
-            return format!("{text} [{d}]");
+            return format!("{} [{d}]", crate::i18n::tr(text));
         }
     }
     d.to_string()

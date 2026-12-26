@@ -6,7 +6,7 @@ pub mod xlsx;
 
 use crate::listings::{self, ListingFilter, Row};
 use crate::store::Store;
-use crate::verdict::{cost_level_ru, Verdict};
+use crate::verdict::{cost_level_label, Verdict};
 use anyhow::{bail, Result};
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
@@ -53,11 +53,11 @@ fn yes() -> bool {
 /// Export columns: the table columns plus a few that only make sense in a file.
 pub const EXTRA_COLUMNS: &[(&str, &str)] = &[("seller", "Продавец"), ("url", "Ссылка")];
 
-pub fn all_columns() -> Vec<(&'static str, &'static str)> {
-    listings::COLUMNS.iter().chain(EXTRA_COLUMNS.iter()).copied().collect()
+pub fn all_columns() -> Vec<(&'static str, String)> {
+    listings::COLUMNS.iter().chain(EXTRA_COLUMNS.iter()).map(|c| (c.0, crate::i18n::tr(c.1))).collect()
 }
-pub fn label(key: &str) -> &'static str {
-    all_columns().iter().find(|c| c.0 == key).map(|c| c.1).unwrap_or("")
+pub fn label(key: &str) -> String {
+    all_columns().into_iter().find(|c| c.0 == key).map(|c| c.1).unwrap_or_default()
 }
 
 /// A typed cell value (numbers and dates stay numbers and dates, so Excel can sort and filter them).
@@ -78,19 +78,18 @@ pub fn value(r: &Row, key: &str) -> Val {
         "title" => Val::Text(r.title.clone()),
         "price" => r.price.map_or(Val::Empty, Val::Num),
         "currency" => r.currency.clone().map_or(Val::Empty, Val::Text),
-        "state" => text_or_empty(listings::state_label(r.state.as_deref()).to_string()),
-        "exchange" => Val::Text(match r.exchange {
+        "state" => text_or_empty(listings::state_label(r.state.as_deref())),
+        "exchange" => Val::Text(crate::i18n::tr(match r.exchange {
             Some(true) => "Да",
             Some(false) => "Нет",
             None => "Неизвестно",
-        }
-        .into()),
+        })),
         "ai" => r.ai.as_ref().map_or(Val::Empty, |a| Val::Num(a.score as f64)),
-        "verdict" => r.ai.as_ref().map_or(Val::Empty, |a| Val::Text(Verdict::from_score(a.score).label_ru().into())),
+        "verdict" => r.ai.as_ref().map_or(Val::Empty, |a| Val::Text(Verdict::from_score(a.score).label())),
         "description" => text_or_empty(listings::strip_html(&r.description)),
         "risks" => r.ai.as_ref().map_or(Val::Empty, |a| text_or_empty(a.risks.join("; "))),
         "hidden_costs" => r.ai.as_ref().map_or(Val::Empty, |a| {
-            let mut s = cost_level_ru(&a.cost_level).to_string();
+            let mut s = cost_level_label(&a.cost_level).to_string();
             if !a.hidden_costs.is_empty() {
                 s += &format!(": {}", a.hidden_costs.join("; "));
             }
@@ -117,7 +116,7 @@ pub fn resolve_columns(keys: &[String]) -> Result<Vec<String>> {
     let mut out: Vec<String> = vec![];
     for k in keys {
         if k != "currency" && !known.iter().any(|c| c.0 == k) {
-            bail!("неизвестный столбец «{k}»");
+            bail!("{}", crate::i18n::trf("неизвестный столбец «{0}»", &[k]));
         }
         if !out.contains(k) {
             out.push(k.clone());
@@ -127,12 +126,12 @@ pub fn resolve_columns(keys: &[String]) -> Result<Vec<String>> {
         }
     }
     if out.is_empty() {
-        bail!("не выбрано ни одного столбца");
+        bail!("{}", crate::i18n::tr("не выбрано ни одного столбца"));
     }
     Ok(out)
 }
-pub fn header(key: &str) -> &'static str {
-    if key == "currency" { "Валюта" } else { label(key) }
+pub fn header(key: &str) -> String {
+    if key == "currency" { crate::i18n::tr("Валюта") } else { label(key) }
 }
 
 /// Rows for a request. `current` is the filter the table currently shows (used by [`Mode::Filtered`]);
@@ -173,7 +172,7 @@ pub fn render(store: &Store, req: &Request, rows: &[Row]) -> Result<Vec<u8>> {
 pub fn export_to_file(store: &Store, req: &Request, current: &ListingFilter, scope: &[i64], path: &std::path::Path) -> Result<usize> {
     let rows = select(store, req, current, scope)?;
     let bytes = render(store, req, &rows)?;
-    std::fs::write(path, bytes).map_err(|e| anyhow::anyhow!("не удалось записать файл: {e}"))?;
+    std::fs::write(path, bytes).map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("не удалось записать файл: {0}", &[&e])))?;
     Ok(rows.len())
 }
 

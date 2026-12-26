@@ -5,6 +5,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use std::time::Duration;
 
+pub mod attrs;
 pub mod profile;
 pub mod refs;
 pub use refs::{Category, City};
@@ -64,6 +65,8 @@ pub struct Query {
     pub states: Vec<String>,
     /// `private` / `business`.
     pub seller: Option<String>,
+    /// Category attributes already serialised as API query pairs (`filter_enum_model[0]`, `filter_float_motor_year:from`, …).
+    pub attrs: Vec<(String, String)>,
     pub sort: Sort,
 }
 
@@ -150,7 +153,7 @@ struct Photo {
 }
 
 pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
-    let r: Resp = serde_json::from_str(body).context("неожиданный ответ OLX (формат API мог измениться)")?;
+    let r: Resp = serde_json::from_str(body).with_context(|| crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)"))?;
     let promoted = r.metadata.promoted;
     Ok(r
         .data
@@ -211,7 +214,7 @@ impl OlxClient {
             .gzip(true)
             .brotli(true);
         if let Some(p) = proxy.filter(|p| !p.is_empty()) {
-            b = b.proxy(reqwest::Proxy::all(p).map_err(|e| anyhow::anyhow!("неверный адрес прокси: {}", e.without_url()))?);
+            b = b.proxy(reqwest::Proxy::all(p).map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("неверный адрес прокси: {0}", &[&e.without_url()])))?);
         }
         Ok(Self { http: b.build()?, ref_delay: Duration::from_millis(1000), base_override })
     }
@@ -221,7 +224,15 @@ impl OlxClient {
         let reg = profile::registry();
         match reg.get(domain) {
             Some(p) => p.endpoint(kind(p), self.base_override.as_deref()),
-            None => bail!("площадка «{domain}» не поддерживается"),
+            None => bail!("{}", profile::domain_error(domain)),
+        }
+    }
+
+    /// Like [`endpoint`](Self::endpoint) for endpoints built by a profile method (they need the base override too).
+    pub(crate) fn endpoint_with(&self, domain: &str, f: fn(&profile::Profile, Option<&str>) -> Result<String>) -> Result<String> {
+        match profile::registry().get(domain) {
+            Some(p) => f(p, self.base_override.as_deref()),
+            None => bail!("{}", profile::domain_error(domain)),
         }
     }
 
@@ -257,6 +268,7 @@ impl OlxClient {
         if let Some(v) = q.seller.as_deref().filter(|v| matches!(*v, "private" | "business")) {
             params.push(("owner_type".into(), v.into()));
         }
+        params.extend(q.attrs.iter().cloned());
         let url = self.endpoint(&q.domain, |p| &p.api_search)?;
         let resp = self
             .http
@@ -320,6 +332,51 @@ mod tests {
 }
 
 #[cfg(test)]
+mod attrs_search_tests {
+    use super::*;
+    use wiremock::{matchers::{method, path, query_param}, Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn attributes_travel_as_the_api_expects_and_plain_searches_are_unchanged() {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/offers"))
+            .and(query_param("filter_enum_model[0]", "camry"))
+            .and(query_param("filter_float_motor_year:from", "2015"))
+            .and(query_param("category_id", "1107"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": [], "metadata": {}})))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let c = OlxClient::new(None, Some(srv.uri())).unwrap();
+        let attrs = vec![crate::olx::attrs::AttrFilter { key: "filter_enum_model".into(), values: vec!["camry".into()], ..Default::default() }, crate::olx::attrs::AttrFilter { key: "filter_float_motor_year".into(), from: Some(2015.0), ..Default::default() }];
+        let q = Query { domain: "olx.kz".into(), query: "toyota".into(), category_id: Some(1107), attrs: crate::olx::attrs::query_params(&attrs, Some(1107)), ..Default::default() };
+        c.search(&q, 0, 10).await.unwrap();
+        // without attributes the request carries none of them
+        let plain = Query { domain: "olx.kz".into(), query: "toyota".into(), category_id: Some(1107), ..Default::default() };
+        let plain_srv = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": [], "metadata": {}}))).mount(&plain_srv).await;
+        OlxClient::new(None, Some(plain_srv.uri())).unwrap().search(&plain, 0, 10).await.unwrap();
+        let url = plain_srv.received_requests().await.unwrap()[0].url.to_string();
+        assert!(!url.contains("filter_enum") && !url.contains("motor_year"), "{url}");
+    }
+
+    // multi-thread: a body this large needs the mock server and the client to run on separate threads
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_filter_catalogue_is_fetched_from_the_profile_endpoint() {
+        let srv = MockServer::start().await;
+        let body = std::fs::read_to_string(format!("{}/fixtures/olx.kz.filters.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        Mock::given(method("GET")).and(path("/api/v1/offers/metadata/filters/")).respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json")).expect(1).mount(&srv).await;
+        let cl = OlxClient::new(None, Some(srv.uri())).unwrap();
+        let defs = cl.fetch_filter_catalog("olx.kz").await.unwrap();
+        assert!(defs.len() >= 8, "{}", defs.len());
+        for d in ["olx.pl", "olx.ua", "olx.ro", "olx.bg", "olx.pt", "olx.uz"] {
+            assert!(profile::registry().get(d).unwrap().filters_endpoint(None).unwrap().ends_with("/api/v1/offers/metadata/filters/"), "{d}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod paging_tests {
     use super::*;
     use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
@@ -356,6 +413,29 @@ mod conversion_tests {
 mod live {
     use super::*;
     /// `cargo test -- --ignored live` — hits the real OLX API.
+    /// Live (read-only): the real catalogue of every market parses, and a brand + year filter is accepted by the server.
+    #[tokio::test]
+    #[ignore = "contacts live OLX"]
+    async fn live_filter_catalog_and_attribute_search() {
+        let c = OlxClient::new(None, None).unwrap();
+        for d in ["olx.kz", "olx.pl", "olx.ua", "olx.uz", "olx.ro", "olx.bg", "olx.pt"] {
+            let defs = c.fetch_filter_catalog(d).await.unwrap();
+            assert!(defs.len() > 100, "{d}: {}", defs.len());
+            assert!(defs.iter().all(|x| !x.categories.is_empty()));
+            eprintln!("{d}: {} definitions", defs.len());
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        let defs = c.fetch_filter_catalog("olx.kz").await.unwrap();
+        let brand = defs.iter().find(|d| d.key == "filter_enum_mobile_phone_manufacturer").expect("phone brands");
+        let apple = brand.values.iter().find(|v| v.label == "Apple").expect("Apple").value.clone();
+        let q = |attrs: Vec<(String, String)>| Query { domain: "olx.kz".into(), query: String::new(), category_id: Some(44), attrs, ..Default::default() };
+        let ok = c.search(&q(attrs::query_params(&[attrs::AttrFilter { key: brand.key.clone(), values: vec![apple], ..Default::default() }], Some(44))), 0, 5).await.unwrap();
+        assert!(!ok.is_empty());
+        // the server refuses a filter that does not belong to the category with HTTP 400
+        let e = c.search(&q(vec![("filter_enum_bogus[0]".into(), "1".into())]), 0, 5).await.unwrap_err().to_string();
+        assert!(e.contains("400") || e.contains("filter_enum_bogus"), "{e}");
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_search_filters_and_city() {
@@ -420,6 +500,52 @@ mod live {
             }
             pause().await;
             eprintln!("{d}: ok ({} cities, {} root categories)", found.len(), roots.len());
+        }
+    }
+
+    /// Real listings, real CDN: IMG 1 / IMG 2 of a listing on each of olx.kz, ua, uz, pl and ro are valid, public,
+    /// reachable image URLs. Reachability is checked with HEAD only: no picture is downloaded.
+    /// `OLX_DEMO_DB=/path/demo.db cargo test live_images -- --ignored --nocapture` also writes a demo
+    /// database (those listings plus one with broken pictures) for a screenshot of the card.
+    #[tokio::test]
+    #[ignore]
+    async fn live_images() {
+        let c = OlxClient::new(None, None).unwrap();
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+        let demo = std::env::var("OLX_DEMO_DB").ok().map(|p| crate::store::Store::open(std::path::Path::new(&p)).unwrap());
+        let mut demo_rows: Vec<(String, Vec<Listing>)> = vec![];
+        // each market is searched in its own language
+        for (d, word) in [("olx.kz", "велосипед"), ("olx.ua", "велосипед"), ("olx.uz", "iphone"), ("olx.pl", "rower"), ("olx.ro", "bicicletă")] {
+            let q = Query { domain: d.into(), query: word.into(), ..Default::default() };
+            let items = c.search(&q, 0, 40).await.unwrap_or_else(|e| panic!("{d}: {e}"));
+            let with_two: Vec<&Listing> = items.iter().filter(|l| crate::images::pick(&l.photos).len() == 2).collect();
+            assert!(!with_two.is_empty(), "{d}: no listing with two usable pictures among {}", items.len());
+            let l = with_two[0];
+            eprintln!("[{d}] «{}» · {} · {} {}", l.title.chars().take(60).collect::<String>(), l.city.clone().unwrap_or_default(), l.price.map(|p| p.to_string()).unwrap_or_default(), l.currency.clone().unwrap_or_default());
+            for (i, u) in crate::images::pick(&l.photos).iter().enumerate() {
+                let r = http.head(u).send().await.unwrap_or_else(|e| panic!("{d} IMG {}: {}", i + 1, e.without_url()));
+                let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let len: Option<u64> = r.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+                eprintln!("  IMG {}: {u}\n         → HTTP {} · {ct} · {} bytes", i + 1, r.status().as_u16(), len.map(|n| n.to_string()).unwrap_or("?".into()));
+                assert!(r.status().is_success(), "{d} IMG {} not reachable: {}", i + 1, r.status());
+                assert!(ct.starts_with("image/"), "{d} IMG {}: content-type {ct}", i + 1);
+                assert!(len.is_none_or(|n| n <= 5 * 1024 * 1024), "{d} IMG {}: larger than Telegram's 5 MB limit for URL photos", i + 1);
+            }
+            demo_rows.push((d.into(), vec![l.clone()]));
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        // a listing whose pictures do not exist must still be harmless
+        let broken = Listing { id: 999_000_001, title: "Тест: картинки недоступны".into(), url: "https://www.olx.kz/d/test".into(), price: Some(1000.0), currency: Some("KZT".into()), city: Some("Алматы".into()), created: Some("2999-01-01T00:00:00+05:00".into()),
+            photos: vec!["https://frankfurt.apollo.olxcdn.com/v1/files/does-not-exist-KZ/image;s=800x600".into(), "https://no-such-host.invalid/x.jpg".into()], ..Default::default() };
+        let r = http.head(&broken.photos[0]).send().await.unwrap();
+        eprintln!("[broken] a missing CDN file answers HTTP {} (the card shows «Изображение недоступно»)", r.status().as_u16());
+        assert!(!r.status().is_success());
+        if let Some(st) = demo {
+            for (d, items) in demo_rows.into_iter().chain([("olx.kz".to_string(), vec![broken])]) {
+                let sid = st.add_search(&crate::store::Search { name: format!("demo {d}"), domain: d, query: "iphone".into(), sort: "newest".into(), interval_s: 300, ..Default::default() }).unwrap();
+                st.seed(sid, &items).unwrap();
+            }
+            eprintln!("demo database written");
         }
     }
 }

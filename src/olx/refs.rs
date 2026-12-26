@@ -64,7 +64,7 @@ pub fn parse_cities(body: &str) -> Result<Vec<City>> {
 /// Items of one facet field from a `/offers/metadata/search/` response.
 pub fn parse_facet(body: &str, field: &str) -> Result<Vec<FacetItem>> {
     let v: serde_json::Value = serde_json::from_str(body)?;
-    let Some(items) = v["data"]["facets"].get(field) else { bail!("в ответе OLX нет данных «{field}»") };
+    let Some(items) = v["data"]["facets"].get(field) else { bail!("{}", crate::i18n::trf("в ответе OLX нет данных «{0}»", &[&field])) };
     Ok(serde_json::from_value(items.clone())?)
 }
 
@@ -108,11 +108,11 @@ pub fn build_tree(items: &[FacetItem]) -> Vec<Category> {
 impl OlxClient {
     pub async fn search_cities(&self, domain: &str, name: &str) -> Result<Vec<City>> {
         let url = self.endpoint(domain, |p| &p.api_cities)?;
-        let resp = self.http.get(&url).query(&[("query", name)]).send().await.map_err(|e| anyhow::anyhow!("поиск города: {}", crate::errors::net_message(e)))?;
+        let resp = self.http.get(&url).query(&[("query", name)]).send().await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("поиск города: {0}", &[&crate::errors::net_message(e)])))?;
         if !resp.status().is_success() {
-            bail!("{}", crate::errors::http_message("Поиск города", resp.status(), ""));
+            bail!("{}", crate::errors::http_message(&crate::i18n::tr("Поиск города"), resp.status(), ""));
         }
-        let body = resp.text().await.map_err(|e| anyhow::anyhow!("поиск города: {}", crate::errors::net_message(e)))?;
+        let body = resp.text().await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("поиск города: {0}", &[&crate::errors::net_message(e)])))?;
         parse_cities(&body)
     }
 
@@ -130,13 +130,25 @@ impl OlxClient {
         if let Some(c) = category {
             q.push(("category_id".into(), c.to_string()));
         }
-        let resp = self.http.get(&url).query(&q).send().await.map_err(|e| anyhow::anyhow!("категории: {}", crate::errors::net_message(e)))?;
+        let resp = self.http.get(&url).query(&q).send().await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("категории: {0}", &[&crate::errors::net_message(e)])))?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| anyhow::anyhow!("категории: {}", crate::errors::net_message(e)))?;
+        let body = resp.text().await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("категории: {0}", &[&crate::errors::net_message(e)])))?;
         if !status.is_success() {
-            bail!("{}", crate::errors::http_message("Категории OLX", status, &body));
+            bail!("{}", crate::errors::http_message(&crate::i18n::tr("Категории OLX"), status, &body));
         }
         parse_facet(&body, field)
+    }
+
+    /// The marketplace's catalogue of filters (public, one request, ~1 MB).
+    pub async fn fetch_filter_catalog(&self, domain: &str) -> Result<Vec<super::attrs::FilterDef>> {
+        let url = self.endpoint_with(domain, |p, base| p.filters_endpoint(base))?;
+        let resp = self.http.get(&url).send().await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("категории: {0}", &[&crate::errors::net_message(e)])))?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("категории: {0}", &[&crate::errors::net_message(e)])))?;
+        if !status.is_success() {
+            bail!("{}", crate::errors::http_message(&crate::i18n::tr("Справочник фильтров OLX"), status, &body));
+        }
+        super::attrs::parse_catalog(&body)
     }
 
     /// Top-level categories only (one request).
@@ -149,7 +161,7 @@ impl OlxClient {
     pub async fn fetch_categories(&self, domain: &str) -> Result<Vec<Category>> {
         let roots = self.facet(domain, None, "category_id_1", FACET_LIMIT).await?;
         if roots.is_empty() {
-            bail!("{domain}: категории не получены");
+            bail!("{}", crate::i18n::trf("{0}: категории не получены", &[&domain]));
         }
         tokio::time::sleep(self.ref_delay).await;
         let level2 = self.facet(domain, None, "category_id_2", LEVEL2_LIMIT).await?;

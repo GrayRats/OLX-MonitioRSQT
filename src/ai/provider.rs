@@ -1,10 +1,21 @@
 //! Model back-ends. `AiProvider` returns the model's raw text; validation happens in `scoring`.
-use super::{mcp::McpProvider, scoring, AiSettings, AnalysisRequest};
+//! Every failure is classified by [`crate::diag`] (HTTP status, server wording, network kind) so the
+//! Diagnostics tab can explain it; the returned error carries the same title and cause.
+use super::{mcp::McpProvider, scoring, AiSettings, AnalysisRequest, Kind};
+use crate::diag::{self, Category, Failure};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// A model answer with the token counts the server reported (when it did).
+#[derive(Debug, Clone, Default)]
+pub struct Completion {
+    pub text: String,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+}
 
 #[async_trait]
 pub trait AiProvider: Send + Sync {
@@ -12,11 +23,15 @@ pub trait AiProvider: Send + Sync {
     fn model(&self) -> String;
     /// Raw answer text for one listing.
     async fn analyze(&self, req: &AnalysisRequest) -> Result<String>;
+    /// Like [`analyze`](Self::analyze) plus token usage. Providers that know the usage override it.
+    async fn complete(&self, req: &AnalysisRequest) -> Result<Completion> {
+        Ok(Completion { text: self.analyze(req).await?, ..Default::default() })
+    }
 }
 
 pub fn build(s: &AiSettings) -> Result<Arc<dyn AiProvider>> {
     if !s.is_ready() {
-        bail!("AI-провайдер не настроен");
+        bail!("{}", crate::i18n::tr("AI-провайдер не настроен"));
     }
     Ok(match s.provider.as_str() {
         "mcp" => Arc::new(McpProvider::new(s)?),
@@ -25,13 +40,38 @@ pub fn build(s: &AiSettings) -> Result<Arc<dyn AiProvider>> {
     })
 }
 
-fn http(timeout_s: u64) -> Result<reqwest::Client> {
+pub(crate) fn http(timeout_s: u64) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().timeout(Duration::from_secs(timeout_s)).build()?)
 }
 
-fn net(e: reqwest::Error) -> anyhow::Error {
-    // the URL may carry credentials or internal hosts: never put it into logs or the GUI
-    anyhow!("{}", crate::errors::net_message(e))
+fn message_of(ev: &diag::Event, status: Option<u16>) -> anyhow::Error {
+    match status {
+        Some(s) => anyhow!("{} (HTTP {s}): {}", ev.title, ev.cause),
+        None => anyhow!("{}: {}", ev.title, ev.cause),
+    }
+}
+
+/// Record and describe a non-success HTTP answer.
+pub(crate) fn http_fail(service: &str, stage: &str, endpoint: &str, status: u16, body: &str) -> anyhow::Error {
+    let ev = diag::report(Failure::http(Category::Api, service, stage, endpoint, status, body));
+    message_of(&ev, Some(status))
+}
+
+/// Record and describe a failure before any answer. The URL stays out of the message: it may carry credentials.
+pub(crate) fn net_fail(service: &str, stage: &str, endpoint: &str, e: reqwest::Error) -> anyhow::Error {
+    let kind = diag::net_kind(&e);
+    let ev = diag::report(Failure::net(Category::Api, service, stage, endpoint, kind, &crate::errors::net_message(e)));
+    message_of(&ev, None)
+}
+
+/// Record and describe a failure whose kind is known from the context.
+pub(crate) fn kind_fail(service: &str, stage: &str, endpoint: &str, kind: &'static str, body: &str, message: &str) -> anyhow::Error {
+    let ev = diag::report(Failure::kind(Category::Api, service, stage, endpoint, kind, message).with_body(body));
+    message_of(&ev, None)
+}
+
+fn usage(v: &Value, prompt: &str, completion: &str) -> (Option<i64>, Option<i64>) {
+    (v[prompt].as_i64(), v[completion].as_i64())
 }
 
 /// `POST {endpoint}/chat/completions` (OpenAI, LM Studio, llama.cpp server, vLLM, OpenRouter…).
@@ -42,38 +82,57 @@ pub struct OpenAiCompatible {
     key: Option<String>,
     max_tokens: u32,
     no_think: bool,
+    temperature: f64,
+    top_p: Option<f64>,
+    structured: bool,
 }
 
 impl OpenAiCompatible {
     pub fn new(s: &AiSettings) -> Result<Self> {
-        let key = (!s.api_key_env.trim().is_empty()).then(|| std::env::var(s.api_key_env.trim()).ok()).flatten().filter(|k| !k.is_empty());
-        Ok(Self { http: http(s.timeout_s)?, base: s.endpoint.clone(), model: s.model.clone(), key, max_tokens: s.max_tokens, no_think: s.disable_thinking })
+        Ok(Self {
+            http: http(s.timeout_s)?,
+            base: s.endpoint.clone(),
+            model: s.model.clone(),
+            key: s.api_key(),
+            max_tokens: s.max_tokens,
+            no_think: s.disable_thinking,
+            temperature: s.temperature,
+            top_p: s.top_p,
+            structured: s.structured_output,
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("{}/chat/completions", self.base)
     }
 
     /// `structured`: send the JSON schema; `extras`: send the non-standard `chat_template_kwargs`.
     async fn call(&self, req: &AnalysisRequest, structured: bool, extras: bool) -> Result<(reqwest::StatusCode, String)> {
         let mut body = json!({
             "model": self.model,
-            "temperature": 0,
+            "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "messages": [
                 {"role": "system", "content": req.system},
                 {"role": "user", "content": req.user},
             ],
         });
+        if let Some(p) = self.top_p {
+            body["top_p"] = json!(p);
+        }
         if extras && self.no_think {
             body["chat_template_kwargs"] = json!({"enable_thinking": false});
         }
-        if structured {
+        if structured && self.structured && req.kind == Kind::Score {
             body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "listing_assessment", "strict": true, "schema": scoring::response_schema()}});
         }
-        let mut r = self.http.post(format!("{}/chat/completions", self.base)).json(&body);
+        let mut r = self.http.post(self.url()).json(&body);
         if let Some(k) = &self.key {
             r = r.bearer_auth(k);
         }
-        let resp = r.send().await.map_err(net)?;
+        let resp = r.send().await.map_err(|e| net_fail("OpenAI-compatible", "request", &self.url(), e))?;
         let status = resp.status();
-        Ok((status, resp.text().await.map_err(net)?))
+        Ok((status, resp.text().await.map_err(|e| net_fail("OpenAI-compatible", "request", &self.url(), e))?))
     }
 }
 
@@ -83,6 +142,9 @@ impl AiProvider for OpenAiCompatible {
         self.model.clone()
     }
     async fn analyze(&self, req: &AnalysisRequest) -> Result<String> {
+        Ok(self.complete(req).await?.text)
+    }
+    async fn complete(&self, req: &AnalysisRequest) -> Result<Completion> {
         let rejected = |s: reqwest::StatusCode| s == reqwest::StatusCode::BAD_REQUEST || s == reqwest::StatusCode::UNPROCESSABLE_ENTITY;
         let (mut status, mut body) = self.call(req, true, true).await?;
         if rejected(status) {
@@ -94,17 +156,16 @@ impl AiProvider for OpenAiCompatible {
             (status, body) = self.call(req, false, false).await?;
         }
         if !status.is_success() {
-            bail!("{}", crate::errors::http_message("AI-провайдер", status, &body));
+            return Err(http_fail("OpenAI-compatible", "request", &self.url(), status.as_u16(), &body));
         }
-        let v: Value = serde_json::from_str(&body).map_err(|e| anyhow!("ответ провайдера — не JSON: {e}"))?;
+        let v: Value = serde_json::from_str(&body).map_err(|e| kind_fail("OpenAI-compatible", "parse", &self.url(), "api_bad_json", &body, &e.to_string()))?;
         let choice = &v["choices"][0];
+        let (prompt_tokens, completion_tokens) = usage(&v["usage"], "prompt_tokens", "completion_tokens");
         match choice["message"]["content"].as_str().filter(|c| !c.trim().is_empty()) {
-            Some(c) => Ok(c.to_string()),
-            None if choice["finish_reason"] == "length" => bail!(
-                "модель исчерпала лимит токенов ({}) на размышления и не успела ответить: включите «Отключить размышления» или увеличьте лимит токенов",
-                self.max_tokens
-            ),
-            None => bail!("в ответе провайдера нет текста"),
+            Some(c) => Ok(Completion { text: c.to_string(), prompt_tokens, completion_tokens }),
+            None if choice["finish_reason"] == "length" => Err(kind_fail("OpenAI-compatible", "parse", &self.url(), "api_truncated", &body, &crate::i18n::trf("лимит токенов: {0}", &[&self.max_tokens]))),
+            None if choice["finish_reason"] == "content_filter" => Err(kind_fail("OpenAI-compatible", "parse", &self.url(), "api_filtered", &body, "")),
+            None => Err(kind_fail("OpenAI-compatible", "parse", &self.url(), "api_empty", &body, "")),
         }
     }
 }
@@ -116,11 +177,28 @@ pub struct Ollama {
     model: String,
     max_tokens: u32,
     no_think: bool,
+    temperature: f64,
+    top_p: Option<f64>,
+    num_ctx: u32,
+    structured: bool,
 }
 
 impl Ollama {
     pub fn new(s: &AiSettings) -> Result<Self> {
-        Ok(Self { http: http(s.timeout_s)?, base: s.endpoint.clone(), model: s.model.clone(), max_tokens: s.max_tokens, no_think: s.disable_thinking })
+        Ok(Self {
+            http: http(s.timeout_s)?,
+            base: s.endpoint.clone(),
+            model: s.model.clone(),
+            max_tokens: s.max_tokens,
+            no_think: s.disable_thinking,
+            temperature: s.temperature,
+            top_p: s.top_p,
+            num_ctx: s.context_window,
+            structured: s.structured_output,
+        })
+    }
+    fn url(&self) -> String {
+        format!("{}/api/generate", self.base)
     }
 }
 
@@ -130,21 +208,37 @@ impl AiProvider for Ollama {
         self.model.clone()
     }
     async fn analyze(&self, req: &AnalysisRequest) -> Result<String> {
-        let mut body = json!({
-            "model": self.model, "stream": false, "format": scoring::response_schema(),
-            "system": req.system, "prompt": req.user, "options": {"temperature": 0, "num_predict": self.max_tokens},
-        });
+        Ok(self.complete(req).await?.text)
+    }
+    async fn complete(&self, req: &AnalysisRequest) -> Result<Completion> {
+        let mut options = json!({"temperature": self.temperature, "num_predict": self.max_tokens});
+        if let Some(p) = self.top_p {
+            options["top_p"] = json!(p);
+        }
+        if self.num_ctx > 0 {
+            options["num_ctx"] = json!(self.num_ctx);
+        }
+        let mut body = json!({"model": self.model, "stream": false, "system": req.system, "prompt": req.user, "options": options});
+        if req.kind == Kind::Score && self.structured {
+            body["format"] = scoring::response_schema();
+        }
         if self.no_think {
             body["think"] = json!(false);
         }
-        let resp = self.http.post(format!("{}/api/generate", self.base)).json(&body).send().await.map_err(net)?;
+        let resp = self.http.post(self.url()).json(&body).send().await.map_err(|e| net_fail("Ollama", "request", &self.url(), e))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(net)?;
+        let text = resp.text().await.map_err(|e| net_fail("Ollama", "request", &self.url(), e))?;
         if !status.is_success() {
-            bail!("{}", crate::errors::http_message("Ollama", status, &text));
+            return Err(http_fail("Ollama", "request", &self.url(), status.as_u16(), &text));
         }
-        let v: Value = serde_json::from_str(&text).map_err(|e| anyhow!("ответ Ollama — не JSON: {e}"))?;
-        v["response"].as_str().map(str::to_string).ok_or_else(|| anyhow!("в ответе Ollama нет поля response"))
+        let v: Value = serde_json::from_str(&text).map_err(|e| kind_fail("Ollama", "parse", &self.url(), "api_bad_json", &text, &e.to_string()))?;
+        let (prompt_tokens, completion_tokens) = usage(&v, "prompt_eval_count", "eval_count");
+        match v["response"].as_str() {
+            Some(r) if !r.trim().is_empty() => Ok(Completion { text: r.to_string(), prompt_tokens, completion_tokens }),
+            Some(_) if v["done_reason"] == "length" => Err(kind_fail("Ollama", "parse", &self.url(), "api_truncated", &text, "")),
+            Some(_) => Err(kind_fail("Ollama", "parse", &self.url(), "api_empty", &text, "")),
+            None => Err(kind_fail("Ollama", "parse", &self.url(), "api_bad_format", &text, "")),
+        }
     }
 }
 
@@ -173,7 +267,7 @@ mod tests {
         assert_eq!(p.analyze(&req()).await.unwrap(), "{\"score\": 80}");
         let sent: Value = serde_json::from_slice(&srv.received_requests().await.unwrap()[0].body).unwrap();
         assert_eq!(sent["response_format"]["type"], "json_schema");
-        assert_eq!((sent["temperature"].clone(), sent["max_tokens"].clone()), (json!(0), json!(2048)));
+        assert_eq!((sent["temperature"].as_f64(), sent["max_tokens"].clone()), (Some(0.0), json!(2048)));
         assert!(sent.get("chat_template_kwargs").is_none(), "thinking switch is opt-in");
         assert!(sent["messages"][1]["content"].as_str().unwrap().contains("\"title\": \"t\""));
     }
