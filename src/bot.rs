@@ -2,7 +2,8 @@
 use crate::core::{Core, SearchInput};
 use crate::listings::{fmt_price, ListingFilter, Row};
 use crate::notify;
-use crate::olx::{valid_domain, Query, Sort};
+use crate::olx::profile::SourceKind;
+use crate::olx::valid_domain;
 use crate::store::Target;
 use crate::telegram::{escape_html, Incoming};
 use serde_json::Value;
@@ -11,9 +12,9 @@ use serde_json::Value;
 fn help() -> String {
     let t = crate::i18n::tr;
     format!(
-        "<b>OLX Radar</b>\n/add [{}] {} | {} | {} — {}\n  {}: <code>/add pl iphone 12 | 100-500 | Warszawa,30</code>\n/list — {}\n/search [{}] {} — {}\n/pause ID · /resume ID · /del ID\n/favorites — {} · /fav <code>pl:123</code> — {}\n/top [N] — {}\n/ai <code>pl:123</code> — {}\n/price <code>pl:123</code> — {}\n/export [csv|xlsx] [all|rated|ai] — {}\n/id — {}\n<i>{}</i>",
-        t("домен"), t("запрос"), t("мин-макс"), t("город,км"), t("добавить отслеживание"), t("пример"), t("ваши поиски"),
-        t("домен"), t("запрос"), t("разовый поиск"), t("избранное"), t("добавить/убрать"), t("лучшие по AI-оценке"),
+        "<b>OLX Radar</b>\n/add [{}] {} | {} | {} | {} — {}\n  {}: <code>/add pl iphone 12 | 100-500 | Warszawa,30</code>\n/list — {}\n/search [{}] {} | {} | {} | {} — {}\n/pause ID · /resume ID · /del ID\n/favorites — {} · /fav <code>pl:123</code> — {}\n/top [N] — {}\n/ai <code>pl:123</code> — {}\n/price <code>pl:123</code> — {}\n/export [csv|xlsx] [all|rated|ai] — {}\n/id — {}\n<i>{}</i>",
+        t("домен"), t("запрос"), t("мин-макс"), t("город,км"), t("категория"), t("добавить отслеживание"), t("пример"), t("ваши поиски"),
+        t("домен"), t("запрос"), t("мин-макс"), t("город,км"), t("категория"), t("разовый поиск"), t("избранное"), t("добавить/убрать"), t("лучшие по AI-оценке"),
         t("AI-анализ объявления"), t("история цены"), t("файл с объявлениями"), t("ID этого чата"),
         t("ID объявления указан внизу каждого уведомления.")
     )
@@ -38,9 +39,13 @@ pub struct AddSpec {
     pub max: Option<f64>,
     pub city: String,
     pub distance: Option<i64>,
+    pub category: String,
 }
 
-/// `[domain] query | min-max | city,km` — every part after the query is optional.
+/// The only marketplace where a category can stand in for the query.
+const CLASSIFIEDS: &str = "obyavleniya.kaspi.kz";
+
+/// `[domain] query | min-max | city,km | category` — every part after the query is optional.
 pub fn parse_add(args: &str) -> Result<AddSpec, String> {
     let mut parts = args.split('|').map(str::trim);
     let first = parts.next().unwrap_or("");
@@ -52,11 +57,10 @@ pub fn parse_add(args: &str) -> Result<AddSpec, String> {
     }
     let (domain, query) = match first.split_once(' ') {
         Some((d, rest)) if valid_domain(&norm_domain(d)) => (norm_domain(d), rest.trim()),
+        // the domain alone: the category says what to look for
+        None if norm_domain(first) == CLASSIFIEDS => (CLASSIFIEDS.to_string(), ""),
         _ => ("olx.pl".to_string(), first),
     };
-    if query.is_empty() {
-        return Err(crate::i18n::trf("Укажите запрос: /add pl iphone 12 | 100-500 | Warszawa,30", &[]));
-    }
     let (mut min, mut max, mut city, mut distance) = (None, None, String::new(), None);
     if let Some(range) = parts.next().filter(|r| !r.is_empty()) {
         let (a, b) = range.split_once('-').unwrap_or((range, ""));
@@ -67,6 +71,11 @@ pub fn parse_add(args: &str) -> Result<AddSpec, String> {
         min = num(a)?;
         max = num(b)?;
     }
+    if let (Some(a), Some(b)) = (min, max)
+        && a > b
+    {
+        return Err(crate::i18n::tr("Цена «от» больше цены «до»"));
+    }
     if let Some(c) = parts.next().filter(|c| !c.is_empty()) {
         match c.rsplit_once(',') {
             Some((name, km)) if km.trim().parse::<i64>().is_ok() => {
@@ -76,12 +85,32 @@ pub fn parse_add(args: &str) -> Result<AddSpec, String> {
             _ => city = c.into(),
         }
     }
-    Ok(AddSpec { domain, query: query.into(), min, max, city, distance })
+    let category = parts.next().unwrap_or("").to_string();
+    if parts.any(|p| !p.is_empty()) {
+        return Err(crate::i18n::tr("Слишком много частей: запрос | мин-макс | город,км | категория"));
+    }
+    if query.is_empty() && !(domain == CLASSIFIEDS && !category.is_empty()) {
+        return Err(crate::i18n::trf("Укажите запрос: /add pl iphone 12 | 100-500 | Warszawa,30", &[]));
+    }
+    Ok(AddSpec { domain, query: query.into(), min, max, city, distance, category })
+}
+
+/// What `/add` and `/search` ask for; parts the marketplace cannot apply are refused, not ignored.
+async fn search_input(core: &Core, a: AddSpec) -> anyhow::Result<SearchInput> {
+    if a.distance.is_some() && core.olx.kind_of(&a.domain) != SourceKind::Olx {
+        anyhow::bail!("{}", crate::i18n::trf("{0}: поиск по радиусу не поддерживается, укажите только город", &[&a.domain]));
+    }
+    let mut filters = crate::filters::Filters::default();
+    if !a.category.is_empty() {
+        filters.categories.push(core.find_category(&a.domain, &a.category).await?);
+    }
+    Ok(SearchInput { domain: a.domain, query: a.query, min_price: a.min, max_price: a.max, city: a.city, distance: a.distance, filters, notify_drops: true, ..Default::default() })
 }
 
 fn norm_domain(d: &str) -> String {
     let d = d.to_lowercase();
     if d == "kaspi" { return "kaspi.kz".to_string(); }
+    if d == "obyavleniya" { return CLASSIFIEDS.to_string(); }
     if d.contains('.') { d } else { format!("olx.{d}") }
 }
 
@@ -135,12 +164,16 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
         "/add" => match parse_add(args) {
             Err(e) => escape_html(&e),
             Ok(a) => {
-                let input = SearchInput {
-                    domain: a.domain.clone(), query: a.query.clone(), min_price: a.min, max_price: a.max,
-                    city: a.city, distance: a.distance, target_id: Some(target.id), notify_drops: true, ..Default::default()
-                };
-                match core.save_search(input).await {
-                    Ok(id) => crate::i18n::trf("✅ Поиск #{0} добавлен: <b>{1}</b> ({2}). Первый прогон молча запомнит текущие объявления.", &[&id, &escape_html(&a.query), &a.domain]),
+                let domain = a.domain.clone();
+                let saved = async {
+                    let input = SearchInput { target_id: Some(target.id), ..search_input(core, a).await? };
+                    let id = core.save_search(input).await?;
+                    let name = core.store.search(id)?.map(|s| if s.query.is_empty() { s.name } else { s.query }).unwrap_or_default();
+                    anyhow::Ok((id, name))
+                }
+                .await;
+                match saved {
+                    Ok((id, name)) => crate::i18n::trf("✅ Поиск #{0} добавлен: <b>{1}</b> ({2}). Первый прогон молча запомнит текущие объявления.", &[&id, &escape_html(&name), &domain]),
                     Err(e) => format!("❌ {}", escape_html(&e.to_string())),
                 }
             }
@@ -172,8 +205,12 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
         "/search" => match parse_add(args) {
             Err(e) => escape_html(&e),
             Ok(a) => {
-                let q = Query { domain: a.domain, query: a.query, min_price: a.min, max_price: a.max, sort: Sort::Newest, ..Default::default() };
-                match core.olx.search(&q, 0, 5).await {
+                let found = async {
+                    let input = search_input(core, a).await?;
+                    core.preview(input, 5).await
+                }
+                .await;
+                match found {
                     Ok(v) if v.is_empty() => crate::i18n::tr("Ничего не найдено"),
                     Ok(v) => v.iter().map(|l| format!("<a href=\"{}\">{}</a> — {}", escape_html(&l.url).replace('"', "&quot;"), escape_html(&l.title),
                         l.price.map(|p| format!("{p} {}", l.currency.clone().unwrap_or_default())).unwrap_or("—".into()))).collect::<Vec<_>>().join("\n"),
@@ -381,7 +418,7 @@ mod tests {
     #[test]
     fn parses_full_and_minimal() {
         let a = parse_add("pl iphone 12 | 100-500 | Warszawa,30").unwrap();
-        assert_eq!(a, AddSpec { domain: "olx.pl".into(), query: "iphone 12".into(), min: Some(100.0), max: Some(500.0), city: "Warszawa".into(), distance: Some(30) });
+        assert_eq!(a, AddSpec { domain: "olx.pl".into(), query: "iphone 12".into(), min: Some(100.0), max: Some(500.0), city: "Warszawa".into(), distance: Some(30), category: String::new() });
         let b = parse_add("iphone").unwrap();
         assert_eq!((b.domain.as_str(), b.query.as_str(), b.min), ("olx.pl", "iphone", None));
         let c = parse_add("ua велосипед | -2000").unwrap();
@@ -549,4 +586,49 @@ mod tests {
         assert!(text_of(&handle(&core, 1, &say(42, "/id")).await).contains("42"));
         assert!(handle(&core, 1, &say(42, "just chatting")).await.is_empty());
     }
+
+    #[test]
+    fn category_is_the_fourth_part_and_may_replace_the_query_on_classifieds() {
+        let a = parse_add("obyavleniya | | Алматы | Ноутбуки").unwrap();
+        assert_eq!((a.domain.as_str(), a.query.as_str(), a.city.as_str(), a.category.as_str()), (CLASSIFIEDS, "", "Алматы", "Ноутбуки"));
+        assert_eq!(parse_add("obyavleniya телефон").unwrap().domain, CLASSIFIEDS);
+        assert_eq!(parse_add("pl iphone ||| Телефоны").unwrap().category, "Телефоны");
+        assert!(parse_add("obyavleniya").is_err() && parse_add("pl iphone | 9-1").is_err() && parse_add("pl a ||| b | c").is_err());
+    }
+
+    #[tokio::test]
+    async fn add_and_search_honour_city_and_category() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let srv = MockServer::start().await;
+        Mock::given(path("/robots.txt")).respond_with(ResponseTemplate::new(200).set_body_string("")).mount(&srv).await;
+        let page = r#"<script>window.__NUXT__=(function(){return {pinia:{search:{region:{key:"kz/alm/almaty"},listing:{adverts:[{id:1,title:"Ноутбук Acer",price:"5 ₸"}]},category:{breadcrumbs:["elektronika","noutbuki"]}}}}}());</script>"#;
+        Mock::given(path("/almaty/elektronika/noutbuki/")).respond_with(ResponseTemplate::new(200).set_body_string(page)).expect(1).mount(&srv).await;
+        let st = Store::memory().unwrap();
+        st.upsert_bot(1, "b", None, "1:T").unwrap();
+        st.add_target(1, 42, "mine", true).unwrap();
+        let c = |id, name: &str, path: &str, depth| crate::olx::Category { id, parent_id: None, name: name.into(), path: path.into(), depth };
+        st.replace_categories(CLASSIFIEDS, &[c(268, "Ноутбуки", "/elektronika/noutbuki", 2), c(269, "Сумки для ноутбуков", "/elektronika/sumki", 3), c(270, "Сумки", "/moda/sumki", 2)]).unwrap();
+        let core = Core::new(st, OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
+
+        let t = text_of(&handle(&core, 1, &say(42, "/search obyavleniya || Алматы | ноутбуки")).await);
+        assert!(t.contains("Ноутбук Acer"), "{t}");
+        let t = text_of(&handle(&core, 1, &say(42, "/add obyavleniya || Алматы | ноутбуки")).await);
+        assert!(t.contains("добавлен: <b>Ноутбуки</b>"), "{t}");
+        let s = core.store.searches().unwrap().remove(0);
+        assert_eq!((s.filters.categories[0].id, s.city_name.as_deref(), s.target_id.is_some()), (268, Some("Алматы"), true));
+
+        assert_eq!(core.find_category(CLASSIFIEDS, "СУМКИ").await.unwrap().id, 270, "an exact name wins over a part of one");
+        assert_eq!(core.find_category(CLASSIFIEDS, "для ноутбук").await.unwrap().id, 269);
+        for (cmd, expect) in [
+            ("/add obyavleniya || Алматы | сумк", "несколько категорий"),
+            ("/add obyavleniya || Алматы | трактор", "не найдена"),
+            ("/add obyavleniya ноутбук || Алматы,30", "радиусу"),
+            ("/search kaspi ноутбук || Алматы,30", "радиусу"),
+        ] {
+            let t = text_of(&handle(&core, 1, &say(42, cmd)).await);
+            assert!(t.contains(expect), "{cmd}: {t}");
+        }
+        assert_eq!(core.store.searches().unwrap().len(), 1);
+    }
+
 }

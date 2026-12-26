@@ -561,6 +561,11 @@ impl Backend {
         self.sync_op("search", r);
     }
     #[qslot]
+    fn load_more(&self, id: String) {
+        let c = self.core.clone();
+        self.spawn_op("load_more", async move { c.load_more(id.parse()?).await });
+    }
+    #[qslot]
     fn run_search(&self, id: String) {
         let c = self.core.clone();
         self.spawn_op("run", async move {
