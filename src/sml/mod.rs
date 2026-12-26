@@ -82,7 +82,7 @@ fn latin_twin(c: char) -> char {
 
 fn tokens(text: &str) -> Vec<String> {
     text.to_lowercase()
-        .replace('ё', "е")
+        .replace('ё', "\u{435}")
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| {
