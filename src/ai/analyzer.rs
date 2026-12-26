@@ -219,7 +219,7 @@ mod tests {
     }
     impl Mock {
         fn new(answer: &str) -> Arc<Self> {
-            Arc::new(Self { calls: 0.into(), running: 0.into(), peak: 0.into(), fail_title: None, answer: Mutex::new(answer.into()), delay: Duration::ZERO })
+            Arc::new(Self { calls: 0.into(), running: 0.into(), peak: 0.into(), asked: Mutex::default(), fail_title: None, answer: Mutex::new(answer.into()), delay: Duration::ZERO })
         }
     }
     #[async_trait]
@@ -331,7 +331,7 @@ mod tests {
     async fn loop_respects_parallel_limit_retries_failures_and_never_double_analyses() {
         let st = store_with(&["a1", "a2", "a3", "a4", "boom5"]);
         AiSettings { enabled: true, provider: "openai".into(), endpoint: "http://x/v1".into(), model: "m".into(), max_parallel: 2, requests_per_minute: 600, ..Default::default() }.save(&st).unwrap();
-        let mock = Arc::new(Mock { calls: 0.into(), running: 0.into(), peak: 0.into(), fail_title: Some("boom5"), answer: Mutex::new(GOOD.into()), delay: Duration::from_millis(60) });
+        let mock = Arc::new(Mock { calls: 0.into(), running: 0.into(), peak: 0.into(), asked: Mutex::default(), fail_title: Some("boom5"), answer: Mutex::new(GOOD.into()), delay: Duration::from_millis(60) });
         let m2 = mock.clone();
         let changed = Arc::new(AtomicUsize::new(0));
         let c2 = changed.clone();
