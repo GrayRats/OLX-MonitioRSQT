@@ -30,6 +30,8 @@ pub struct Core {
     checking: std::sync::Mutex<std::collections::BTreeSet<i64>>,
     /// Filter catalogues already read this run (the database copy is refreshed weekly).
     catalogs: std::sync::Mutex<HashMap<String, Arc<Vec<crate::olx::attrs::FilterDef>>>>,
+    /// `domain:category` whose sub-categories were already requested this run (a leaf has none: do not ask again).
+    expanded: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Where the database and profiles live (set once by the binary; shown in «О программе»).
@@ -85,7 +87,7 @@ impl Core {
                 let _ = tx.send(());
             }),
         );
-        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(Default::default()), catalogs: std::sync::Mutex::new(HashMap::new()) })
+        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(Default::default()), catalogs: std::sync::Mutex::new(HashMap::new()), expanded: std::sync::Mutex::new(Default::default()) })
     }
 
     pub fn refresh_secrets(&self) {
@@ -154,8 +156,26 @@ impl Core {
         res
     }
 
+    /// Drop the condition filter from requests for categories that do not have one: the marketplace answers
+    /// HTTP 400 ("filter_enum_state not applicable") instead of ignoring it. Without a catalogue nothing is dropped.
+    async fn adapt_queries(&self, domain: &str, queries: &mut [crate::olx::Query]) {
+        if queries.iter().all(|q| q.states.is_empty()) {
+            return;
+        }
+        let Ok(defs) = self.filter_catalog(domain, false).await else { return };
+        for q in queries.iter_mut() {
+            if let Some(c) = q.category_id
+                && let Ok(scope) = self.scope_with_subtree(domain, &[c]).await
+                && !crate::olx::attrs::supports(&defs, crate::olx::attrs::STATE_KEY, &scope)
+            {
+                q.states.clear();
+            }
+        }
+    }
+
     async fn run_search_inner(&self, s: &Search) -> Result<usize> {
-        let queries = filters::build_queries(s)?;
+        let mut queries = filters::build_queries(s)?;
+        self.adapt_queries(&s.domain, &mut queries).await;
         let now = chrono::Utc::now();
         if s.seeded_at.is_none() {
             let mut pages = vec![];
@@ -566,7 +586,10 @@ impl Core {
             return Ok(c.clone());
         }
         let cached = self.store.filter_catalog_load(domain)?;
-        let fresh = cached.as_ref().is_some_and(|(at, _)| chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_days() < 7));
+        // a copy saved before the condition filter was kept in it is refreshed at once
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|(at, d)| d.iter().any(|x| x.key == crate::olx::attrs::STATE_KEY) && chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_days() < 7));
         let defs = if fresh && !refresh {
             cached.map(|c| c.1).unwrap_or_default()
         } else {
@@ -618,20 +641,39 @@ impl Core {
         Ok(())
     }
 
+    /// The categories and everything below them. Sub-categories that are not in the cached tree yet are requested
+    /// once per run (brand-like filters and the condition are defined on the leaves, so a parent needs its subtree).
+    async fn scope_with_subtree(&self, domain: &str, ids: &[i64]) -> Result<std::collections::HashSet<i64>> {
+        let scope = self.store.category_scope(domain, ids)?;
+        if scope.len() > ids.len() || !self.store.categories_loaded(domain)? {
+            return Ok(scope);
+        }
+        for id in ids {
+            let first_time = self.expanded.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{domain}:{id}"));
+            if first_time && self.store.category_known(domain, *id)? {
+                let _ = self.expand_category(domain, *id).await;
+            }
+        }
+        self.store.category_scope(domain, ids)
+    }
+
+    /// What the search dialog offers for the chosen categories: attribute definitions and whether the condition
+    /// (new / used) applies to them at all.
+    pub async fn search_options(&self, domain: &str, category_ids: &[i64], refresh: bool) -> Result<serde_json::Value> {
+        let attrs = self.attributes_for(domain, category_ids, refresh).await?;
+        let defs = self.filter_catalog(domain, false).await?;
+        let scope = self.scope_with_subtree(domain, category_ids).await?;
+        // a parent category shows the condition when any of its sub-categories has it
+        let state = category_ids.is_empty() || crate::olx::attrs::supports(&defs, crate::olx::attrs::STATE_KEY, &scope);
+        Ok(json!({"attrs": attrs, "state": state}))
+    }
+
     /// Attribute definitions for the chosen categories (what the search dialog offers), best first.
     /// If a category has no known sub-categories yet its subtree is loaded once, because brand-like filters
     /// are defined on the leaves.
     pub async fn attributes_for(&self, domain: &str, category_ids: &[i64], refresh: bool) -> Result<Vec<crate::olx::attrs::FilterDef>> {
         let defs = self.filter_catalog(domain, refresh).await?;
-        let mut scope = self.store.category_scope(domain, category_ids)?;
-        if scope.len() == category_ids.len() && self.store.categories_loaded(domain)? {
-            for id in category_ids {
-                if self.store.category_known(domain, *id)? {
-                    let _ = self.expand_category(domain, *id).await;
-                }
-            }
-            scope = self.store.category_scope(domain, category_ids)?;
-        }
+        let scope = self.scope_with_subtree(domain, category_ids).await?;
         Ok(crate::olx::attrs::applicable(&defs, &scope).into_iter().cloned().collect())
     }
 
@@ -881,6 +923,28 @@ mod tests {
         assert!(e.contains("не подходит"), "{e}");
         let id2 = core.save_search(mk(vec![brand("  ", None)], vec![44])).await.unwrap();
         assert!(core.store.search(id2).unwrap().unwrap().filters.attrs.is_empty(), "empty choices are dropped");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_condition_filter_is_dropped_where_the_marketplace_has_no_such_filter() {
+        use wiremock::matchers::{method, path};
+        let srv = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/v1/offers/metadata/filters/")).respond_with(ResponseTemplate::new(200).set_body_string(kz_catalog_body())).mount(&srv).await;
+        let store = Store::memory().unwrap();
+        let mut tree = kz_tree();
+        let c = |id, parent_id, name: &str, depth| crate::olx::Category { id, parent_id, name: name.into(), path: name.into(), depth };
+        tree.extend([c(38, Some(37), "Компьютеры", 2), c(1, None, "Недвижимость", 1), c(2982, Some(1), "Продажа квартир", 2)]);
+        store.replace_categories("olx.kz", &tree).unwrap();
+        let core = Core::new(store, OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
+        let q = |cat: Option<i64>| crate::olx::Query { domain: "olx.kz".into(), category_id: cat, states: vec!["used".into()], ..Default::default() };
+        let mut qs = vec![q(Some(38)), q(Some(1)), q(Some(2982)), q(None)];
+        core.adapt_queries("olx.kz", &mut qs).await;
+        let kept: Vec<bool> = qs.iter().map(|q| !q.states.is_empty()).collect();
+        assert_eq!(kept, [true, false, false, true], "electronics keep the condition, real estate loses it (the site would answer HTTP 400), no category = unchanged");
+        // what the search dialog is told
+        assert_eq!(core.search_options("olx.kz", &[1], false).await.unwrap()["state"], false);
+        assert_eq!(core.search_options("olx.kz", &[38], false).await.unwrap()["state"], true);
+        assert_eq!(core.search_options("olx.kz", &[], false).await.unwrap()["state"], true);
     }
 
     // ---------------------------------------------------------------- Telegram delivery

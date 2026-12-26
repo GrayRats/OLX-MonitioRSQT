@@ -635,6 +635,7 @@ ApplicationWindow {
     property var catAll: []
     property bool catBusy: false
     property var attrDefs: []
+    property bool attrState: true      // does the chosen category have a condition (new / used)?
     property bool attrBusy: false
     property string attrError: ""
     Connections {
@@ -646,7 +647,9 @@ ApplicationWindow {
                 if (!ok) { root.statusOk = false; root.status = json }
             } else if (kind === "attributes") {
                 root.attrBusy = false
-                root.attrDefs = ok ? JSON.parse(json) : []
+                const o = ok ? JSON.parse(json) : { attrs: [], state: true }
+                root.attrDefs = o.attrs
+                root.attrState = o.state
                 root.attrError = ok ? "" : json
             } else if (kind === "categories") {
                 root.catBusy = false
@@ -1919,6 +1922,7 @@ ApplicationWindow {
         // definitions of one key (one per sub-category) merged into one row
         readonly property var attrGroups: {
             const by = {}, order = []
+            if (selCats.length !== 1) return []
             for (const d of root.attrDefs) {
                 if (!by[d.key]) { by[d.key] = { key: d.key, kind: d.kind, label: d.label, unit: d.unit, ui: d.ui, ranges: d.ranges, values: [], seen: {} }; order.push(d.key) }
                 for (const v of d.values) if (!by[d.key].seen[v.value]) { by[d.key].seen[v.value] = true; by[d.key].values.push(v) }
@@ -1927,9 +1931,9 @@ ApplicationWindow {
         }
         function reloadAttrs() {
             root.attrError = ""
-            if (selCats.length !== 1) { root.attrDefs = []; return }
+            if (selCats.length === 0) { root.attrDefs = []; root.attrState = true; return }
             root.attrBusy = true
-            Backend.load_attributes(domBox.currentText, JSON.stringify([selCats[0].id]), false)
+            Backend.load_attributes(domBox.currentText, JSON.stringify(selCats.map(c => c.id)), false)
         }
         function setAttr(key, values) { const m = Object.assign({}, attrVals); if (values.length) m[key] = values; else delete m[key]; attrVals = m }
         function setRange(map, key, text) { const m = Object.assign({}, map); if (text.trim() !== "") m[key] = text; else delete m[key]; return m }
@@ -1994,8 +1998,9 @@ ApplicationWindow {
         function save() {
             const tg = approvedTargets()
             const states = []
-            if (newBox.checked) states.push("new")
-            if (usedBox.checked) states.push("used")
+            // real estate, services and the like have no condition: the site would refuse the filter
+            if (root.attrState && newBox.checked) states.push("new")
+            if (root.attrState && usedBox.checked) states.push("used")
             Backend.save_search(JSON.stringify({
                 id: editId, name: nameF.text, domain: domBox.currentText, query: queryF.text,
                 min_price: num(minF.text), max_price: num(maxF.text),
@@ -2203,8 +2208,9 @@ ApplicationWindow {
                     IconButton { visible: searchDlg.attrGroups.length > 8; glyph: searchDlg.attrsAll ? "chevron-up" : "chevron-down"; text: searchDlg.attrsAll ? tx("Свернуть") : tx("Показать все") + " (" + searchDlg.attrGroups.length + ")"; onClicked: searchDlg.attrsAll = !searchDlg.attrsAll }
                 }
 
-                Label { text: tx("Состояние") }
+                Label { text: tx("Состояние"); visible: root.attrState }
                 RowLayout {
+                    visible: root.attrState
                     TCheck { id: newBox; text: tx("Новый") }
                     TCheck { id: usedBox; text: tx("Б.У.") }
                 }

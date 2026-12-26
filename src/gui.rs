@@ -279,7 +279,7 @@ impl Backend {
         let c = self.core.clone();
         self.spawn_refs("attributes", async move {
             let ids: Vec<i64> = serde_json::from_str(&categories_json)?;
-            Ok(serde_json::to_string(&c.attributes_for(&domain, &ids, refresh).await?)?)
+            Ok(c.search_options(&domain, &ids, refresh).await?.to_string())
         });
     }
 

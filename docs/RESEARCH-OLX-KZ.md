@@ -75,6 +75,12 @@
 Формат: enum — `filter_enum_<ключ>[i]=<value>`, диапазон — `filter_float_<ключ>:from|:to`, значения enum — **строки** из
 `values[].value` (`"2065"`, `"camry"`, `"vivo"`). Логические фильтры `filter_bool_*` [не проверено: формат значения].
 
+### 1.3a Фильтр состояния есть не везде [наблюдалось]
+`filter_enum_state` определён только для категорий с товарами (электроника, одежда…). Для «Недвижимости» (id 1) и «Продажи квартир» (2982)
+`GET /api/v1/offers/?category_id=1&filter_enum_state[0]=used` → **HTTP 400** `Dynamic filters not applicable for category 1: filter_enum_state`;
+без фильтра — 200. У категории «Недвижимость» подкатегорий 27 (`category_without_exclusions`), справочник даёт 37 характеристик
+(комнаты, площадь, этаж, этажность дома, год постройки, ремонт, меблирование, тип собственности, срок аренды…).
+
 ### 1.4 Характеристики объявления [наблюдалось]
 У каждого объявления `params[]` = `{key, name, type, value}`; ключи совпадают с суффиксом фильтра (`mobile_phone_manufacturer`,
 `model`, `motor_year`, `state`…). Значения: `select` → `{key,label}`, `checkboxes` → `{key:[…],label}`, `price` → `{value,currency,negotiable,…}`.

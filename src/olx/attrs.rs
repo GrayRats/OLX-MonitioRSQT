@@ -12,6 +12,11 @@ use std::collections::HashSet;
 
 /// Filters the program already handles with dedicated fields; they never appear as "attributes".
 const GENERIC_KEYS: &[&str] = &["filter_enum_price", "filter_float_price", "filter_enum_state", "owner_type", "sort_by"];
+/// Of those, the ones that are only valid in some categories (real estate and services have no condition) and are
+/// therefore kept in the parsed catalogue, so the program knows where to offer and send them.
+const CATEGORY_BOUND_GENERIC: &[&str] = &["filter_enum_state"];
+/// Key of the condition filter ("new" / "used").
+pub const STATE_KEY: &str = "filter_enum_state";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Choice {
@@ -56,7 +61,7 @@ pub fn parse_catalog(body: &str) -> anyhow::Result<Vec<FilterDef>> {
     let mut out = vec![];
     for (key, defs) in map {
         let kind = match key.as_str() {
-            k if GENERIC_KEYS.contains(&k) => continue,
+            k if GENERIC_KEYS.contains(&k) && !CATEGORY_BOUND_GENERIC.contains(&k) => continue,
             k if k.starts_with("filter_enum_") => "enum",
             k if k.starts_with("filter_float_") => "float",
             k if k.starts_with("filter_bool_") => "bool",
@@ -123,7 +128,20 @@ impl AttrFilter {
 /// When a key has several definitions the one that lists the most specific match first wins per key *and* category set.
 pub fn applicable<'a>(defs: &'a [FilterDef], scope: &HashSet<i64>) -> Vec<&'a FilterDef> {
     let mut seen: HashSet<(&str, &[i64])> = HashSet::new();
-    defs.iter().filter(|d| d.applies_to(scope)).filter(|d| seen.insert((d.key.as_str(), d.categories.as_slice()))).collect()
+    defs.iter().filter(|d| !GENERIC_KEYS.contains(&d.key.as_str())).filter(|d| d.applies_to(scope)).filter(|d| seen.insert((d.key.as_str(), d.categories.as_slice()))).collect()
+}
+
+/// Does the marketplace accept filter `key` in these categories? A catalogue that does not describe the key at all
+/// (an old cached copy, a market without it) is taken as "yes": the program never removes a filter on a guess.
+pub fn supports(defs: &[FilterDef], key: &str, scope: &HashSet<i64>) -> bool {
+    let mut known = false;
+    for d in defs.iter().filter(|d| d.key == key) {
+        known = true;
+        if d.applies_to(scope) {
+            return true;
+        }
+    }
+    !known
 }
 
 /// Check one choice against the catalogue for the categories it will be sent with.
@@ -379,7 +397,8 @@ mod tests {
     #[test]
     fn parses_the_real_catalogue_and_leaves_generic_filters_out() {
         let defs = catalog();
-        assert!(defs.iter().all(|d| !GENERIC_KEYS.contains(&d.key.as_str())), "price/state/owner/sort are handled elsewhere");
+        assert!(defs.iter().all(|d| !GENERIC_KEYS.contains(&d.key.as_str()) || d.key == STATE_KEY), "price/owner/sort are handled elsewhere");
+        assert!(applicable(&defs, &scope(&[38])).iter().all(|d| d.key != STATE_KEY), "the condition is not an 'attribute'");
         let phone = defs.iter().find(|d| d.key == "filter_enum_mobile_phone_manufacturer").unwrap();
         assert_eq!((phone.kind.as_str(), phone.ui.as_str(), phone.label.as_str(), phone.categories.clone()), ("enum", "select", "Марка телефона", vec![85]));
         assert_eq!(phone.short_key(), "mobile_phone_manufacturer");
@@ -402,6 +421,17 @@ mod tests {
         let for_honda: Vec<_> = applicable(&defs, &scope(&[1019])).into_iter().filter(|d| d.key == "filter_enum_model").collect();
         assert_eq!(for_honda.len(), 1);
         assert!(!for_honda[0].values.iter().any(|c| c.value == "camry"));
+    }
+
+    #[test]
+    fn the_condition_filter_exists_only_where_the_marketplace_has_it() {
+        let defs = catalog();
+        // 38 (computers) has a condition, 1 (real estate) and 2982 (apartments for sale) do not
+        assert!(supports(&defs, STATE_KEY, &scope(&[38])));
+        assert!(!supports(&defs, STATE_KEY, &scope(&[1])) && !supports(&defs, STATE_KEY, &scope(&[1, 2982])));
+        // an unknown key, or a catalogue without the key (old cache), never removes a filter
+        assert!(supports(&defs, "filter_enum_nothing", &scope(&[1])));
+        assert!(supports(&[], STATE_KEY, &scope(&[1])));
     }
 
     #[test]
