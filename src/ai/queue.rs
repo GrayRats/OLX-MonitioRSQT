@@ -324,6 +324,19 @@ mod tests {
     }
 
     #[test]
+    fn the_card_carries_earlier_analyses_and_the_address() {
+        let st = crate::listings::test_fixture();
+        st.c().execute("UPDATE listings SET address='Mokotów' WHERE listing_id=2", []).unwrap();
+        // the fixture already holds an analysis of this listing with score 92
+        st.ai_save("olx.pl", 2, &analysis(40), "h").unwrap();
+        let card = st.listing_details("olx.pl", 2).unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&crate::gui_table::card_json(&card, &Default::default())).unwrap();
+        assert_eq!(v["address"], "Mokotów");
+        assert_eq!((v["row"]["ai"]["score"].as_i64(), v["ai_history"].as_array().unwrap().len()), (Some(40), 1));
+        assert_eq!((v["ai_history"][0]["score"].as_i64(), v["ai_history"][0]["summary"].as_str()), (Some(92), Some("Кратко")));
+    }
+
+    #[test]
     fn retry_and_clear_failed() {
         let st = Store::memory().unwrap();
         st.ai_enqueue("olx.pl", 1, "new").unwrap();
