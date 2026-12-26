@@ -81,6 +81,7 @@ pub fn parse_add(args: &str) -> Result<AddSpec, String> {
 
 fn norm_domain(d: &str) -> String {
     let d = d.to_lowercase();
+    if d == "kaspi" { return "kaspi.kz".to_string(); }
     if d.contains('.') { d } else { format!("olx.{d}") }
 }
 
@@ -392,6 +393,9 @@ mod tests {
             assert!(e.contains("недоступна") && e.contains("olx.by"), "{line}: {e}");
         }
         assert_eq!(parse_add("bystro rower").unwrap().domain, "olx.pl", "an ordinary first word that merely starts with «by» is a query");
+        assert_eq!(parse_add("kaspi iphone 15 | 100000-400000 | Алматы").unwrap().domain, "kaspi.kz");
+        assert_eq!(parse_add("kaspi.kz iphone 15").unwrap().domain, "kaspi.kz");
+        assert_eq!(parse_add("kaspiano rower").unwrap().domain, "olx.pl");
     }
 
     // ------------------------------------------------------------ command behaviour (no network needed)

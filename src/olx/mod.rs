@@ -215,7 +215,7 @@ fn param_attrs(params: &[Param]) -> Vec<(String, String)> {
         .filter_map(|p| {
             let name = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty())?;
             let v = &p.value;
-            let text = v.get("label").and_then(|x| x.as_str()).map(str::to_string)
+            let text = v.get("label").and_then(|x| x.as_str()).filter(|t| !t.trim().is_empty()).map(str::to_string)
                 .or_else(|| v.get("value").and_then(|x| x.as_f64()).map(|n| n.to_string()))
                 .or_else(|| v.get("key").and_then(|x| x.as_str()).map(str::to_string))
                 .or_else(|| v.as_str().map(str::to_string))?;
@@ -350,7 +350,8 @@ impl OlxClient {
             if page.is_empty() {
                 break;
             }
-            offset += page.len() as u32;
+            // Kaspi Shop pages are fixed-size and numbered by `offset / 12`; a card that failed to parse must not shift the next page
+            offset += if self.kind_of(&q.domain) == profile::SourceKind::KaspiShop { crate::kaspi::shop::PAGE_SIZE } else { page.len() as u32 };
             let before = out.len();
             for l in page {
                 if !out.iter().any(|x| x.id == l.id) {

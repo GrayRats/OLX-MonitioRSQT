@@ -28,8 +28,8 @@ pub fn parse_categories(state: &Value) -> Vec<Category> {
     for node in levels.iter().flat_map(|l| l.as_array().cloned().unwrap_or_default()) {
         let (Some(id), Some(name)) = (node["id"].as_i64(), node["name"].as_str()) else { continue };
         let crumbs: Vec<&str> = node["breadcrumbs"].as_array().map(|b| b.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        if crumbs.is_empty() {
-            continue;
+        if crumbs.is_empty() || !safe_path(&format!("/{}", crumbs.join("/"))) {
+            continue; // a path that is not a plain site path is never requested
         }
         let id = if node["type"] == "section" { id + SECTION_OFFSET } else { id };
         items.push(FacetItem { id, label: name.to_string(), url: format!("/{}", crumbs.join("/")) });
@@ -37,10 +37,23 @@ pub fn parse_categories(state: &Value) -> Vec<Category> {
     build_tree(&items)
 }
 
+/// A plain site path: segments of letters, digits, `-` and `_` only (no `.`/`..`, `//`, query, fragment or escapes).
+pub fn safe_path(path: &str) -> bool {
+    path.starts_with('/') && path.split('/').skip(1).all(|seg| seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+}
+
 /// `78 000 ₸` → 78000; text such as «Договорная» → `None`.
 pub fn parse_price(s: &str) -> Option<f64> {
-    let digits: String = s.chars().filter(char::is_ascii_digit).collect();
-    (!digits.is_empty() && s.contains(|c: char| c.is_ascii_digit())).then(|| digits.parse().ok()).flatten()
+    // the first run of digits with space-like thousands separators; a range («5 000 – 7 000 ₸») is not glued into one number
+    let mut digits = String::new();
+    for c in s.chars().skip_while(|c| !c.is_ascii_digit()) {
+        match c {
+            '0'..='9' => digits.push(c),
+            ' ' | '\u{a0}' | '\u{202f}' | '\u{2009}' => {}
+            _ => break,
+        }
+    }
+    digits.parse().ok()
 }
 
 /// Adverts of a category page (`pinia.search.listing.adverts`). The seller's name is never read.
@@ -132,6 +145,10 @@ impl OlxClient {
 
     /// One polite GET of a public HTML page, only if `robots.txt` allows it.
     async fn kaspi_page(&self, domain: &str, path: &str) -> Result<String> {
+        // the path is checked against robots.txt exactly as it is requested: no dot segments, queries or odd characters
+        if !safe_path(path) {
+            bail!("{}", crate::i18n::trf("{0}: адрес запрещён правилами robots.txt площадки, запрос не отправлен", &[&domain]));
+        }
         let base = self.site_base(domain)?;
         if !self.robots_for(&base).await?.allowed(path) {
             bail!("{}", crate::i18n::trf("{0}: адрес запрещён правилами robots.txt площадки, запрос не отправлен", &[&domain]));
@@ -200,6 +217,7 @@ mod tests {
         assert_eq!(parse_price("78 000 ₸"), Some(78000.0));
         assert_eq!(parse_price("1\u{a0}300\u{202f}000 ₸"), Some(1_300_000.0));
         assert_eq!(parse_price("Договорная"), None);
+        assert_eq!(parse_price("5 000 – 7 000 ₸"), Some(5000.0), "a range is not glued together");
         let state = json!({"pinia": {"search": {"listing": {"adverts": [
             {"id": 1, "alias": "asus-noutbuk", "title": "Ноутбук ASUS", "text": "8 ГБ, SSD", "price": "78 000 ₸", "priceType": "price", "photoNumber": 5, "appliedServices": {"up": "2026-12-26T16:35:19+05:00"}, "region": "Астана", "date": "2026-12-26T16:35:19+05:00", "photoUrl": "https://cdn.example/1.jpg", "isPromoted": false, "owner": {"name": "Secret Name", "kaspiAccount": {"isBusiness": true}}},
             {"id": 2, "alias": "", "title": "Ноутбук Acer", "text": "", "price": "Договорная", "priceType": "contract", "region": "Алматы", "date": "2026-12-26T10:00:00+05:00", "owner": {"kaspiAccount": {"isBusiness": false}}},
@@ -267,6 +285,12 @@ mod tests {
         q.category_path = Some("secret/x".into());
         let e = c.search(&q, 0, 24).await.unwrap_err().to_string();
         assert!(e.contains("robots.txt"), "{e}");
+        // dot segments, queries and escapes are never requested, whatever robots.txt says about the literal text
+        for bad in ["elektronika/../api/v1", "a//b", "a?query=1", "a%2e%2e/b", "a/./b", "a#x"] {
+            q.category_path = Some(bad.into());
+            assert!(c.search(&q, 0, 24).await.is_err(), "{bad}");
+        }
+        assert!(safe_path("/elektronika/noutbuki/") && safe_path("/") && !safe_path("elektronika") && !safe_path("/a/../b"));
         // a category is mandatory
         q.category_path = None;
         assert!(c.search(&q, 0, 24).await.is_err());

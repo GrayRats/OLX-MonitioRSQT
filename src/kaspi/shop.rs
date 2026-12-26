@@ -42,7 +42,7 @@ pub fn categories() -> Vec<Category> {
 }
 
 pub fn category_code(id: i64) -> Option<&'static str> {
-    usize::try_from(id - 1).ok().and_then(|i| CATEGORIES.get(i)).map(|c| c.0)
+    usize::try_from(id.checked_sub(1)?).ok().and_then(|i| CATEGORIES.get(i)).map(|c| c.0)
 }
 
 fn sort_param(s: Sort) -> &'static str {
@@ -174,6 +174,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn category_codes_survive_extreme_ids() {
+        assert_eq!((category_code(1), category_code(0), category_code(i64::MIN), category_code(i64::MAX)), (Some("Computers"), None, None, None));
+    }
+
+    #[test]
     fn cards_become_listings_with_a_working_public_link() {
         let body = r#"{"data":{"total":2,"limit":12,"cards":[
           {"id":"101","title":"Ноутбук X","brand":"Acme","unitSalePrice":250000,"unitPrice":260000,"rating":4.75,"reviewsQuantity":31,"bestMerchant":"Shop A","shopLink":"/p/noutbuk-x-101/","previewImages":[{"medium":"https://img/1.jpg"}]},
@@ -223,6 +228,19 @@ mod tests {
         let l = c.search(&q(None), 12, 12).await.unwrap();
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].id, 7);
+    }
+
+    #[tokio::test]
+    async fn a_card_that_fails_to_parse_does_not_shift_the_next_page() {
+        let srv = MockServer::start().await;
+        let page0 = r#"{"data":{"cards":[{"id":"1","title":"A","unitPrice":1},{"title":"no id"}]}}"#;
+        let page1 = r#"{"data":{"cards":[{"id":"2","title":"B","unitPrice":2}]}}"#;
+        Mock::given(method("GET")).and(query_param("page", "0")).respond_with(ResponseTemplate::new(200).set_body_string(page0)).expect(1).mount(&srv).await;
+        Mock::given(method("GET")).and(query_param("page", "1")).respond_with(ResponseTemplate::new(200).set_body_string(page1)).expect(1).mount(&srv).await;
+        Mock::given(method("GET")).and(query_param("page", "2")).respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":{"cards":[]}}"#)).mount(&srv).await;
+        let c = OlxClient::new(None, Some(srv.uri())).unwrap();
+        let ids: Vec<i64> = c.search_many(&q(None), 50).await.unwrap().iter().map(|l| l.id).collect();
+        assert_eq!(ids, [1, 2]);
     }
 
     #[tokio::test]

@@ -343,7 +343,7 @@ pub fn fnv1a64(data: &str) -> u64 {
     h
 }
 
-/// Hash of what the model actually sees except price, so a price change alone does not
+/// Hash of the title, description, condition, exchange flag and the ad's parameters (not the price, city or currency), so a price change alone does not
 /// invalidate the cache (re-analysis on price drops is a separate, explicit setting).
 pub fn content_hash(r: &Row) -> String {
     let mut basis = format!("{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}", r.title, strip_html(&r.description), r.state, r.exchange);
