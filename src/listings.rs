@@ -132,6 +132,8 @@ pub struct Details {
     pub photos: Vec<String>,
     pub history: Vec<(String, Option<f64>)>,
     pub description_text: String,
+    /// Earlier analyses, newest first.
+    pub ai_history: Vec<crate::ai::queue::PastAnalysis>,
 }
 
 /// Tiny WHERE builder: every user value is a bound parameter, never spliced into SQL.
@@ -373,7 +375,10 @@ impl Store {
         if photos.is_empty() {
             photos.extend(row.photo.clone());
         }
-        Ok(Some(Details { row, photos, history, description_text }))
+        drop(st);
+        drop(c); // the store has one connection
+        let ai_history = self.ai_history(domain, listing_id, crate::ai::queue::HISTORY_LIMIT)?;
+        Ok(Some(Details { row, photos, history, description_text, ai_history }))
     }
 
     /// Toggle a favourite; returns the new state.

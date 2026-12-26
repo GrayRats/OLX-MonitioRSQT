@@ -173,16 +173,36 @@ impl Backend {
         let c = self.core.clone();
         self.spawn_bulk("send_tg", async move { c.bulk_send_tg(&keys).await.to_json() });
     }
+    /// Compare the listings, or return the report already saved for them (`force` = always ask the AI).
     #[qslot]
-    fn bulk_compare(&self, keys_json: String) {
+    fn bulk_compare(&self, keys_json: String, force: bool) {
         let keys = parse_keys(&keys_json);
         let store = self.core.store.clone();
         self.spawn_bulk("compare", async move {
-            match crate::ai::compare::compare(&store, &keys).await {
-                Ok(text) => serde_json::json!({"ok": keys.len(), "failed": 0, "summary": crate::i18n::tr("Сравнение готово"), "details": "", "failures": [], "text": text}),
+            match crate::ai::compare::compare_or_saved(&store, &keys, force).await {
+                Ok(report) => report.to_json(),
                 Err(e) => serde_json::json!({"ok": 0, "failed": keys.len(), "summary": e.to_string(), "details": "", "failures": [], "text": ""}),
             }
         });
+    }
+    /// Saved comparison reports, newest first (JSON array).
+    #[qslot]
+    fn comparisons(&self) -> String {
+        serde_json::to_string(&self.core.store.comparisons_list(200).unwrap_or_default()).unwrap_or_default()
+    }
+    /// One saved report as JSON, empty when it is gone. Never asks the AI.
+    #[qslot]
+    fn comparison(&self, id: String) -> String {
+        let found = id.parse().ok().and_then(|id| crate::ai::compare::open_saved(&self.core.store, id).ok().flatten());
+        found.map(|r| r.to_json().to_string()).unwrap_or_default()
+    }
+    #[qslot]
+    fn comparison_delete(&mut self, id: String) {
+        let Ok(id) = id.parse() else { return };
+        if let Err(e) = self.core.store.comparison_delete(id) {
+            tracing::warn!("comparison_delete {id}: {e}");
+        }
+        self.core.notify_changed();
     }
     /// Bring back every listing deleted from the lists.
     #[qslot]
