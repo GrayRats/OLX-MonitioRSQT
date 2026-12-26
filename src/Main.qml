@@ -537,7 +537,11 @@ ApplicationWindow {
             }
 
             Label {
+                parent: table // not the scrolled content, which is empty and has no size here
                 anchors.centerIn: parent
+                width: Math.min(implicitWidth, table.width - 24)
+                wrapMode: Text.WordWrap
+                horizontalAlignment: Text.AlignHCenter
                 visible: lm.total === 0
                 opacity: 0.55
                 text: tx("Объявлений нет: появятся после первого прогона поисков или смените фильтры")
