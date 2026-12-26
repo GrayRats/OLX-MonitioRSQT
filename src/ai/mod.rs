@@ -231,7 +231,6 @@ pub fn search_context(store: &Store, search_id: i64) -> Option<Value> {
     put("max_price", json!(s.max_price));
     let cities: Vec<&str> = if s.filters.cities.is_empty() { s.city_name.iter().map(String::as_str).collect() } else { s.filters.cities.iter().map(|c| c.name.as_str()).collect() };
     put("cities", json!(cities));
-    put("region", json!(s.filters.region_name));
     if s.filters.states.len() == 1 {
         put("condition", json!(s.filters.states[0]));
     }
@@ -412,7 +411,7 @@ mod tests {
             .unwrap();
         let ctx = search_context(&st, sid).unwrap();
         assert_eq!((ctx["min_price"].as_f64(), ctx["max_price"].as_f64()), (Some(20_000_000.0), Some(35_000_000.0)));
-        assert_eq!((ctx["cities"][0].as_str(), ctx["categories"][0].as_str(), ctx.get("excluded_words").is_none()), (Some("Алматы"), Some("Продажа квартир"), true));
+        assert_eq!((ctx["cities"][0].as_str(), ctx["categories"][0].as_str(), ctx.get("excluded_words").is_none() && ctx.get("region").is_none()), (Some("Алматы"), Some("Продажа квартир"), true));
         for k in ["search_name", "radius_km", "seller_type", "exchange", "published_within_hours"] {
             assert!(ctx.get(k).is_none(), "{k} is not sent");
         }

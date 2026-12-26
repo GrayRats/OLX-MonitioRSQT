@@ -975,6 +975,5 @@
  "Провайдеру отправляются название, описание, цена, состояние, город, параметры объявления (комнаты, площадь, этаж, марка…) и история цены, а также условия поиска, нашедшего объявление: запрос, цены от/до, категории, города и выбранные характеристики. Имя продавца не отправляется.": "The provider receives the ad's title, description, price, condition, city, parameters (rooms, area, floor, brand…) and price history, plus the criteria of the search that found it: query, price range, categories, cities and chosen attributes. The seller's name is not sent.",
  "Категория": "Category",
  "Отзывов": "Reviews",
- "Параметры": "Parameters",
- "Цена без скидки": "Price before discount"
+ "Параметры": "Parameters"
 }

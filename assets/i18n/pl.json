@@ -975,6 +975,5 @@
  "Провайдеру отправляются название, описание, цена, состояние, город, параметры объявления (комнаты, площадь, этаж, марка…) и история цены, а также условия поиска, нашедшего объявление: запрос, цены от/до, категории, города и выбранные характеристики. Имя продавца не отправляется.": "Dostawca otrzymuje tytuł, opis, cenę, stan, miasto, parametry ogłoszenia (pokoje, powierzchnia, piętro, marka…) i historię cen, a także kryteria wyszukiwania, które znalazło ogłoszenie: zapytanie, zakres cen, kategorie, miasta i wybrane atrybuty. Nazwa sprzedawcy nie jest wysyłana.",
  "Категория": "Kategoria",
  "Отзывов": "Opinie",
- "Параметры": "Parametry",
- "Цена без скидки": "Cena przed obniżką"
+ "Параметры": "Parametry"
 }
