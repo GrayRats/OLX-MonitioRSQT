@@ -18,6 +18,8 @@ impl Robots {
         let (mut specific, mut star): (Vec<Rule>, Vec<Rule>) = (vec![], vec![]);
         let mut group_agents: Vec<String> = vec![];
         let mut in_rules = false;
+        // a group that names our agent wins even when it has no rules (an empty `Disallow:` allows everything)
+        let mut named = false;
         for raw in text.lines() {
             let line = raw.split('#').next().unwrap_or("").trim();
             let Some((k, v)) = line.split_once(':') else { continue };
@@ -29,6 +31,9 @@ impl Robots {
                         in_rules = false;
                     }
                     group_agents.push(v.to_ascii_lowercase());
+                    if !v.is_empty() && v != "*" && agent.contains(&v.to_ascii_lowercase()) {
+                        named = true;
+                    }
                 }
                 "allow" | "disallow" => {
                     in_rules = true;
@@ -46,7 +51,7 @@ impl Robots {
                 _ => {}
             }
         }
-        Self { rules: if specific.is_empty() { star } else { specific } }
+        Self { rules: if named { specific } else { star } }
     }
 
     /// May a client fetch this path (with its query string)?
@@ -112,6 +117,15 @@ mod tests {
         for no in ["/api/v1/messages/getAllThreads.json", "/gateway/x", "/app/a", "/elektronika/?query=x", "/elektronika/?a=1&b=2", "/x?sortBy[date]=desc", "/?page=2", "/msg/1"] {
             assert!(!r.allowed(no), "{no}");
         }
+    }
+
+    #[test]
+    fn a_group_naming_our_agent_wins_even_without_rules() {
+        let f = |t: &str| Robots::parse(t, "mybot").allowed("/x");
+        assert!(f("User-agent: mybot\nDisallow:\n\nUser-agent: *\nDisallow: /x\n"), "empty Disallow allows everything");
+        // consecutive User-agent lines (blank lines between them included) share one group, as in RFC 9309
+        assert!(!f("User-agent: mybot\n\nUser-agent: *\nDisallow: /x\n"));
+        assert!(!f("User-agent: other\nDisallow:\n\nUser-agent: *\nDisallow: /x\n"), "another agent's group does not apply");
     }
 
     #[test]
