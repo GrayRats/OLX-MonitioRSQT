@@ -2,6 +2,7 @@
 //! Optional: with AI disabled nothing here runs and monitoring is unaffected.
 pub mod analyzer;
 pub mod compare;
+pub mod history;
 pub mod mcp;
 pub mod provider;
 pub mod queue;
