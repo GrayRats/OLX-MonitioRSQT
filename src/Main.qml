@@ -634,6 +634,9 @@ ApplicationWindow {
     property bool cityQueried: false
     property var catAll: []
     property bool catBusy: false
+    property var attrDefs: []
+    property bool attrBusy: false
+    property string attrError: ""
     Connections {
         target: Backend
         function onRefs_result(kind, ok, json) {
@@ -641,6 +644,10 @@ ApplicationWindow {
                 root.cityQueried = ok
                 root.cityResults = ok ? JSON.parse(json) : []
                 if (!ok) { root.statusOk = false; root.status = json }
+            } else if (kind === "attributes") {
+                root.attrBusy = false
+                root.attrDefs = ok ? JSON.parse(json) : []
+                root.attrError = ok ? "" : json
             } else if (kind === "categories") {
                 root.catBusy = false
                 root.catAll = ok ? JSON.parse(json) : []
@@ -892,7 +899,12 @@ ApplicationWindow {
                 function saveNow() { Backend.save_ai_settings(collect()) }
                 Component.onCompleted: load()
                 Connections { target: root; function onAiLoaded() { aiTab.load() } }
-                Connections { target: root; function onLangChanged() { aiTab.defaultPrompt = Backend.ai_default_prompt() } }
+                Connections { target: root; function onLangChanged() {
+                    // an unchanged built-in prompt follows the language; the user's own text is left alone
+                    const unchanged = promptF.text.trim() === aiTab.defaultPrompt.trim()
+                    aiTab.defaultPrompt = Backend.ai_default_prompt()
+                    if (unchanged) promptF.text = aiTab.defaultPrompt
+                } }
 
                 // ---- header
                 RowLayout {
@@ -1899,7 +1911,45 @@ ApplicationWindow {
         property var region: null      // {id, name} | null
         readonly property var sortKeys: ["newest", "price_asc", "price_desc", "relevance"]
 
-        function domainChanged() { selCities = []; selCats = []; region = null; root.cityResults = []; root.cityQueried = false; root.catAll = [] }
+        // category attributes (brand, model, year…): choices by definition key
+        property var attrVals: ({})     // key -> [value]
+        property var attrFrom: ({})
+        property var attrTo: ({})
+        property bool attrsAll: false
+        // definitions of one key (one per sub-category) merged into one row
+        readonly property var attrGroups: {
+            const by = {}, order = []
+            for (const d of root.attrDefs) {
+                if (!by[d.key]) { by[d.key] = { key: d.key, kind: d.kind, label: d.label, unit: d.unit, ui: d.ui, ranges: d.ranges, values: [], seen: {} }; order.push(d.key) }
+                for (const v of d.values) if (!by[d.key].seen[v.value]) { by[d.key].seen[v.value] = true; by[d.key].values.push(v) }
+            }
+            return order.map(k => by[k])
+        }
+        function reloadAttrs() {
+            root.attrError = ""
+            if (selCats.length !== 1) { root.attrDefs = []; return }
+            root.attrBusy = true
+            Backend.load_attributes(domBox.currentText, JSON.stringify([selCats[0].id]), false)
+        }
+        function setAttr(key, values) { const m = Object.assign({}, attrVals); if (values.length) m[key] = values; else delete m[key]; attrVals = m }
+        function setRange(map, key, text) { const m = Object.assign({}, map); if (text.trim() !== "") m[key] = text; else delete m[key]; return m }
+        function valueLabel(g, v) { for (const x of g.values) if (x.value === v) return x.label; return v }
+        function attrsForSave() {
+            const out = [], cat = selCats.length === 1 ? selCats[0].id : null
+            const keys = new Set(Object.keys(attrVals).concat(Object.keys(attrFrom), Object.keys(attrTo)))
+            keys.forEach(k => out.push({ key: k, values: attrVals[k] || [], from: attrFrom[k] !== undefined ? num(attrFrom[k]) : null, to: attrTo[k] !== undefined ? num(attrTo[k]) : null, category_id: cat }))
+            return out
+        }
+        function attrsLoad(list) {
+            const v = {}, f = {}, t = {}
+            for (const a of (list || [])) {
+                if (a.values && a.values.length) v[a.key] = a.values
+                if (a.from !== null && a.from !== undefined) f[a.key] = String(a.from)
+                if (a.to !== null && a.to !== undefined) t[a.key] = String(a.to)
+            }
+            attrVals = v; attrFrom = f; attrTo = t
+        }
+        function domainChanged() { selCities = []; selCats = []; region = null; root.cityResults = []; root.cityQueried = false; root.catAll = []; attrVals = ({}); attrFrom = ({}); attrTo = ({}); root.attrDefs = [] }
         function openNew() {
             editId = 0
             nameF.text = ""; queryF.text = ""; minF.text = ""; maxF.text = ""
@@ -1909,6 +1959,7 @@ ApplicationWindow {
             newBox.checked = false; usedBox.checked = false
             sellerBox.currentIndex = 0; exchBox.currentIndex = 0; pubBox.currentIndex = 0
             selCities = []; selCats = []; region = null; root.cityResults = []; root.cityQueried = false; root.catAll = []
+            attrVals = ({}); attrFrom = ({}); attrTo = ({}); root.attrDefs = []; attrsAll = false
             tgtBox.currentIndex = approvedTargets().length > 0 ? 1 : 0
             open()
         }
@@ -1935,6 +1986,8 @@ ApplicationWindow {
             let i = 0
             approvedTargets().forEach((t, k) => { if (t.id === s.target_id) i = k + 1 })
             tgtBox.currentIndex = i
+            attrsLoad(f.attrs); attrsAll = false; root.attrDefs = []
+            reloadAttrs()
             open()
         }
         function num(t) { const v = parseFloat(t.replace(",", ".")); return isNaN(v) ? null : v }
@@ -1955,7 +2008,8 @@ ApplicationWindow {
                     region_id: region ? region.id : null, region_name: region ? region.name : null,
                     seller: [null, "private", "business"][sellerBox.currentIndex],
                     exchange: [null, true, false][exchBox.currentIndex],
-                    published_within_h: [null, 24, 168, 720][pubBox.currentIndex]
+                    published_within_h: [null, 24, 168, 720][pubBox.currentIndex],
+                    attrs: attrsForSave()
                 }
             }))
         }
@@ -2108,6 +2162,47 @@ ApplicationWindow {
                     IconButton { glyph: "list"; text: tx("Выбрать…"); onClicked: catDlg.openFor(domBox.currentText) }
                 }
 
+                Label { text: tx("Характеристики"); Layout.alignment: Qt.AlignTop }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    RowLayout {
+                        HelpButton { topic: "search_attrs" }
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.65; visible: searchDlg.selCats.length !== 1; text: tx("Выберите ровно одну категорию (чем точнее, тем лучше): для неё появятся характеристики — марка, модель, год, память и другие") }
+                        BusyIndicator { running: root.attrBusy; visible: root.attrBusy; implicitWidth: 22; implicitHeight: 22 }
+                        IconButton { glyph: "refresh"; text: ""; visible: searchDlg.selCats.length === 1; tip: tx("Обновить список характеристик с сайта"); onClicked: { root.attrBusy = true; Backend.load_attributes(domBox.currentText, JSON.stringify([searchDlg.selCats[0].id]), true) } }
+                    }
+                    Label { visible: root.attrError !== ""; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.bad; text: root.attrError }
+                    Label { visible: searchDlg.selCats.length === 1 && !root.attrBusy && root.attrError === "" && searchDlg.attrGroups.length === 0; opacity: 0.65; Layout.fillWidth: true; wrapMode: Text.Wrap; text: tx("Для этой категории нет дополнительных характеристик: выберите более точную подкатегорию") }
+                    Repeater {
+                        model: searchDlg.attrGroups.slice(0, searchDlg.attrsAll ? 200 : 8)
+                        delegate: RowLayout {
+                            id: arow
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Label { Layout.preferredWidth: 170; elide: Text.ElideRight; text: arow.modelData.label + (arow.modelData.unit ? ", " + arow.modelData.unit : ""); ToolTip.visible: ma2.containsMouse; ToolTip.text: arow.modelData.key; MouseArea { id: ma2; anchors.fill: parent; hoverEnabled: true } }
+                            // list of values: several can be chosen (the site treats them as "or")
+                            IconButton { visible: arow.modelData.kind === "enum"; glyph: "list"; text: ""; tip: tx("Выбрать значения"); onClicked: attrValDlg.openFor(arow.modelData) }
+                            Label {
+                                visible: arow.modelData.kind === "enum"
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                opacity: (searchDlg.attrVals[arow.modelData.key] || []).length ? 1 : 0.5
+                                text: (searchDlg.attrVals[arow.modelData.key] || []).length ? searchDlg.attrVals[arow.modelData.key].map(v => searchDlg.valueLabel(arow.modelData, v)).join(", ") : tx("любое")
+                            }
+                            IconButton { visible: arow.modelData.kind === "enum" && (searchDlg.attrVals[arow.modelData.key] || []).length > 0; glyph: "x"; iconSize: 14; text: ""; tip: tx("Сбросить"); onClicked: searchDlg.setAttr(arow.modelData.key, []) }
+                            // numeric range
+                            TextField { visible: arow.modelData.kind === "float"; implicitHeight: 36; Layout.preferredWidth: 110; placeholderText: tx("от"); text: searchDlg.attrFrom[arow.modelData.key] || ""; onEditingFinished: searchDlg.attrFrom = searchDlg.setRange(searchDlg.attrFrom, arow.modelData.key, text) }
+                            TextField { visible: arow.modelData.kind === "float"; implicitHeight: 36; Layout.preferredWidth: 110; placeholderText: tx("до"); text: searchDlg.attrTo[arow.modelData.key] || ""; onEditingFinished: searchDlg.attrTo = searchDlg.setRange(searchDlg.attrTo, arow.modelData.key, text) }
+                            Item { visible: arow.modelData.kind === "float"; Layout.fillWidth: true }
+                            TCheck { visible: arow.modelData.kind === "bool"; checked: (searchDlg.attrVals[arow.modelData.key] || [""])[0] === "1"; text: tx("да"); onToggled: searchDlg.setAttr(arow.modelData.key, checked ? ["1"] : []) }
+                            Item { visible: arow.modelData.kind === "bool"; Layout.fillWidth: true }
+                        }
+                    }
+                    IconButton { visible: searchDlg.attrGroups.length > 8; glyph: searchDlg.attrsAll ? "chevron-up" : "chevron-down"; text: searchDlg.attrsAll ? tx("Свернуть") : tx("Показать все") + " (" + searchDlg.attrGroups.length + ")"; onClicked: searchDlg.attrsAll = !searchDlg.attrsAll }
+                }
+
                 Label { text: tx("Состояние") }
                 RowLayout {
                     TCheck { id: newBox; text: tx("Новый") }
@@ -2157,6 +2252,7 @@ ApplicationWindow {
             if (root.catAll.length === 0) { root.catBusy = true; Backend.load_categories(d, false) }
             open()
         }
+        onClosed: searchDlg.reloadAttrs()
         function isSel(id) { return searchDlg.selCats.some(c => c.id === id) }
         function toggle(c, on) {
             const rest = searchDlg.selCats.filter(x => x.id !== c.id)
@@ -2419,6 +2515,37 @@ ApplicationWindow {
                     enabled: index < colDlg.items.length - 1
                     onClicked: colDlg.move(index, 1)
                 }
+            }
+        }
+    }
+
+    // ------------------------------------------------ attribute values (several can be ticked)
+    Dialog {
+        id: attrValDlg
+        title: group ? group.label : ""
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(460, root.width - 60)
+        height: Math.min(560, root.height - 60)
+        property var group: null
+        property var chosen: []
+        function openFor(g) { group = g; chosen = (searchDlg.attrVals[g.key] || []).slice(); valFilter.text = ""; open() }
+        function toggle(v, on) { chosen = on ? chosen.concat([v]) : chosen.filter(x => x !== v) }
+        footer: DialogButtonBox {
+            IconButton { glyph: "check"; highlighted: true; text: tx("Готово"); DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole; onClicked: { searchDlg.setAttr(attrValDlg.group.key, attrValDlg.chosen); attrValDlg.close() } }
+            IconButton { glyph: "x"; text: tx("Отмена"); DialogButtonBox.buttonRole: DialogButtonBox.RejectRole; onClicked: attrValDlg.close() }
+        }
+        contentItem: ColumnLayout {
+            TextField { id: valFilter; implicitHeight: 36; Layout.fillWidth: true; placeholderText: tx("поиск по названию…") }
+            Label { opacity: 0.65; text: tx("Выбрано") + ": " + attrValDlg.chosen.length }
+            ListView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: attrValDlg.group ? attrValDlg.group.values.filter(v => valFilter.text === "" || v.label.toLowerCase().indexOf(valFilter.text.toLowerCase()) >= 0) : []
+                ScrollBar.vertical: ScrollBar {}
+                delegate: TCheck { required property var modelData; width: ListView.view.width; text: modelData.label; checked: attrValDlg.chosen.indexOf(modelData.value) >= 0; onToggled: attrValDlg.toggle(modelData.value, checked) }
             }
         }
     }

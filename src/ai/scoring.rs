@@ -111,16 +111,17 @@ fn list_schema(description: &str) -> Value {
 
 /// JSON Schema for providers that can enforce structured output.
 pub fn response_schema() -> Value {
+    let language = super::answer_language(crate::i18n::lang());
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["score", "summary", "pros", "risks", "hidden_costs", "cost_level", "confidence"],
         "properties": {
             "score": {"type": "integer", "minimum": 0, "maximum": 100},
-            "summary": {"type": "string", "maxLength": MAX_SUMMARY_CHARS, "description": "Краткий вывод на русском языке"},
-            "pros": list_schema("Преимущества, по-русски"),
-            "risks": list_schema("Риски, по-русски"),
-            "hidden_costs": list_schema("Возможные скрытые расходы, по-русски"),
+            "summary": {"type": "string", "maxLength": MAX_SUMMARY_CHARS, "description": format!("Short verdict in {language}")},
+            "pros": list_schema(&format!("Advantages, in {language}")),
+            "risks": list_schema(&format!("Risks, in {language}")),
+            "hidden_costs": list_schema(&format!("Possible hidden costs, in {language}")),
             "cost_level": {"type": "string", "enum": ["low", "medium", "high"]},
             "confidence": {"type": "number", "minimum": 0, "maximum": 1}
         }

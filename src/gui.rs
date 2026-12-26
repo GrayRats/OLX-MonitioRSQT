@@ -272,6 +272,17 @@ impl Backend {
         }
     }
 
+    // ---- category attributes (brand, model, year…) ----
+    /// Attribute definitions valid for the given categories: JSON `[FilterDef]` through `refs_result("attributes")`.
+    #[qslot]
+    fn load_attributes(&self, domain: String, categories_json: String, refresh: bool) {
+        let c = self.core.clone();
+        self.spawn_refs("attributes", async move {
+            let ids: Vec<i64> = serde_json::from_str(&categories_json)?;
+            Ok(serde_json::to_string(&c.attributes_for(&domain, &ids, refresh).await?)?)
+        });
+    }
+
     // ---- reference data ----
     #[qslot]
     fn find_cities(&self, domain: String, text: String) {
@@ -381,7 +392,7 @@ impl Backend {
     }
     #[qslot]
     fn ai_default_prompt(&self) -> String {
-        crate::ai::SYSTEM_PROMPT.to_string()
+        crate::ai::with_language(crate::ai::SYSTEM_PROMPT, crate::i18n::lang())
     }
     /// Is the saved configuration fully local? (badge in the AI tab)
     #[qslot]

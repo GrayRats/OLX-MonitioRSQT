@@ -38,6 +38,9 @@ pub struct FilterSupport {
     pub exchange: Support,
     #[serde(default)]
     pub exclude_words: Support,
+    /// Category attributes (`filter_enum_*` / `filter_float_*`) from the filter catalogue.
+    #[serde(default)]
+    pub attributes: Support,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,6 +54,9 @@ pub struct Profile {
     pub api_search: String,
     pub api_meta: String,
     pub api_cities: String,
+    /// Catalogue of every filter and its allowed values (empty = the standard path on `site`).
+    #[serde(default)]
+    pub api_filters: String,
     #[serde(default)]
     pub filters: FilterSupport,
 }
@@ -76,6 +82,11 @@ impl Profile {
         let mut ctx = self.context();
         ctx.insert("SITE", site);
         render(template, &ctx, false)
+    }
+    /// Rendered address of the filter catalogue.
+    pub fn filters_endpoint(&self, base_override: Option<&str>) -> Result<String> {
+        let t = if self.api_filters.trim().is_empty() { "{SITE}/api/v1/offers/metadata/filters/" } else { self.api_filters.as_str() };
+        self.endpoint(t, base_override)
     }
     /// Structural placeholders known from the profile itself.
     pub fn context(&self) -> HashMap<&'static str, String> {

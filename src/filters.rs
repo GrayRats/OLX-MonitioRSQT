@@ -36,6 +36,9 @@ pub struct Filters {
     pub seller: Option<String>,
     #[serde(default)]
     pub published_within_h: Option<i64>,
+    /// Category-dependent attributes (brand, model, year…). Searches saved before 0.5 have none.
+    #[serde(default)]
+    pub attrs: Vec<crate::olx::attrs::AttrFilter>,
 }
 
 /// Upper bound for city × category requests per run (keeps polling polite).
@@ -71,6 +74,7 @@ pub fn build_queries(s: &crate::store::Search) -> anyhow::Result<Vec<Query>> {
                 region_id: if c.is_none() { f.region_id } else { None },
                 states: f.states.clone(),
                 seller: f.seller.clone(),
+                attrs: crate::olx::attrs::query_params(&f.attrs, *k),
                 // polling always reads newest-first, whatever sort the user picked
                 sort: Sort::Newest,
             });
@@ -177,5 +181,32 @@ mod tests {
         assert_eq!(ids(apply_client(all(), &Filters { published_within_h: Some(24), ..Default::default() }, "", now)), vec![1, 2, 4]);
         assert_eq!(ids(apply_client(all(), &Filters { seller: Some("private".into()), ..Default::default() }, "", now)), vec![1, 2, 3]);
         assert_eq!(ids(apply_client(all(), &Filters::default(), "zamiana, biz", now)), vec![2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod attr_tests {
+    use super::*;
+    use crate::olx::attrs::AttrFilter;
+
+    #[test]
+    fn queries_carry_only_the_attributes_of_their_own_category() {
+        let mut s = crate::store::Search { domain: "olx.kz".into(), query: "x".into(), ..Default::default() };
+        s.filters.categories = vec![CategoryRef { id: 1107, name: "Toyota".into() }, CategoryRef { id: 85, name: "Phones".into() }];
+        s.filters.attrs = vec![
+            AttrFilter { key: "filter_enum_model".into(), values: vec!["camry".into()], category_id: Some(1107), ..Default::default() },
+            AttrFilter { key: "filter_enum_mobile_phone_manufacturer".into(), values: vec!["2065".into()], category_id: Some(85), ..Default::default() },
+        ];
+        let qs = build_queries(&s).unwrap();
+        let keys = |cat: i64| qs.iter().find(|q| q.category_id == Some(cat)).unwrap().attrs.iter().map(|a| a.0.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(1107), ["filter_enum_model[0]"]);
+        assert_eq!(keys(85), ["filter_enum_mobile_phone_manufacturer[0]"]);
+    }
+
+    #[test]
+    fn a_search_without_attributes_builds_the_same_queries_as_before() {
+        let mut s = crate::store::Search { domain: "olx.kz".into(), query: "x".into(), ..Default::default() };
+        s.filters.categories = vec![CategoryRef { id: 44, name: "Phones".into() }];
+        assert!(build_queries(&s).unwrap().iter().all(|q| q.attrs.is_empty()));
     }
 }

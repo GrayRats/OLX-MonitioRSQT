@@ -18,6 +18,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("006_favorites_notify", include_str!("../migrations/006_favorites_notify.sql")),
     ("007_listing_meta", include_str!("../migrations/007_listing_meta.sql")),
     ("008_diag_ai", include_str!("../migrations/008_diag_ai.sql")),
+    ("009_filter_defs", include_str!("../migrations/009_filter_defs.sql")),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -371,6 +372,34 @@ impl Store {
     }
     pub fn category_known(&self, domain: &str, id: i64) -> Result<bool> {
         Ok(self.c().query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE domain=?1 AND id=?2)", params![domain, id], |r| r.get(0))?)
+    }
+    /// Cached filter catalogue of a marketplace and when it was fetched.
+    pub fn filter_catalog_load(&self, domain: &str) -> Result<Option<(String, Vec<crate::olx::attrs::FilterDef>)>> {
+        let row: Option<(String, String)> = self.c().query_row("SELECT fetched_at, body FROM filter_catalog WHERE domain=?1", [domain], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(row.and_then(|(at, body)| serde_json::from_str(&body).ok().map(|d| (at, d))))
+    }
+    pub fn filter_catalog_save(&self, domain: &str, defs: &[crate::olx::attrs::FilterDef]) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO filter_catalog(domain,fetched_at,defs,body) VALUES(?1,?2,?3,?4) ON CONFLICT(domain) DO UPDATE SET fetched_at=?2, defs=?3, body=?4",
+            params![domain, now(), defs.len() as i64, serde_json::to_string(defs)?],
+        )?;
+        Ok(())
+    }
+    /// The category ids below `roots` (inclusive) in the cached tree.
+    pub fn category_scope(&self, domain: &str, roots: &[i64]) -> Result<std::collections::HashSet<i64>> {
+        let mut scope: std::collections::HashSet<i64> = roots.iter().copied().collect();
+        let all = self.categories(domain, None)?;
+        loop {
+            let before = scope.len();
+            for c in &all {
+                if c.parent_id.is_some_and(|p| scope.contains(&p)) {
+                    scope.insert(c.id);
+                }
+            }
+            if scope.len() == before {
+                return Ok(scope);
+            }
+        }
     }
     pub fn categories_loaded(&self, domain: &str) -> Result<bool> {
         Ok(self.c().query_row("SELECT EXISTS(SELECT 1 FROM refs_meta WHERE domain=?1 AND kind='categories')", [domain], |r| r.get(0))?)

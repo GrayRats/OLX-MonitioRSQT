@@ -46,6 +46,20 @@ fn call_kind(e: &str) -> &'static str {
     }
 }
 
+/// After a failed handshake: is this a model server with an OpenAI-compatible API (a common mix-up)?
+async fn is_openai_server(url: &str) -> bool {
+    let base = url.trim_end_matches('/');
+    let base = base.strip_suffix("/mcp").unwrap_or(base);
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    let Ok(http) = super::provider::http(3) else { return false };
+    let Ok(resp) = http.get(format!("{base}/v1/models")).send().await else { return false };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let body = resp.text().await.unwrap_or_default();
+    serde_json::from_str::<Value>(&body).is_ok_and(|v| v["data"].is_array())
+}
+
 /// `NAME=value` lines → pairs (`NAME` alone, comments and blank lines are ignored: those variables are inherited).
 pub fn parse_env(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -129,10 +143,14 @@ impl McpProvider {
             })
         } else if !self.url.is_empty() {
             let transport = StreamableHttpClientTransport::from_uri(self.url.clone());
-            ().serve(transport).await.map_err(|e| {
-                let m = e.to_string();
-                mcp_fail("initialize", &endpoint, if call_kind(&m) == "mcp_protocol" { "mcp_protocol" } else { "mcp_connect" }, "", &m)
-            })
+            match ().serve(transport).await {
+                Ok(client) => Ok(client),
+                Err(e) => {
+                    let m = e.to_string();
+                    let kind = if is_openai_server(&self.url).await { "mcp_is_llm" } else if call_kind(&m) == "mcp_protocol" { "mcp_protocol" } else { "mcp_connect" };
+                    Err(mcp_fail("initialize", &endpoint, kind, "", &m))
+                }
+            }
         } else {
             Err(mcp_fail("connect", &endpoint, "mcp_config", "", ""))
         }
@@ -283,6 +301,20 @@ mod tests {
         assert!(McpProvider::call(&client, "analyze_listing", &req()).await.is_err());
         let (client, _) = connected("ok").await;
         assert!(McpProvider::call(&client, "no_such_tool", &req()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_model_server_given_as_mcp_is_named_as_such() {
+        use wiremock::{matchers::{method, path}, Mock, MockServer as Http, ResponseTemplate};
+        let srv = Http::start().await;
+        Mock::given(method("GET")).and(path("/v1/models")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "m"}]}))).mount(&srv).await;
+        for url in [srv.uri(), format!("{}/v1", srv.uri())] {
+            let s = AiSettings { provider: "mcp".into(), endpoint: url, timeout_s: 10, ..Default::default() };
+            let e = McpProvider::new(&s).unwrap().analyze(&req()).await.unwrap_err().to_string();
+            assert!(e.contains("OpenAI"), "{e}");
+        }
+        let plain = Http::start().await;
+        assert!(!is_openai_server(&plain.uri()).await, "a 404 everywhere is just an unreachable MCP server");
     }
 
     #[test]

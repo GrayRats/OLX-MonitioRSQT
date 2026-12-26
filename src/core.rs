@@ -28,6 +28,8 @@ pub struct Core {
     last_export: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
     /// Searches being polled right now (shown as "проверяется…" in the GUI).
     checking: std::sync::Mutex<std::collections::BTreeSet<i64>>,
+    /// Filter catalogues already read this run (the database copy is refreshed weekly).
+    catalogs: std::sync::Mutex<HashMap<String, Arc<Vec<crate::olx::attrs::FilterDef>>>>,
 }
 
 /// Where the database and profiles live (set once by the binary; shown in «О программе»).
@@ -83,7 +85,7 @@ impl Core {
                 let _ = tx.send(());
             }),
         );
-        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(Default::default()) })
+        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(Default::default()), catalogs: std::sync::Mutex::new(HashMap::new()) })
     }
 
     pub fn refresh_secrets(&self) {
@@ -464,6 +466,8 @@ impl Core {
             }
         }
         filters.states.retain(|s| s == "new" || s == "used");
+        filters.attrs.retain(|a| !a.is_empty());
+        self.validate_attrs(&i.domain, &filters).await?;
         if i.query.trim().is_empty() {
             bail!("{}", crate::i18n::tr("пустой поисковый запрос"));
         }
@@ -550,6 +554,85 @@ impl Core {
         let merged = crate::olx::refs::merge_tree(self.store.categories(domain, None)?, fetched);
         self.store.replace_categories(domain, &merged)?;
         self.store.categories(domain, None)
+    }
+
+    /// The marketplace's filter catalogue: memory → database (fresh for a week) → the API.
+    /// A failed refresh falls back to an older copy rather than losing the feature.
+    pub async fn filter_catalog(&self, domain: &str, refresh: bool) -> Result<Arc<Vec<crate::olx::attrs::FilterDef>>> {
+        if !valid_domain(domain) {
+            bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
+        }
+        if !refresh && let Some(c) = self.catalogs.lock().unwrap_or_else(|e| e.into_inner()).get(domain) {
+            return Ok(c.clone());
+        }
+        let cached = self.store.filter_catalog_load(domain)?;
+        let fresh = cached.as_ref().is_some_and(|(at, _)| chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_days() < 7));
+        let defs = if fresh && !refresh {
+            cached.map(|c| c.1).unwrap_or_default()
+        } else {
+            match self.olx.fetch_filter_catalog(domain).await {
+                Ok(d) => {
+                    self.store.filter_catalog_save(domain, &d)?;
+                    d
+                }
+                Err(e) => match cached {
+                    Some((_, d)) => {
+                        tracing::warn!("filter catalogue of {domain} not refreshed: {e}");
+                        d
+                    }
+                    None => return Err(e),
+                },
+            }
+        };
+        let arc = Arc::new(defs);
+        self.catalogs.lock().unwrap_or_else(|e| e.into_inner()).insert(domain.to_string(), arc.clone());
+        Ok(arc)
+    }
+
+    /// The categories (with everything below them) an attribute choice is valid for.
+    fn attr_scope(&self, domain: &str, f: &Filters, a: &crate::olx::attrs::AttrFilter) -> Result<std::collections::HashSet<i64>> {
+        let roots: Vec<i64> = match a.category_id {
+            Some(c) => vec![c],
+            None => f.categories.iter().map(|c| c.id).collect(),
+        };
+        self.store.category_scope(domain, &roots)
+    }
+
+    /// Reject attribute choices that the marketplace would refuse (HTTP 400) or silently turn into an empty result.
+    async fn validate_attrs(&self, domain: &str, f: &Filters) -> Result<()> {
+        if f.attrs.is_empty() {
+            return Ok(());
+        }
+        let defs = self.filter_catalog(domain, false).await?;
+        for a in &f.attrs {
+            if let Some(c) = a.category_id
+                && !f.categories.iter().any(|x| x.id == c)
+            {
+                bail!("{}", crate::i18n::tr("Характеристика привязана к категории, которой нет в поиске"));
+            }
+            let scope = self.attr_scope(domain, f, a)?;
+            if let Err(m) = crate::olx::attrs::validate(&defs, a, &scope) {
+                bail!("{m}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Attribute definitions for the chosen categories (what the search dialog offers), best first.
+    /// If a category has no known sub-categories yet its subtree is loaded once, because brand-like filters
+    /// are defined on the leaves.
+    pub async fn attributes_for(&self, domain: &str, category_ids: &[i64], refresh: bool) -> Result<Vec<crate::olx::attrs::FilterDef>> {
+        let defs = self.filter_catalog(domain, refresh).await?;
+        let mut scope = self.store.category_scope(domain, category_ids)?;
+        if scope.len() == category_ids.len() && self.store.categories_loaded(domain)? {
+            for id in category_ids {
+                if self.store.category_known(domain, *id)? {
+                    let _ = self.expand_category(domain, *id).await;
+                }
+            }
+            scope = self.store.category_scope(domain, category_ids)?;
+        }
+        Ok(crate::olx::attrs::applicable(&defs, &scope).into_iter().cloned().collect())
     }
 
     /// Settings, queue counters and recent jobs for the AI tab.
@@ -760,6 +843,44 @@ mod tests {
         assert!(core.save_search(mk("olx.pl")).await.is_ok());
         let e = core.save_search(mk("olx.kz")).await.unwrap_err().to_string();
         assert!(e.contains("неизвестен для площадки olx.kz"), "{e}");
+    }
+
+    fn kz_catalog_body() -> String {
+        std::fs::read_to_string(format!("{}/fixtures/olx.kz.filters.json", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+    fn kz_tree() -> Vec<crate::olx::Category> {
+        let c = |id, parent_id, name: &str, depth| crate::olx::Category { id, parent_id, name: name.into(), path: name.into(), depth };
+        vec![c(37, None, "Электроника", 1), c(44, Some(37), "Телефоны", 2), c(85, Some(44), "Смартфоны", 3), c(108, None, "Легковые", 1), c(1107, Some(108), "Toyota", 2)]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attributes_are_offered_validated_cached_and_saved_with_the_search() {
+        use wiremock::matchers::{method, path};
+        let srv = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/v1/offers/metadata/filters/")).respond_with(ResponseTemplate::new(200).set_body_string(kz_catalog_body())).expect(1).mount(&srv).await;
+        let store = Store::memory().unwrap();
+        store.replace_categories("olx.kz", &kz_tree()).unwrap();
+        let core = Core::new(store, OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
+        // phones: the parent category offers the leaf's brand filter
+        let defs = core.attributes_for("olx.kz", &[44], false).await.unwrap();
+        assert!(defs.iter().any(|d| d.key == "filter_enum_mobile_phone_manufacturer") && !defs.iter().any(|d| d.key == "filter_float_motor_year"));
+        // the catalogue is cached (the mock expects exactly one request)
+        assert!(core.attributes_for("olx.kz", &[1107], false).await.unwrap().iter().any(|d| d.key == "filter_enum_model"));
+        let mk = |attrs: Vec<crate::olx::attrs::AttrFilter>, cats: Vec<i64>| SearchInput {
+            domain: "olx.kz".into(),
+            query: "phone".into(),
+            filters: Filters { categories: cats.into_iter().map(|id| filters::CategoryRef { id, name: id.to_string() }).collect(), attrs, ..Default::default() },
+            ..Default::default()
+        };
+        let brand = |v: &str, cat| crate::olx::attrs::AttrFilter { key: "filter_enum_mobile_phone_manufacturer".into(), values: vec![v.into()], category_id: cat, ..Default::default() };
+        let id = core.save_search(mk(vec![brand("2065", Some(44))], vec![44])).await.unwrap();
+        assert_eq!(core.store.search(id).unwrap().unwrap().filters.attrs[0].values, ["2065"], "stored with the search and read back");
+        // a brand that does not exist, a filter of another category, an empty choice
+        assert!(core.save_search(mk(vec![brand("999999", Some(44))], vec![44])).await.is_err());
+        let e = core.save_search(mk(vec![brand("2065", Some(1107))], vec![44, 1107])).await.unwrap_err().to_string();
+        assert!(e.contains("не подходит"), "{e}");
+        let id2 = core.save_search(mk(vec![brand("  ", None)], vec![44])).await.unwrap();
+        assert!(core.store.search(id2).unwrap().unwrap().filters.attrs.is_empty(), "empty choices are dropped");
     }
 
     // ---------------------------------------------------------------- Telegram delivery

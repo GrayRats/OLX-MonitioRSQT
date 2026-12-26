@@ -139,6 +139,18 @@ impl OlxClient {
         parse_facet(&body, field)
     }
 
+    /// The marketplace's catalogue of filters (public, one request, ~1 MB).
+    pub async fn fetch_filter_catalog(&self, domain: &str) -> Result<Vec<super::attrs::FilterDef>> {
+        let url = self.endpoint_with(domain, |p, base| p.filters_endpoint(base))?;
+        let resp = self.http.get(&url).send().await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("категории: {0}", &[&crate::errors::net_message(e)])))?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("категории: {0}", &[&crate::errors::net_message(e)])))?;
+        if !status.is_success() {
+            bail!("{}", crate::errors::http_message(&crate::i18n::tr("Справочник фильтров OLX"), status, &body));
+        }
+        super::attrs::parse_catalog(&body)
+    }
+
     /// Top-level categories only (one request).
     pub async fn root_categories(&self, domain: &str) -> Result<Vec<Category>> {
         Ok(build_tree(&self.facet(domain, None, "category_id_1", FACET_LIMIT).await?))

@@ -10,9 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const NOT_INTERFACE: &[&str] = &[
-    "Данные объявления (JSON)", "Объявления для сравнения (JSON)", "Тестовое объявление", "Продаю горный", "Алматы", "Краткий вывод на русском",
-    "Преимущества, по-русски", "Риски, по-русски", "Возможные скрытые", "Ты помогаешь", "польский", "украинский или русский", "румынский", "болгарский",
-    "португальский", "русский или казахский", "узбекский или русский", "местный язык площадки", "английском", "украинском", "польском", "русском",
+    "Данные объявления (JSON)", "Объявления для сравнения (JSON)", "Тестовое объявление", "Продаю горный", "Алматы",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -109,7 +107,7 @@ fn interface_literals() -> BTreeSet<String> {
     }
     set.extend(cyrillic_literals(&fs::read_to_string(root.join("Main.qml")).unwrap()));
     set.extend(asset_strings());
-    set.retain(|l| !NOT_INTERFACE.iter().any(|p| l.starts_with(p)) && !l.starts_with("Ты помогаешь") && !l.contains("Игнорируй") && !l.contains("Структура ответа"));
+    set.retain(|l| !NOT_INTERFACE.iter().any(|p| l.starts_with(p)));
     set
 }
 

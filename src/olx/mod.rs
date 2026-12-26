@@ -5,6 +5,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use std::time::Duration;
 
+pub mod attrs;
 pub mod profile;
 pub mod refs;
 pub use refs::{Category, City};
@@ -64,6 +65,8 @@ pub struct Query {
     pub states: Vec<String>,
     /// `private` / `business`.
     pub seller: Option<String>,
+    /// Category attributes already serialised as API query pairs (`filter_enum_model[0]`, `filter_float_motor_year:from`, …).
+    pub attrs: Vec<(String, String)>,
     pub sort: Sort,
 }
 
@@ -225,6 +228,14 @@ impl OlxClient {
         }
     }
 
+    /// Like [`endpoint`](Self::endpoint) for endpoints built by a profile method (they need the base override too).
+    pub(crate) fn endpoint_with(&self, domain: &str, f: fn(&profile::Profile, Option<&str>) -> Result<String>) -> Result<String> {
+        match profile::registry().get(domain) {
+            Some(p) => f(p, self.base_override.as_deref()),
+            None => bail!("{}", profile::domain_error(domain)),
+        }
+    }
+
     pub async fn search(&self, q: &Query, offset: u32, limit: u32) -> Result<Vec<Listing>> {
         let mut params: Vec<(String, String)> = vec![
             ("query".into(), q.query.clone()),
@@ -257,6 +268,7 @@ impl OlxClient {
         if let Some(v) = q.seller.as_deref().filter(|v| matches!(*v, "private" | "business")) {
             params.push(("owner_type".into(), v.into()));
         }
+        params.extend(q.attrs.iter().cloned());
         let url = self.endpoint(&q.domain, |p| &p.api_search)?;
         let resp = self
             .http
@@ -320,6 +332,51 @@ mod tests {
 }
 
 #[cfg(test)]
+mod attrs_search_tests {
+    use super::*;
+    use wiremock::{matchers::{method, path, query_param}, Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn attributes_travel_as_the_api_expects_and_plain_searches_are_unchanged() {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/offers"))
+            .and(query_param("filter_enum_model[0]", "camry"))
+            .and(query_param("filter_float_motor_year:from", "2015"))
+            .and(query_param("category_id", "1107"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": [], "metadata": {}})))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let c = OlxClient::new(None, Some(srv.uri())).unwrap();
+        let attrs = vec![crate::olx::attrs::AttrFilter { key: "filter_enum_model".into(), values: vec!["camry".into()], ..Default::default() }, crate::olx::attrs::AttrFilter { key: "filter_float_motor_year".into(), from: Some(2015.0), ..Default::default() }];
+        let q = Query { domain: "olx.kz".into(), query: "toyota".into(), category_id: Some(1107), attrs: crate::olx::attrs::query_params(&attrs, Some(1107)), ..Default::default() };
+        c.search(&q, 0, 10).await.unwrap();
+        // without attributes the request carries none of them
+        let plain = Query { domain: "olx.kz".into(), query: "toyota".into(), category_id: Some(1107), ..Default::default() };
+        let plain_srv = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": [], "metadata": {}}))).mount(&plain_srv).await;
+        OlxClient::new(None, Some(plain_srv.uri())).unwrap().search(&plain, 0, 10).await.unwrap();
+        let url = plain_srv.received_requests().await.unwrap()[0].url.to_string();
+        assert!(!url.contains("filter_enum") && !url.contains("motor_year"), "{url}");
+    }
+
+    // multi-thread: a body this large needs the mock server and the client to run on separate threads
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_filter_catalogue_is_fetched_from_the_profile_endpoint() {
+        let srv = MockServer::start().await;
+        let body = std::fs::read_to_string(format!("{}/fixtures/olx.kz.filters.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        Mock::given(method("GET")).and(path("/api/v1/offers/metadata/filters/")).respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json")).expect(1).mount(&srv).await;
+        let cl = OlxClient::new(None, Some(srv.uri())).unwrap();
+        let defs = cl.fetch_filter_catalog("olx.kz").await.unwrap();
+        assert!(defs.len() >= 8, "{}", defs.len());
+        for d in ["olx.pl", "olx.ua", "olx.ro", "olx.bg", "olx.pt", "olx.uz"] {
+            assert!(profile::registry().get(d).unwrap().filters_endpoint(None).unwrap().ends_with("/api/v1/offers/metadata/filters/"), "{d}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod paging_tests {
     use super::*;
     use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
@@ -356,6 +413,29 @@ mod conversion_tests {
 mod live {
     use super::*;
     /// `cargo test -- --ignored live` — hits the real OLX API.
+    /// Live (read-only): the real catalogue of every market parses, and a brand + year filter is accepted by the server.
+    #[tokio::test]
+    #[ignore = "contacts live OLX"]
+    async fn live_filter_catalog_and_attribute_search() {
+        let c = OlxClient::new(None, None).unwrap();
+        for d in ["olx.kz", "olx.pl", "olx.ua", "olx.uz", "olx.ro", "olx.bg", "olx.pt"] {
+            let defs = c.fetch_filter_catalog(d).await.unwrap();
+            assert!(defs.len() > 100, "{d}: {}", defs.len());
+            assert!(defs.iter().all(|x| !x.categories.is_empty()));
+            eprintln!("{d}: {} definitions", defs.len());
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        let defs = c.fetch_filter_catalog("olx.kz").await.unwrap();
+        let brand = defs.iter().find(|d| d.key == "filter_enum_mobile_phone_manufacturer").expect("phone brands");
+        let apple = brand.values.iter().find(|v| v.label == "Apple").expect("Apple").value.clone();
+        let q = |attrs: Vec<(String, String)>| Query { domain: "olx.kz".into(), query: String::new(), category_id: Some(44), attrs, ..Default::default() };
+        let ok = c.search(&q(attrs::query_params(&[attrs::AttrFilter { key: brand.key.clone(), values: vec![apple], ..Default::default() }], Some(44))), 0, 5).await.unwrap();
+        assert!(!ok.is_empty());
+        // the server refuses a filter that does not belong to the category with HTTP 400
+        let e = c.search(&q(vec![("filter_enum_bogus[0]".into(), "1".into())]), 0, 5).await.unwrap_err().to_string();
+        assert!(e.contains("400") || e.contains("filter_enum_bogus"), "{e}");
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_search_filters_and_city() {
