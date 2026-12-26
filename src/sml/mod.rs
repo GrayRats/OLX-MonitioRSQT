@@ -106,7 +106,7 @@ fn plain_tokens(text: &str) -> Vec<String> {
         .map(|w| {
             let digits = w.chars().any(|c| c.is_ascii_digit());
             let tail: String = w.chars().skip_while(char::is_ascii_digit).collect();
-            if digits && !UNITS.contains(&tail.as_str()) && w.chars().all(|c| c.is_ascii_alphanumeric() || latin_twin(c) != c) {
+            if digits && (tail == w || !UNITS.contains(&tail.as_str())) && w.chars().all(|c| c.is_ascii_alphanumeric() || latin_twin(c) != c) {
                 return w.chars().map(latin_twin).collect();
             }
             ALIASES.iter().find(|(a, _)| *a == w).map_or_else(|| w.to_string(), |(_, b)| b.to_string())
@@ -144,6 +144,7 @@ fn features(r: &Row) -> Features {
     let title_numbers: BTreeSet<u64> = f.specs.values().flatten().copied().collect();
     let tw = tokens(&r.title);
     let mut brand = None;
+    let apple = tw.iter().any(|w| w == "apple" || FAMILIES.iter().any(|(x, b)| x == w && *b == "apple"));
     let mut prev: Option<&str> = None;
     let mut loose = BTreeSet::new();
     for w in &tw {
@@ -162,7 +163,9 @@ fn features(r: &Row) -> Features {
             }
         } else if digits && w.is_ascii() {
             let tail = w.trim_start_matches(|c: char| c.is_ascii_digit());
-            if !UNITS.contains(&tail) && !w.starts_with("ddr") {
+            // "m2" is a chip in an Apple ad and square metres anywhere else
+            let area = w == "m2" && !apple;
+            if (tail == w || !UNITS.contains(&tail)) && !area && !w.starts_with("ddr") {
                 // "s21ultra" = "s21 ultra"
                 let (code, variant) = VARIANTS.iter().find_map(|v| w.strip_suffix(v).filter(|c| c.len() > 1 && c.ends_with(|x: char| x.is_ascii_digit())).map(|c| (c, Some(*v)))).unwrap_or((w, None));
                 f.variants.extend(variant.map(str::to_string));
@@ -223,6 +226,9 @@ fn features(r: &Row) -> Features {
         if v.len() == 1 && k != "year" {
             f.specs.entry(k).or_insert(v);
         }
+    }
+    if apple {
+        f.specs.remove("m2");
     }
     f.text = tokens(&description).into_iter().filter(|w| w.chars().count() > 2 && !STOP.contains(&w.as_str())).collect();
     f.brand = brand;
@@ -526,6 +532,17 @@ mod tests {
         let a = Row { description: "есть коробка".into(), city: Some("Алматы".into()), ..ad(1, "PlayStation 5 disc + 2 pads", 200.0) };
         assert_eq!(compare(&a, &Row { listing_id: 2, ..a.clone() }).kind, Kind::SameItem);
         assert_ne!(compare(&a, &Row { listing_id: 2, price: Some(190.0), ..a.clone() }).kind, Kind::SameItem);
+    }
+
+    #[test]
+    fn the_m2_chip_is_not_square_metres() {
+        for (a, b) in [("MacBook Air m2", "Срочно продам макбук эйр м2"), ("MacBook Air 13 M2 256GB", "Макбук Air М2 256 гб")] {
+            assert_eq!(kind(a, b).0, Kind::SameModel, "{a} / {b}");
+        }
+        assert_ne!(kind("MacBook Air M2", "MacBook Air M1").0, Kind::SameModel);
+        assert_eq!(kind("Квартира 54 м2 в центре", "Квартира 54 m2 центр").0, Kind::Similar);
+        let m = compare(&ad(1, "Квартира 54 м2", 1.0), &ad(2, "Квартира 90 м2", 1.0));
+        assert!(!m.differences.is_empty() && m.score < MARKET_SCORE, "{m:?}");
     }
 
     #[test]
