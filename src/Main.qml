@@ -2198,7 +2198,7 @@ ApplicationWindow {
                     published_within_h: shopOnly ? null : [null, 168, 720, 2160, null, extraHours][pubBox.currentIndex],
                     published_from: range ? (pubFromF.text.trim() || null) : null,
                     published_to: range ? (pubToF.text.trim() || null) : null,
-                    attrs: shopOnly ? [] : attrsForSave()
+                    attrs: shopOnly || (classifieds && selCats.length !== 1) ? [] : attrsForSave()
                 }
             }))
         }
