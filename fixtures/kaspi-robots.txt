@@ -1,0 +1,19 @@
+Sitemap: https://obyavleniya.kaspi.kz/sitemap.xml
+
+User-agent: *
+Allow: /*.js
+Allow: /*.css
+Disallow: /app/*
+Disallow: /api/*
+Disallow: /gateway/*
+Disallow: /msg/*
+Disallow: /oauth/*
+Disallow: /*?query
+Disallow: /*sortBy
+Disallow: /*view=
+Disallow: /*&
+Disallow: /?=
+Disallow: /?page=*
+
+User-agent: Yandex
+Disallow: /manage-notifications/*

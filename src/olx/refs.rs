@@ -108,8 +108,8 @@ pub fn build_tree(items: &[FacetItem]) -> Vec<Category> {
 impl OlxClient {
     pub async fn search_cities(&self, domain: &str, name: &str) -> Result<Vec<City>> {
         if self.kind_of(domain) != super::profile::SourceKind::Olx {
-            // Kaspi Shop has a fixed city list (bundled); Kaspi Объявления has no city filter
-            return Ok(if self.kind_of(domain) == super::profile::SourceKind::KaspiShop { crate::kaspi::cities::search(name) } else { vec![] });
+            // the Kaspi sources have fixed city lists (bundled), each with its own ids
+            return Ok(if self.kind_of(domain) == super::profile::SourceKind::KaspiShop { crate::kaspi::cities::search(name) } else { crate::kaspi::cities::classifieds_search(name) });
         }
         let url = self.endpoint(domain, |p| &p.api_cities)?;
         let resp = self.http.get(&url).query(&[("query", name)]).send().await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("поиск города: {0}", &[&crate::errors::net_message(e)])))?;

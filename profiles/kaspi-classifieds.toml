@@ -1,5 +1,6 @@
-# Kaspi Объявления (classifieds board), read from its public HTML pages. robots.txt of the site forbids /api/*
-# and URLs with a query string, so only category pages are fetched and everything else is filtered locally.
+# Kaspi Объявления (classifieds board), read from its public HTML pages. City, category, attributes and words are parts of the
+# page address; robots.txt of the site forbids /api/* and search or sorting in the query string, so the price, the seller
+# type and the publication date are checked locally.
 domain = "obyavleniya.kaspi.kz"
 kind = "kaspi_classifieds"
 country = "kz"
@@ -12,5 +13,10 @@ api_cities = "{SITE}/"
 
 [filters]
 category = "server"
+city = "server"
+region = "none"
+attributes = "server"
+seller_type = "client"
+published = "client"
 price = "client"
 exclude_words = "client"

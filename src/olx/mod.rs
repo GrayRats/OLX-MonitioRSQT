@@ -85,6 +85,8 @@ pub struct Listing {
     /// another unit (e.g. olx.uz `UYE`), otherwise equal to `price`. Server price filters use this.
     pub price_local: Option<f64>,
     pub city: Option<String>,
+    /// What the ad says about the place beyond the city (district), when the source gives it.
+    pub address: Option<String>,
     pub created: Option<String>, // RFC3339
     pub photo: Option<String>,
     /// All photo URLs (400x300), first one equals `photo`.
@@ -150,6 +152,8 @@ struct Param {
 #[derive(Deserialize)]
 struct Loc {
     city: Option<Named>,
+    #[serde(default)]
+    district: Option<Named>,
 }
 #[derive(Deserialize)]
 struct Named {
@@ -183,6 +187,7 @@ pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
                 }
             }
             let attrs = param_attrs(&o.params);
+            let (city, district) = o.location.map_or((None, None), |l| (l.city, l.district));
             Listing {
                 promoted: promoted.contains(&o.id),
                 id: o.id,
@@ -191,7 +196,8 @@ pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
                 price,
                 currency,
                 price_local,
-                city: o.location.and_then(|l| l.city).map(|c| c.name),
+                city: city.map(|c| c.name),
+                address: district.map(|d| d.name).filter(|d| !d.trim().is_empty()),
                 created: o.created_time,
                 photos: o.photos.iter().map(|p| p.link.replace("{width}x{height}", "800x600")).collect(),
                 photo: o.photos.first().map(|p| p.link.replace("{width}x{height}", "400x300")),
@@ -226,11 +232,25 @@ fn param_attrs(params: &[Param]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// One page of results and where the next one starts (`None` = the source has nothing more).
+#[derive(Debug, Clone, Default)]
+pub struct Page {
+    pub items: Vec<Listing>,
+    pub next: Option<u32>,
+}
+
+/// OLX refuses offsets above this.
+const MAX_OFFSET: u32 = 1000;
+
 #[derive(Clone)]
 pub struct OlxClient {
     pub(crate) http: Client,
     /// Pause between reference-data requests (politeness towards production OLX).
     pub ref_delay: Duration,
+    /// First pause of the controlled retries (see [`crate::retry`]).
+    pub retry_base: Duration,
+    /// Spacing of requests per site.
+    pace: std::sync::Arc<crate::retry::Pace>,
     /// Overrides `https://www.<domain>` (tests).
     base_override: Option<String>,
     /// `robots.txt` of the sources that need it (Kaspi Объявления), by base URL.
@@ -248,7 +268,9 @@ impl OlxClient {
         if let Some(p) = proxy.filter(|p| !p.is_empty()) {
             b = b.proxy(reqwest::Proxy::all(p).map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("неверный адрес прокси: {0}", &[&e.without_url()])))?);
         }
-        Ok(Self { http: b.build()?, ref_delay: Duration::from_millis(1000), base_override, robots: Default::default() })
+        // a mock server (tests) needs no politeness
+        let retry_base = Duration::from_millis(if base_override.is_some() { 10 } else { 2000 });
+        Ok(Self { http: b.build()?, ref_delay: Duration::from_millis(1000), retry_base, pace: Default::default(), base_override, robots: Default::default() })
     }
 
     /// Endpoint for `domain` rendered from its profile (`kind` picks the template).
@@ -283,10 +305,29 @@ impl OlxClient {
         profile::registry().get(domain).map(|p| p.kind).unwrap_or_default()
     }
 
+    /// GET with controlled retries and a minimum gap between requests to the same site. Returns `(status, body)`.
+    pub(crate) async fn get_text(&self, domain: &str, build: impl Fn() -> reqwest::RequestBuilder) -> std::result::Result<(reqwest::StatusCode, String), reqwest::Error> {
+        if self.base_override.is_none() {
+            let gap = match self.kind_of(domain) {
+                profile::SourceKind::Olx => Duration::from_millis(700),
+                // `Crawl-delay: 10` in the site's robots.txt
+                profile::SourceKind::KaspiShop => Duration::from_secs(10),
+                profile::SourceKind::KaspiClassifieds => Duration::from_millis(1500),
+            };
+            self.pace.turn(domain, gap).await;
+        }
+        crate::retry::fetch(self.retry_base, build).await
+    }
+
     pub async fn search(&self, q: &Query, offset: u32, limit: u32) -> Result<Vec<Listing>> {
+        Ok(self.page(q, offset, limit).await?.items)
+    }
+
+    /// One page of results, starting at `offset` (always 0 or a value returned as [`Page::next`]).
+    pub async fn page(&self, q: &Query, offset: u32, limit: u32) -> Result<Page> {
         match self.kind_of(&q.domain) {
-            profile::SourceKind::KaspiShop => return self.search_shop(q, offset).await,
-            profile::SourceKind::KaspiClassifieds => return self.search_classifieds(q, offset).await,
+            profile::SourceKind::KaspiShop => return self.shop_page(q, offset).await,
+            profile::SourceKind::KaspiClassifieds => return self.classifieds_page(q, offset).await,
             profile::SourceKind::Olx => {}
         }
         let mut params: Vec<(String, String)> = vec![
@@ -322,19 +363,13 @@ impl OlxClient {
         }
         params.extend(q.attrs.iter().cloned());
         let url = self.endpoint(&q.domain, |p| &p.api_search)?;
-        let resp = self
-            .http
-            .get(&url)
-            .query(&params)
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("OLX: {}", crate::errors::net_message(e)))?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(|e| anyhow::anyhow!("OLX: {}", crate::errors::net_message(e)))?;
+        let (status, body) = self.get_text(&q.domain, || self.http.get(&url).query(&params)).await.map_err(|e| anyhow::anyhow!("OLX: {}", crate::errors::net_message(e)))?;
         if !status.is_success() {
             bail!("{}", crate::errors::http_message("OLX", status, &body));
         }
-        parse_response(&body)
+        let items = parse_response(&body)?;
+        let next = offset + items.len() as u32;
+        Ok(Page { next: (!items.is_empty() && next < MAX_OFFSET).then_some(next), items })
     }
 
     /// Fetch up to `max` listings, paginating.
@@ -346,22 +381,22 @@ impl OlxClient {
             if (out.len() as u32) >= max {
                 break;
             }
-            let page = self.search(q, offset, 50).await?;
-            if page.is_empty() {
-                break;
-            }
-            // Kaspi Shop pages are fixed-size and numbered by `offset / 12`; a card that failed to parse must not shift the next page
-            offset += if self.kind_of(&q.domain) == profile::SourceKind::KaspiShop { crate::kaspi::shop::PAGE_SIZE } else { page.len() as u32 };
+            let Page { items, next } = self.page(q, offset, 50).await?;
             let before = out.len();
-            for l in page {
+            let empty = items.is_empty();
+            for l in items {
                 if !out.iter().any(|x| x.id == l.id) {
                     out.push(l);
                 }
             }
-            if out.len() == before {
+            if out.len() == before && !empty {
                 break; // a whole page of already-seen listings: nothing more to learn
             }
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            // a page may be empty only because the local filters dropped everything on it
+            match next {
+                Some(n) => offset = n,
+                None => break,
+            }
         }
         out.truncate(max as usize);
         Ok(out)

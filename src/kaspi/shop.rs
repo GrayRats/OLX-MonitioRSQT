@@ -1,9 +1,10 @@
 //! Kaspi Shop (kaspi.kz/shop): a product catalogue; one product has many sellers. Requests follow the public
 //! endpoints that the `kaspi-mcp-free` MCP server uses (`/yml/product-view/pl/filters`, see `PROMPT_KASPI_SHOP_RESEARCH.md`).
 //! Kaspi turns away foreign and data-centre addresses (connection reset / HTTP 429): that is reported as an
-//! explained error, never circumvented. The shape of the answer below comes from that source code and was not
-//! confirmed against a live answer from the test network.
-use crate::olx::{Category, Listing, OlxClient, Query, Sort};
+//! explained error, never circumvented. Checked live in December 2026: `…/pl/filters` serves pages 0 and 1 only (HTTP 400
+//! from page 2 on), the pages after that come from `…/pl/results`, whose `data` is the bare list of cards. A price range in
+//! the request is ignored by the server, so the price is checked here.
+use crate::olx::{Category, Listing, OlxClient, Page, Query, Sort};
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 
@@ -34,6 +35,9 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("Pharmacy", "Аптека"),
     ("Office and school supplies", "Канцтовары"),
     ("Gifts and party supplies", "Подарки и праздники"),
+    // ids are positions: only ever append
+    ("Smartphones and gadgets", "Телефоны и гаджеты"),
+    ("Smartphones", "Смартфоны"),
 ];
 
 /// Catalogue as a flat list of categories (ids are positions in [`CATEGORIES`], from 1).
@@ -64,13 +68,15 @@ pub fn params(q: &Query, page: u32) -> Vec<(String, String)> {
         ("sort".into(), sort_param(q.sort).into()),
     ];
     if let Some(code) = q.category_id.and_then(category_code) {
-        p.push(("q".into(), format!(":category:{code}:availableInZones:Magnum_ZONE1")));
+        p.push(("q".into(), format!(":category:{code}")));
     }
     p
 }
 
 /// The public product URL (the API answers with `/p/…`, which only works under `/shop`).
 fn product_url(link: Option<&str>, id: i64) -> String {
+    // `?c=<city>` is the city of the request, not a part of the product's address
+    let link = link.map(|l| l.split(['?', '#']).next().unwrap_or(l));
     match link {
         Some(l) if l.starts_with("http") => l.to_string(),
         Some(l) if l.starts_with("/p/") => format!("https://kaspi.kz/shop{l}"),
@@ -84,6 +90,8 @@ fn text_of(v: &Value) -> Option<String> {
     let t = match v {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
+        // a chain of categories, the most specific one last
+        Value::Array(a) => return a.iter().rev().find_map(text_of),
         Value::Object(o) => ["name", "title", "label"].iter().find_map(|k| o.get(*k)?.as_str())?.to_string(),
         _ => return None,
     };
@@ -107,9 +115,14 @@ fn card_attrs(c: &Value) -> Vec<(String, String)> {
 }
 
 pub fn parse_cards(body: &str) -> Result<Vec<Listing>> {
+    Ok(parse_page(body)?.0)
+}
+
+/// The usable cards of a page and how many cards it had in total.
+fn parse_page(body: &str) -> Result<(Vec<Listing>, usize)> {
     let v: Value = serde_json::from_str(body).map_err(|e| anyhow!("{}: {e}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
-    let cards = v["data"]["cards"].as_array().ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
-    Ok(cards
+    let cards = v["data"]["cards"].as_array().or_else(|| v["data"].as_array()).ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
+    let items = cards
         .iter()
         .filter_map(|c| {
             let id = c["id"].as_i64().or_else(|| c["id"].as_str()?.parse().ok())?;
@@ -124,7 +137,9 @@ pub fn parse_cards(body: &str) -> Result<Vec<Listing>> {
                 currency: price.map(|_| "KZT".to_string()),
                 price_local: price,
                 city: None,
-                created: None,
+                address: None,
+                // when the product appeared in the catalogue: tells a new product from an old one that moved up
+                created: c["createdTime"].as_str().filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()).map(str::to_string),
                 photos: photo.iter().cloned().collect(),
                 photo,
                 promoted: false,
@@ -136,31 +151,36 @@ pub fn parse_cards(body: &str) -> Result<Vec<Listing>> {
                 attrs,
             })
         })
-        .collect())
+        .collect();
+    Ok((items, cards.len()))
+}
+
+/// Is the price inside the wanted range? A card without a price is kept: it cannot be judged.
+fn price_fits(l: &Listing, q: &Query) -> bool {
+    l.price.is_none_or(|p| q.min_price.is_none_or(|m| p >= m) && q.max_price.is_none_or(|m| p <= m))
 }
 
 impl OlxClient {
-    /// One page (12 products). `offset` is the number of products already read.
-    pub async fn search_shop(&self, q: &Query, offset: u32) -> Result<Vec<Listing>> {
-        let url = self.endpoint(&q.domain, |p| &p.api_search)?;
-        let resp = self
-            .http
-            .get(&url)
-            .query(&params(q, offset / PAGE_SIZE))
-            .header("Accept", "application/json")
-            .header("Referer", "https://kaspi.kz/shop/search/")
-            .send()
-            .await
-            .map_err(|e| super::net_error("Kaspi Shop", e))?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(|e| super::net_error("Kaspi Shop", e))?;
+    /// One page (12 products) with the price checked locally. `offset` is the number of products already read.
+    pub(crate) async fn shop_page(&self, q: &Query, offset: u32) -> Result<Page> {
+        let page = offset / PAGE_SIZE;
+        // the first two pages come from the search endpoint, the rest from the endpoint the site itself scrolls with
+        let url = if page < 2 { self.endpoint(&q.domain, |p| &p.api_search)? } else { self.endpoint(&q.domain, |p| &p.api_meta)? };
+        let query = params(q, page);
+        let build = || self.http.get(&url).query(&query).header("Accept", "application/json").header("Referer", "https://kaspi.kz/shop/search/");
+        let (status, body) = self.get_text(&q.domain, build).await.map_err(|e| super::net_error("Kaspi Shop", e))?;
         if status.as_u16() == 429 {
             bail!("{}", crate::i18n::tr("Kaspi Shop отклонил запрос (429): слишком частые запросы или адрес не из Казахстана. Обход блокировки не применяется"));
+        }
+        if status.as_u16() == 400 && page > 0 {
+            return Ok(Page::default()); // the server has no such page: the results end here
         }
         if !status.is_success() {
             bail!("{}", crate::errors::http_message("Kaspi Shop", status, &body));
         }
-        parse_cards(&body)
+        let (mut items, raw) = parse_page(&body)?;
+        items.retain(|l| price_fits(l, q));
+        Ok(Page { items, next: (raw > 0).then_some((page + 1) * PAGE_SIZE) })
     }
 }
 
@@ -196,7 +216,7 @@ mod tests {
         let q = Query { domain: "kaspi.kz".into(), query: "ноутбук".into(), category_id: Some(2), sort: Sort::PriceAsc, ..Default::default() };
         let p: std::collections::HashMap<_, _> = params(&q, 3).into_iter().collect();
         assert_eq!((p["text"].as_str(), p["page"].as_str(), p["sort"].as_str(), p["c"].as_str()), ("ноутбук", "3", "price-asc", DEFAULT_CITY));
-        assert_eq!(p["q"], ":category:Notebooks:availableInZones:Magnum_ZONE1");
+        assert_eq!(p["q"], ":category:Notebooks");
         assert!(!params(&Query::default(), 0).iter().any(|x| x.0 == "q"));
         assert_eq!((category_code(1), category_code(0), category_code(999)), (Some("Computers"), None, None));
         assert_eq!(categories().len(), CATEGORIES.len());
@@ -240,6 +260,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deep_pages_use_the_other_endpoint_the_price_is_checked_here_and_400_ends_the_list() {
+        let srv = MockServer::start().await;
+        let get = |p: &str, n: &str| Mock::given(method("GET")).and(path(p)).and(query_param("page", n));
+        let ok = |b: &str| ResponseTemplate::new(200).set_body_string(b);
+        get("/yml/product-view/pl/filters", "0").respond_with(ok(r#"{"data":{"cards":[{"id":"1","title":"A","unitPrice":100,"category":["Телефоны","Смартфоны"],"createdTime":"2026-01-02T03:04:05.000Z","shopLink":"/p/a-1/?c=710000000"},{"id":"2","title":"B","unitPrice":900}]}}"#)).expect(1).mount(&srv).await;
+        get("/yml/product-view/pl/filters", "1").respond_with(ok(r#"{"data":{"cards":[{"id":"3","title":"C","unitPrice":901}]}}"#)).expect(1).mount(&srv).await;
+        get("/yml/product-view/pl/results", "2").respond_with(ok(r#"{"data":[{"id":"4","title":"D","unitPrice":200}]}"#)).expect(1).mount(&srv).await;
+        get("/yml/product-view/pl/results", "3").respond_with(ResponseTemplate::new(400)).expect(1).mount(&srv).await;
+        let c = OlxClient::new(None, Some(srv.uri())).unwrap();
+        let l = c.search_many(&Query { max_price: Some(500.0), ..q(None) }, 50).await.unwrap();
+        assert_eq!(l.iter().map(|x| x.id).collect::<Vec<_>>(), [1, 4], "a page emptied by the price filter does not end the search");
+        assert_eq!(l[0].url, "https://kaspi.kz/shop/p/a-1/");
+        assert_eq!((l[0].attrs[0].1.as_str(), l[0].created.as_deref()), ("Смартфоны", Some("2026-01-02T03:04:05.000Z")));
+        // a refusal of the very first page is an error, not an empty result
+        let bad = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(400)).mount(&bad).await;
+        assert!(OlxClient::new(None, Some(bad.uri())).unwrap().search(&q(None), 0, 12).await.is_err());
+    }
+
+    #[tokio::test]
     async fn a_429_is_reported_and_not_worked_around() {
         let srv = MockServer::start().await;
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(429)).expect(1).mount(&srv).await;
@@ -259,7 +299,8 @@ mod live_tests {
     async fn live_kaspi_shop() {
         let c = OlxClient::new(None, None).unwrap();
         let q = Query { domain: "kaspi.kz".into(), query: "iphone 15".into(), ..Default::default() };
-        let l = c.search(&q, 0, 12).await.unwrap();
+        let l = c.search_many(&Query { max_price: Some(600_000.0), ..q.clone() }, 30).await.unwrap();
+        assert!(l.len() >= 24 && l.iter().filter_map(|x| x.price).all(|p| p <= 600_000.0), "{} products", l.len());
         eprintln!("{} products, first: {} | {} | {:?} {}", l.len(), l[0].id, l[0].title, l[0].price, l[0].url);
         assert!(!l.is_empty());
     }

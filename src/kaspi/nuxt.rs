@@ -163,8 +163,10 @@ impl<'a> Parser<'a> {
         self.ws()?;
         self.expect(b'{')?;
         self.ws()?;
-        if !self.starts_with(b"return") {
-            return Err("missing return".into());
+        // объекты, на которые в состоянии несколько ссылок, заполняются до `return`: `a.key=1;a["b"]=c;`
+        let prelude = self.i;
+        while !self.starts_with(b"return") {
+            self.assignment(false)?;
         }
         self.i += "return".len();
         // тело запоминаем: аргументы идут позже, поэтому сначала пропускаем выражение
@@ -204,12 +206,66 @@ impl<'a> Parser<'a> {
         args.resize(names.len(), Value::Null);
         self.args = args;
         let end = self.i;
+        // второй проход нужен, если объект вложен в другой раньше, чем заполнен сам
+        for _ in 0..2 {
+            self.i = prelude;
+            self.ws()?;
+            while !self.starts_with(b"return") {
+                self.assignment(true)?;
+            }
+        }
         self.i = body_start;
         self.ws()?;
         let v = self.value(0)?;
         debug_assert!(self.i <= body_end);
         self.i = end;
         Ok(v)
+    }
+
+    /// `name.key=VALUE;` или `name["key"]=VALUE;` перед `return`. При `apply` значение записывается в аргумент `name`.
+    fn assignment(&mut self, apply: bool) -> Result<(), String> {
+        let at = self.i;
+        let bad = || format!("unexpected statement at byte {at}");
+        let name = self.ident().ok_or_else(bad)?;
+        let key = if self.eat(b'.') {
+            self.ident().ok_or_else(bad)?.to_string()
+        } else if self.eat(b'[') {
+            let k = match self.peek() {
+                Some(q @ (b'"' | b'\'')) => self.string(q)?,
+                _ => self.number()?.to_string(),
+            };
+            self.expect(b']')?;
+            k
+        } else {
+            return Err("missing return".into());
+        };
+        self.ws()?;
+        self.expect(b'=')?;
+        if apply {
+            let v = self.value(0)?;
+            let slot = *self.params.get(name).ok_or_else(|| format!("unbound identifier '{name}'"))?;
+            match self.args.get_mut(slot) {
+                Some(Value::Object(o)) => {
+                    o.insert(key, v);
+                }
+                Some(Value::Array(a)) => {
+                    let i: usize = key.parse().map_err(|_| bad())?;
+                    if i > 100_000 {
+                        return Err(bad());
+                    }
+                    if a.len() <= i {
+                        a.resize(i + 1, Value::Null);
+                    }
+                    a[i] = v;
+                }
+                _ => return Err(bad()),
+            }
+        } else {
+            self.skip_value()?;
+        }
+        self.ws()?;
+        self.expect(b';')?;
+        self.ws()
     }
 
     /// Пропустить значение: синтаксис проверяется, имена не подставляются.
@@ -573,6 +629,16 @@ b","\ud800x"]"#).unwrap();
     #[test]
     fn comments_are_ignored() {
         assert_eq!(parse_nuxt("/* x */ [1, // y\n 2]").unwrap(), json!([1, 2]));
+    }
+
+    #[test]
+    fn shared_objects_filled_before_return() {
+        let v = parse_nuxt(r#"window.__NUXT__=(function(a,b,c){b.in=c;c.key="used";c["data"]={x:a};c.n=[1];return {opt:[c],one:b,z:a}}(5,{},{}));"#).unwrap();
+        assert_eq!(v, serde_json::json!({"opt": [{"key": "used", "data": {"x": 5}, "n": [1]}], "one": {"in": {"key": "used", "data": {"x": 5}, "n": [1]}}, "z": 5}));
+        assert_eq!(parse_nuxt(r#"(function(a){a[0]=1;a[2]=3;return a}([]))"#).unwrap(), serde_json::json!([1, null, 3]));
+        for bad in ["(function(a){a.x=1;}({}))", "(function(a){b.x=1;return a}({}))", "(function(a){a.x=1;return a}(5))", "(function(a){alert(1);return a}({}))", "(function(a){a[999999999]=1;return a}([]))"] {
+            assert!(parse_nuxt(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

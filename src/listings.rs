@@ -84,6 +84,8 @@ pub struct Row {
     pub seller: Option<String>,
     pub description: String,
     pub city: Option<String>,
+    /// District or street, when the ad states it.
+    pub address: Option<String>,
     pub created: Option<String>,
     pub first_seen: String,
     pub photo: Option<String>,
@@ -173,7 +175,7 @@ const SELECT: &str = "SELECT l.domain, l.listing_id, l.search_id, l.title, l.url
     a.score, a.verdict, a.summary, a.pros, a.risks, a.hidden_costs, a.cost_level, a.confidence, a.analyzed_at, a.model,
     EXISTS(SELECT 1 FROM favorites fv WHERE fv.domain IS l.domain AND fv.listing_id = l.listing_id) AS fav,
     COALESCE((SELECT m.status FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id = l.listing_id), 'new') AS st,
-    a.meta, l.attrs
+    a.meta, l.attrs, l.address
   FROM listings l
   LEFT JOIN ai_analysis a ON a.domain IS l.domain AND a.listing_id = l.listing_id";
 
@@ -222,6 +224,7 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         favorite: r.get::<_, i64>(29)? != 0,
         status: r.get(30)?,
         attrs: r.get::<_, Option<String>>(32)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        address: r.get(33)?,
         ai,
     })
 }
