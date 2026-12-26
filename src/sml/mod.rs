@@ -181,6 +181,7 @@ fn features(r: &Row) -> Features {
     let tw = words(&r.title);
     let mut brand = None;
     let mut prev: Option<&str> = None;
+    let mut loose = BTreeSet::new();
     for w in &tw {
         let family = FAMILIES.iter().find(|(x, _)| x == w);
         if brand.is_none() {
@@ -193,6 +194,7 @@ fn features(r: &Row) -> Features {
             let measured = w.parse::<f64>().is_ok_and(|n| title_numbers.contains(&milli(n)));
             if let Some(p) = prev.filter(|p| w.len() <= 5 && !measured && (FAMILIES.iter().any(|(x, _)| x == p) || BRANDS.contains(p) || VARIANTS.contains(p))) {
                 f.numbered.insert(format!("{p}{w}"));
+                loose.insert(w.clone());
             }
         } else if digits && w.is_ascii() {
             let tail = w.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -200,14 +202,24 @@ fn features(r: &Row) -> Features {
                 // "s21ultra" = "s21 ultra"
                 let (code, variant) = VARIANTS.iter().find_map(|v| w.strip_suffix(v).filter(|c| c.len() > 1 && c.ends_with(|x: char| x.is_ascii_digit())).map(|c| (c, Some(*v)))).unwrap_or((w, None));
                 f.variants.extend(variant.map(str::to_string));
-                let known = FAMILIES.iter().any(|(x, _)| code.strip_prefix(x).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())));
-                if known { f.numbered.insert(code.to_string()) } else { f.codes.insert(code.to_string()) };
+                match FAMILIES.iter().find(|(x, _)| code.strip_prefix(x).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))) {
+                    Some((family, b)) => {
+                        f.numbered.insert(code.to_string());
+                        f.words.insert(family.to_string());
+                        brand = brand.or_else(|| (!b.is_empty()).then(|| b.to_string()));
+                    }
+                    None => {
+                        f.codes.insert(code.to_string());
+                    }
+                }
             }
         }
         f.accessory |= ACCESSORY.contains(&w.as_str());
         prev = Some(w);
     }
-    f.words = tw.into_iter().filter(|w| !STOP.contains(&w.as_str())).collect();
+    // "ps 5" and "ps5" become the same words: "ps", "ps5"
+    f.words.extend(tw.into_iter().filter(|w| !STOP.contains(&w.as_str()) && !loose.contains(w)));
+    f.words.extend(f.numbered.iter().cloned());
 
     // the ad's own parameters are more reliable than its text
     let mut given: BTreeMap<&'static str, BTreeSet<u64>> = BTreeMap::new();
