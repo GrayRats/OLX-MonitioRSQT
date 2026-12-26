@@ -248,3 +248,19 @@ mod tests {
         assert!(e.contains("429"), "{e}");
     }
 }
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    /// Real site: one page of shop search. `cargo test --lib live_kaspi_shop -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn live_kaspi_shop() {
+        let c = OlxClient::new(None, None).unwrap();
+        let q = Query { domain: "kaspi.kz".into(), query: "iphone 15".into(), ..Default::default() };
+        let l = c.search(&q, 0, 12).await.unwrap();
+        eprintln!("{} products, first: {} | {} | {:?} {}", l.len(), l[0].id, l[0].title, l[0].price, l[0].url);
+        assert!(!l.is_empty());
+    }
+}

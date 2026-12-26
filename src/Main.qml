@@ -1912,6 +1912,7 @@ ApplicationWindow {
         property var selCities: []     // [{id, name}]
         readonly property bool kaspi: domBox.currentText.indexOf("kaspi") >= 0
         readonly property bool classifieds: domBox.currentText === "obyavleniya.kaspi.kz"
+        readonly property bool shopOnly: kaspi && !classifieds
         property var selCats: []       // [{id, name}]
         property var region: null      // {id, name} | null
         readonly property var sortKeys: ["newest", "price_asc", "price_desc", "relevance"]
@@ -1963,7 +1964,7 @@ ApplicationWindow {
             domBox.currentIndex = Math.max(0, appState.domains.indexOf("olx.pl"))
             sortBox.currentIndex = 0; dropsBox.checked = true
             newBox.checked = false; usedBox.checked = false
-            sellerBox.currentIndex = 0; exchBox.currentIndex = 0; pubBox.currentIndex = 0
+            sellerBox.currentIndex = 0; exchBox.currentIndex = 0; pubBox.currentIndex = 0; pubFromF.text = ""; pubToF.text = ""
             selCities = []; selCats = []; region = null; root.cityResults = []; root.cityQueried = false; root.catAll = []
             attrVals = ({}); attrFrom = ({}); attrTo = ({}); root.attrDefs = []; attrsAll = false
             tgtBox.currentIndex = approvedTargets().length > 0 ? 1 : 0
@@ -1984,7 +1985,10 @@ ApplicationWindow {
             newBox.checked = st.indexOf("new") >= 0; usedBox.checked = st.indexOf("used") >= 0
             sellerBox.currentIndex = f.seller === "private" ? 1 : (f.seller === "business" ? 2 : 0)
             exchBox.currentIndex = f.exchange === true ? 1 : (f.exchange === false ? 2 : 0)
-            pubBox.currentIndex = Math.max(0, [0, 24, 168, 720].indexOf(f.published_within_h || 0))
+            pubBox.currentIndex = Math.max(0, [null, 168, 720, 2160].indexOf(f.published_within_h))
+            pubFromF.text = f.published_from || ""
+            pubToF.text = f.published_to || ""
+            if (f.published_from || f.published_to) pubBox.currentIndex = 4
             selCities = (f.cities && f.cities.length) ? f.cities : (s.city_id ? [{ id: s.city_id, name: s.city_name }] : [])
             selCats = (f.categories && f.categories.length) ? f.categories : (s.category_id ? [{ id: s.category_id, name: "#" + s.category_id }] : [])
             region = f.region_id ? { id: f.region_id, name: f.region_name || ("#" + f.region_id) } : null
@@ -2015,7 +2019,9 @@ ApplicationWindow {
                     region_id: region ? region.id : null, region_name: region ? region.name : null,
                     seller: [null, "private", "business"][sellerBox.currentIndex],
                     exchange: [null, true, false][exchBox.currentIndex],
-                    published_within_h: [null, 24, 168, 720][pubBox.currentIndex],
+                    published_within_h: [null, 168, 720, 2160, null][pubBox.currentIndex],
+                    published_from: pubBox.currentIndex === 4 ? (pubFromF.text.trim() || null) : null,
+                    published_to: pubBox.currentIndex === 4 ? (pubToF.text.trim() || null) : null,
                     attrs: attrsForSave()
                 }
             }))
@@ -2224,8 +2230,14 @@ ApplicationWindow {
                 ComboBox { visible: !searchDlg.kaspi; implicitHeight: 36; id: sellerBox; Layout.fillWidth: true; model: [tx("любой"), tx("частное лицо"), tx("компания")] }
                 Label { text: tx("Обмен"); visible: !searchDlg.kaspi }
                 ComboBox { visible: !searchDlg.kaspi; implicitHeight: 36; id: exchBox; Layout.fillWidth: true; model: [tx("не важно"), tx("только обмен"), tx("скрыть обмен")] }
-                Label { text: tx("Опубликовано"); visible: !searchDlg.kaspi }
-                ComboBox { visible: !searchDlg.kaspi; implicitHeight: 36; id: pubBox; Layout.fillWidth: true; model: [tx("за всё время"), tx("за 24 часа"), tx("за 7 дней"), tx("за 30 дней")] }
+                Label { text: tx("Опубликовано"); visible: !searchDlg.shopOnly }
+                ComboBox { visible: !searchDlg.shopOnly; implicitHeight: 36; id: pubBox; Layout.fillWidth: true; model: [tx("за всё время"), tx("за 7 дней"), tx("за 30 дней"), tx("за 3 месяца"), tx("от") + " – " + tx("до")] }
+                RowLayout {
+                    visible: !searchDlg.shopOnly && pubBox.currentIndex === 4
+                    Layout.columnSpan: 2
+                    TextField { implicitHeight: 36; id: pubFromF; Layout.preferredWidth: 140; placeholderText: tx("от") + " DD/MM/YY" }
+                    TextField { implicitHeight: 36; id: pubToF; Layout.preferredWidth: 140; placeholderText: tx("до") + " DD/MM/YY" }
+                }
                 Label { text: tx("Исключить слова") }
                 TextField { implicitHeight: 36; id: exclF; Layout.fillWidth: true; placeholderText: tx("через запятую: etui, case") }
                 Label { text: tx("Сортировка") }

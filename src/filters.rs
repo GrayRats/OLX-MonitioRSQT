@@ -36,6 +36,11 @@ pub struct Filters {
     pub seller: Option<String>,
     #[serde(default)]
     pub published_within_h: Option<i64>,
+    /// Inclusive publication date range (local dates): `DD/MM/YY`, `DD/MM/YYYY` or `YYYY-MM-DD`.
+    #[serde(default)]
+    pub published_from: Option<String>,
+    #[serde(default)]
+    pub published_to: Option<String>,
     /// Category-dependent attributes (brand, model, year…). Searches saved before 0.5 have none.
     #[serde(default)]
     pub attrs: Vec<crate::olx::attrs::AttrFilter>,
@@ -93,6 +98,20 @@ pub fn merge_unique(pages: Vec<Vec<Listing>>) -> Vec<Listing> {
 
 /// Local filters: exclude words always, the rest as configured. Unknown values (e.g. exchange not
 /// stated by the ad) are never used to drop a listing unless the filter explicitly asks for them.
+/// Publication date as typed in the dialog: `DD/MM/YY`, `DD/MM/YYYY` or `YYYY-MM-DD`.
+fn parse_pub_date(s: Option<&str>) -> Option<chrono::NaiveDate> {
+    let s = s?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    for fmt in ["%d/%m/%y", "%d/%m/%Y", "%Y-%m-%d"] {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(s, fmt) {
+            return Some(d);
+        }
+    }
+    None
+}
+
 pub fn apply_client(items: Vec<Listing>, f: &Filters, exclude: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<Listing> {
     let words: Vec<String> = exclude.split(',').map(|w| crate::text::fold(w.trim())).filter(|w| !w.is_empty()).collect();
     items
@@ -119,10 +138,23 @@ pub fn apply_client(items: Vec<Listing>, f: &Filters, exclude: &str, now: chrono
                 return false;
             }
             let created = l.created.as_deref().and_then(|c| chrono::DateTime::parse_from_rfc3339(c).ok());
-            if let (Some(h), Some(created)) = (f.published_within_h, created)
+            if let (Some(h), Some(created)) = (f.published_within_h, created.as_ref())
                 && (now - created.with_timezone(&chrono::Utc)).num_hours() > h
             {
                 return false;
+            }
+            if let Some(created) = created.as_ref() {
+                let d = created.date_naive();
+                if let Some(from) = parse_pub_date(f.published_from.as_deref())
+                    && d < from
+                {
+                    return false;
+                }
+                if let Some(to) = parse_pub_date(f.published_to.as_deref())
+                    && d > to
+                {
+                    return false;
+                }
             }
             true
         })
@@ -183,6 +215,32 @@ mod tests {
         assert_eq!(ids(apply_client(all(), &Filters { published_within_h: Some(24), ..Default::default() }, "", now)), vec![1, 2, 4]);
         assert_eq!(ids(apply_client(all(), &Filters { seller: Some("private".into()), ..Default::default() }, "", now)), vec![1, 2, 3]);
         assert_eq!(ids(apply_client(all(), &Filters::default(), "zamiana, biz", now)), vec![2, 3]);
+    }
+
+    #[test]
+    fn published_date_range_is_inclusive_and_lenient() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-26T12:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let mut a = l(1, "a");
+        a.created = Some("2026-12-20T10:00:00Z".into());
+        let mut b = l(2, "b");
+        b.created = Some("2026-11-01T10:00:00Z".into());
+        let all = || vec![a.clone(), b.clone()];
+        let ids = |v: Vec<Listing>| v.into_iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(ids(apply_client(all(), &Filters { published_from: Some("01/12/2026".into()), ..Default::default() }, "", now)), vec![1]);
+        assert_eq!(ids(apply_client(all(), &Filters { published_to: Some("30/11/2026".into()), ..Default::default() }, "", now)), vec![2]);
+        assert_eq!(
+            ids(apply_client(all(), &Filters { published_from: Some("20/12/2026".into()), published_to: Some("20/12/2026".into()), ..Default::default() }, "", now)),
+            vec![1],
+            "the range ends are inclusive"
+        );
+        assert_eq!(
+            ids(apply_client(all(), &Filters { published_from: Some("basura".into()), ..Default::default() }, "", now)),
+            vec![1, 2],
+            "an unparseable date must not drop everything"
+        );
+        // a listing without a date is never dropped by the range
+        let nodate = l(3, "c");
+        assert_eq!(ids(apply_client(vec![nodate], &Filters { published_from: Some("01/01/2026".into()), ..Default::default() }, "", now)), vec![3]);
     }
 }
 
