@@ -756,7 +756,7 @@ ApplicationWindow {
                 leftPadding: 8
                 rightPadding: 6
                 // an equal share of the bar, but never so narrow that the number or the close button are cut
-                width: Math.max(leftPadding + rightPadding + idLabel.implicitWidth + 80, Math.min(260, tabs.width / tabs.count))
+                width: Math.max(leftPadding + rightPadding + idLabel.implicitWidth + 80, Math.min(260, root.width / tabs.count))
                 Accessible.name: "#" + sid + " " + name
                 ToolTip.visible: hovered && !closeBtn.hovered && nameLabel.truncated
                 ToolTip.delay: 400
