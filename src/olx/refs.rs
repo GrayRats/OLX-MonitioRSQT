@@ -107,6 +107,9 @@ pub fn build_tree(items: &[FacetItem]) -> Vec<Category> {
 
 impl OlxClient {
     pub async fn search_cities(&self, domain: &str, name: &str) -> Result<Vec<City>> {
+        if self.kind_of(domain) != super::profile::SourceKind::Olx {
+            return Ok(vec![]); // the Kaspi sources have no city filter
+        }
         let url = self.endpoint(domain, |p| &p.api_cities)?;
         let resp = self.http.get(&url).query(&[("query", name)]).send().await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("поиск города: {0}", &[&crate::errors::net_message(e)])))?;
         if !resp.status().is_success() {
@@ -139,8 +142,20 @@ impl OlxClient {
         parse_facet(&body, field)
     }
 
+    /// Category tree of a Kaspi source; `None` for OLX markets (they use the facet crawl below).
+    async fn non_olx_categories(&self, domain: &str) -> Option<Result<Vec<Category>>> {
+        match self.kind_of(domain) {
+            super::profile::SourceKind::Olx => None,
+            super::profile::SourceKind::KaspiShop => Some(Ok(crate::kaspi::shop::categories())),
+            super::profile::SourceKind::KaspiClassifieds => Some(self.classifieds_categories(domain).await),
+        }
+    }
+
     /// The marketplace's catalogue of filters (public, one request, ~1 MB).
     pub async fn fetch_filter_catalog(&self, domain: &str) -> Result<Vec<super::attrs::FilterDef>> {
+        if self.kind_of(domain) != super::profile::SourceKind::Olx {
+            return Ok(vec![]); // category attributes come from the OLX filter catalogue only
+        }
         let url = self.endpoint_with(domain, |p, base| p.filters_endpoint(base))?;
         let resp = self.http.get(&url).send().await.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("категории: {0}", &[&crate::errors::net_message(e)])))?;
         let status = resp.status();
@@ -153,12 +168,18 @@ impl OlxClient {
 
     /// Top-level categories only (one request).
     pub async fn root_categories(&self, domain: &str) -> Result<Vec<Category>> {
+        if let Some(r) = self.non_olx_categories(domain).await {
+            return r.map(|v| v.into_iter().filter(|c| c.depth == 1).collect());
+        }
         Ok(build_tree(&self.facet(domain, None, "category_id_1", FACET_LIMIT).await?))
     }
 
     /// Levels 1 and 2 in two requests (OLX only exposes `category_id_1` / `category_id_2` facets,
     /// capped at 199 / 100 items). Deeper levels come from `fetch_subtree` on demand.
     pub async fn fetch_categories(&self, domain: &str) -> Result<Vec<Category>> {
+        if let Some(r) = self.non_olx_categories(domain).await {
+            return r;
+        }
         let roots = self.facet(domain, None, "category_id_1", FACET_LIMIT).await?;
         if roots.is_empty() {
             bail!("{}", crate::i18n::trf("{0}: категории не получены", &[&domain]));
@@ -185,6 +206,10 @@ impl OlxClient {
 
     /// One category with its descendants (at most 100, most populated first).
     pub async fn fetch_subtree(&self, domain: &str, id: i64) -> Result<Vec<Category>> {
+        if self.kind_of(domain) != super::profile::SourceKind::Olx {
+            let _ = id;
+            return Ok(vec![]); // the Kaspi trees are complete after one request
+        }
         let items = self.facet(domain, Some(id), "category_without_exclusions", FACET_LIMIT).await?;
         Ok(items.iter().map(|i| Category { id: i.id, parent_id: None, name: i.label.clone(), path: clean_path(&i.url), depth: segments(&i.url) as i64 }).collect())
     }

@@ -205,6 +205,8 @@ pub fn listing_language(domain: &str) -> &'static str {
         "olx.pt" => "Portuguese",
         "olx.kz" => "Russian or Kazakh",
         "olx.uz" => "Uzbek or Russian",
+        "kaspi.kz" => "Russian or Kazakh",
+        "obyavleniya.kaspi.kz" => "Russian or Kazakh",
         _ => "the local language of the marketplace",
     }
 }

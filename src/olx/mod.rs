@@ -67,6 +67,8 @@ pub struct Query {
     pub seller: Option<String>,
     /// Category attributes already serialised as API query pairs (`filter_enum_model[0]`, `filter_float_motor_year:from`, …).
     pub attrs: Vec<(String, String)>,
+    /// Kaspi Объявления: path of the chosen category page (filled by the core from the stored tree).
+    pub category_path: Option<String>,
     pub sort: Sort,
 }
 
@@ -203,6 +205,8 @@ pub struct OlxClient {
     pub ref_delay: Duration,
     /// Overrides `https://www.<domain>` (tests).
     base_override: Option<String>,
+    /// `robots.txt` of the sources that need it (Kaspi Объявления), by base URL.
+    pub(crate) robots: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<crate::kaspi::robots::Robots>>>>,
 }
 
 
@@ -216,7 +220,7 @@ impl OlxClient {
         if let Some(p) = proxy.filter(|p| !p.is_empty()) {
             b = b.proxy(reqwest::Proxy::all(p).map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("неверный адрес прокси: {0}", &[&e.without_url()])))?);
         }
-        Ok(Self { http: b.build()?, ref_delay: Duration::from_millis(1000), base_override })
+        Ok(Self { http: b.build()?, ref_delay: Duration::from_millis(1000), base_override, robots: Default::default() })
     }
 
     /// Endpoint for `domain` rendered from its profile (`kind` picks the template).
@@ -236,7 +240,27 @@ impl OlxClient {
         }
     }
 
+    /// Site root of `domain` (the test override replaces it), without a trailing slash.
+    pub(crate) fn site_base(&self, domain: &str) -> Result<String> {
+        match profile::registry().get(domain) {
+            Some(p) => Ok(match &self.base_override {
+                Some(b) => b.trim_end_matches('/').to_string(),
+                None => p.site_url()?.trim_end_matches('/').to_string(),
+            }),
+            None => bail!("{}", profile::domain_error(domain)),
+        }
+    }
+
+    pub(crate) fn kind_of(&self, domain: &str) -> profile::SourceKind {
+        profile::registry().get(domain).map(|p| p.kind).unwrap_or_default()
+    }
+
     pub async fn search(&self, q: &Query, offset: u32, limit: u32) -> Result<Vec<Listing>> {
+        match self.kind_of(&q.domain) {
+            profile::SourceKind::KaspiShop => return self.search_shop(q, offset).await,
+            profile::SourceKind::KaspiClassifieds => return self.search_classifieds(q, offset).await,
+            profile::SourceKind::Olx => {}
+        }
         let mut params: Vec<(String, String)> = vec![
             ("query".into(), q.query.clone()),
             ("offset".into(), offset.to_string()),
@@ -320,7 +344,7 @@ mod tests {
     use super::*;
     #[test]
     fn parses_real_fixtures() {
-        for d in &domains() {
+        for d in domains().iter().filter(|d| profile::registry().get(d).is_some_and(|p| p.kind == profile::SourceKind::Olx)) {
             let body = std::fs::read_to_string(format!("{}/fixtures/{d}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
             let l = parse_response(&body).unwrap_or_else(|e| panic!("{d}: {e}"));
             assert!(!l.is_empty(), "{d}");

@@ -1910,6 +1910,8 @@ ApplicationWindow {
 
         property int editId: 0
         property var selCities: []     // [{id, name}]
+        readonly property bool kaspi: domBox.currentText.indexOf("kaspi") >= 0
+        readonly property bool classifieds: domBox.currentText === "obyavleniya.kaspi.kz"
         property var selCats: []       // [{id, name}]
         property var region: null      // {id, name} | null
         readonly property var sortKeys: ["newest", "price_asc", "price_desc", "relevance"]
@@ -2054,8 +2056,9 @@ ApplicationWindow {
                     TextField { implicitHeight: 36; id: maxF; Layout.fillWidth: true; placeholderText: tx("макс") }
                 }
 
-                Label { text: tx("Города"); Layout.alignment: Qt.AlignTop }
+                Label { text: tx("Города"); Layout.alignment: Qt.AlignTop; visible: !searchDlg.kaspi }
                 ColumnLayout {
+                    visible: !searchDlg.kaspi
                     Layout.fillWidth: true
                     spacing: 6
 
@@ -2153,8 +2156,8 @@ ApplicationWindow {
                         }
                     }
                 }
-                Label { text: tx("Радиус, км") }
-                TextField { implicitHeight: 36; id: distF; Layout.fillWidth: true; placeholderText: tx("для выбранных городов") }
+                Label { text: tx("Радиус, км"); visible: !searchDlg.kaspi }
+                TextField { visible: !searchDlg.kaspi; implicitHeight: 36; id: distF; Layout.fillWidth: true; placeholderText: tx("для выбранных городов") }
 
                 Label { text: tx("Категории") }
                 RowLayout {
@@ -2166,9 +2169,12 @@ ApplicationWindow {
                     }
                     IconButton { glyph: "list"; text: tx("Выбрать…"); onClicked: catDlg.openFor(domBox.currentText) }
                 }
+                Item { visible: searchDlg.classifieds; implicitWidth: 1; implicitHeight: 1 }
+                Label { visible: searchDlg.classifieds && searchDlg.selCats.length === 0; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.bad; text: tx("Для Kaspi Объявлений выберите категорию") }
 
-                Label { text: tx("Характеристики"); Layout.alignment: Qt.AlignTop }
+                Label { text: tx("Характеристики"); Layout.alignment: Qt.AlignTop; visible: !searchDlg.kaspi }
                 ColumnLayout {
+                    visible: !searchDlg.kaspi
                     Layout.fillWidth: true
                     spacing: 6
                     RowLayout {
@@ -2208,18 +2214,18 @@ ApplicationWindow {
                     IconButton { visible: searchDlg.attrGroups.length > 8; glyph: searchDlg.attrsAll ? "chevron-up" : "chevron-down"; text: searchDlg.attrsAll ? tx("Свернуть") : tx("Показать все") + " (" + searchDlg.attrGroups.length + ")"; onClicked: searchDlg.attrsAll = !searchDlg.attrsAll }
                 }
 
-                Label { text: tx("Состояние"); visible: root.attrState }
+                Label { text: tx("Состояние"); visible: root.attrState && !searchDlg.kaspi }
                 RowLayout {
-                    visible: root.attrState
+                    visible: root.attrState && !searchDlg.kaspi
                     TCheck { id: newBox; text: tx("Новый") }
                     TCheck { id: usedBox; text: tx("Б.У.") }
                 }
-                Label { text: tx("Продавец") }
-                ComboBox { implicitHeight: 36; id: sellerBox; Layout.fillWidth: true; model: [tx("любой"), tx("частное лицо"), tx("компания")] }
-                Label { text: tx("Обмен") }
-                ComboBox { implicitHeight: 36; id: exchBox; Layout.fillWidth: true; model: [tx("не важно"), tx("только обмен"), tx("скрыть обмен")] }
-                Label { text: tx("Опубликовано") }
-                ComboBox { implicitHeight: 36; id: pubBox; Layout.fillWidth: true; model: [tx("за всё время"), tx("за 24 часа"), tx("за 7 дней"), tx("за 30 дней")] }
+                Label { text: tx("Продавец"); visible: !searchDlg.kaspi }
+                ComboBox { visible: !searchDlg.kaspi; implicitHeight: 36; id: sellerBox; Layout.fillWidth: true; model: [tx("любой"), tx("частное лицо"), tx("компания")] }
+                Label { text: tx("Обмен"); visible: !searchDlg.kaspi }
+                ComboBox { visible: !searchDlg.kaspi; implicitHeight: 36; id: exchBox; Layout.fillWidth: true; model: [tx("не важно"), tx("только обмен"), tx("скрыть обмен")] }
+                Label { text: tx("Опубликовано"); visible: !searchDlg.kaspi }
+                ComboBox { visible: !searchDlg.kaspi; implicitHeight: 36; id: pubBox; Layout.fillWidth: true; model: [tx("за всё время"), tx("за 24 часа"), tx("за 7 дней"), tx("за 30 дней")] }
                 Label { text: tx("Исключить слова") }
                 TextField { implicitHeight: 36; id: exclF; Layout.fillWidth: true; placeholderText: tx("через запятую: etui, case") }
                 Label { text: tx("Сортировка") }

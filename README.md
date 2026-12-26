@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md) · [Polski](README.pl.md)
 
-> Version 0.5.0 · [CHANGELOG](CHANGELOG.md) · [testing and an honest list of what is not verified](docs/TESTING.md) · [OLX.kz research](docs/RESEARCH-OLX-KZ.md)
+> Version 0.6.0 · [CHANGELOG](CHANGELOG.md) · [testing and an honest list of what is not verified](docs/TESTING.md) · [OLX.kz research](docs/RESEARCH-OLX-KZ.md)
 
 A Rust server that watches OLX searches and sends new listings to Telegram, with a Qt Quick GUI (the official [Qt Bridge for Rust](https://github.com/qt/qtbridge-rust), Qt ≥ 6.10, tested on 6.12.1). Optional AI scoring of listings (MCP, OpenAI-compatible APIs or a local Ollama), XLSX/CSV export, four themes and four interface languages (English, Русский, Українська, Polski).
 
@@ -52,7 +52,7 @@ First run: Telegram tab → add a bot (token from @BotFather) → send the bot `
 * Search history, price drops, exclude words, city + radius, price filter.
 
 ### Marketplaces, categories, filters
-* Marketplaces are TOML profiles (`profiles/*.toml`): olx.pl, olx.ua, olx.ro, olx.bg, olx.pt, olx.kz, olx.uz. A new market is a new file, no code changes. `olx.by` does not exist and is blocked; olx.ba and olx.com.br are not supported.
+* Marketplaces are TOML profiles (`profiles/*.toml`): olx.pl, olx.ua, olx.ro, olx.bg, olx.pt, olx.kz, olx.uz, plus **kaspi.kz** (Kaspi Shop: text, price, fixed category list) and **obyavleniya.kaspi.kz** (Kaspi Classifieds: category required, first page of a category, `robots.txt` obeyed, text and price filtered locally). Kaspi sources have no cities, attributes or condition filters. A new market is a new file, no code changes. `olx.by` does not exist and is blocked; olx.ba and olx.com.br are not supported.
 * Cities (autocomplete, with district), categories (levels 1–2 in one request, deeper levels on demand).
 * Filters: price, several cities + radius, region, several categories, condition (new/used), seller type, publication window, exchange, exclude words (diacritics-insensitive).
 * **Category attributes (v0.5):** brand, model, year, mileage, memory, rooms, area… The list comes from the marketplace's own public filter catalogue, so it is different for every category and market. Lists accept several values (OR), numbers take a range, choices are validated before saving, old searches keep working. A condition filter is offered only where the marketplace has one (not for real estate). Evidence and gap analysis: [docs/RESEARCH-OLX-KZ.md](docs/RESEARCH-OLX-KZ.md).

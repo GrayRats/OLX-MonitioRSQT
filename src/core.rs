@@ -159,6 +159,14 @@ impl Core {
     /// Drop the condition filter from requests for categories that do not have one: the marketplace answers
     /// HTTP 400 ("filter_enum_state not applicable") instead of ignoring it. Without a catalogue nothing is dropped.
     async fn adapt_queries(&self, domain: &str, queries: &mut [crate::olx::Query]) {
+        // Kaspi Объявления reads a category *page*: the path comes from the stored tree
+        if self.olx.kind_of(domain) == crate::olx::profile::SourceKind::KaspiClassifieds {
+            let tree = self.store.categories(domain, None).unwrap_or_default();
+            for q in queries.iter_mut() {
+                q.category_path = q.category_id.and_then(|id| tree.iter().find(|c| c.id == id)).map(|c| c.path.clone());
+            }
+            return;
+        }
         if queries.iter().all(|q| q.states.is_empty()) {
             return;
         }
@@ -472,6 +480,19 @@ impl Core {
             bail!("{}", crate::i18n::trf("{0} (доступны: {1})", &[&crate::olx::profile::domain_error(&i.domain), &crate::olx::domains().join(", ")]));
         }
         let mut filters = i.filters.clone();
+        let kind = self.olx.kind_of(&i.domain);
+        if kind != crate::olx::profile::SourceKind::Olx {
+            // the Kaspi sources have no city, region, condition, exchange or attribute filters: never store them
+            filters.cities.clear();
+            filters.region_id = None;
+            filters.region_name = None;
+            filters.states.clear();
+            filters.exchange = None;
+            filters.attrs.clear();
+        }
+        if kind == crate::olx::profile::SourceKind::KaspiClassifieds && filters.categories.is_empty() {
+            bail!("{}", crate::i18n::tr("Для Kaspi Объявлений выберите категорию"));
+        }
         // ids from another marketplace must never leak into this one
         for c in &filters.cities {
             if !self.store.city_known(&i.domain, c.id)? && !self.store.city_in_use(&i.domain, c.id)? {
@@ -885,6 +906,37 @@ mod tests {
         assert!(core.save_search(mk("olx.pl")).await.is_ok());
         let e = core.save_search(mk("olx.kz")).await.unwrap_err().to_string();
         assert!(e.contains("неизвестен для площадки olx.kz"), "{e}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kaspi_classifieds_search_needs_a_category_drops_olx_only_filters_and_reads_the_category_page() {
+        use wiremock::matchers::{method, path};
+        let srv = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/robots.txt")).respond_with(ResponseTemplate::new(200).set_body_string("User-agent: *\nDisallow: /api/\n")).mount(&srv).await;
+        let page = r#"<script>window.__NUXT__=(function(){return {pinia:{search:{listing:{adverts:[{id:1,alias:"a",title:"Ноутбук",price:"78 000 ₸",region:"Астана"},{id:2,title:"Ноутбук 2",price:"90 000 ₸"}]}}}}}());</script>"#;
+        Mock::given(method("GET")).and(path("/elektronika/noutbuki/")).respond_with(ResponseTemplate::new(200).set_body_string(page)).expect(1).mount(&srv).await;
+        let store = Store::memory().unwrap();
+        let c = |id, parent_id, name: &str, path: &str, depth| crate::olx::Category { id, parent_id, name: name.into(), path: path.into(), depth };
+        store.replace_categories("obyavleniya.kaspi.kz", &[c(100_005, None, "Электроника", "/elektronika", 1), c(268, Some(100_005), "Ноутбуки", "/elektronika/noutbuki", 2)]).unwrap();
+        let core = Core::new(store, OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
+        let mk = |cats: Vec<i64>| SearchInput {
+            domain: "obyavleniya.kaspi.kz".into(),
+            query: "ноутбук".into(),
+            filters: Filters {
+                categories: cats.into_iter().map(|id| filters::CategoryRef { id, name: id.to_string() }).collect(),
+                cities: vec![filters::CityRef { id: 5, name: "A".into() }],
+                states: vec!["new".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = core.save_search(mk(vec![])).await.unwrap_err().to_string();
+        assert!(e.contains("выберите категорию"), "{e}");
+        let id = core.save_search(mk(vec![268])).await.unwrap();
+        let s = core.store.search(id).unwrap().unwrap();
+        assert!(s.filters.cities.is_empty() && s.filters.states.is_empty(), "OLX-only filters are not stored for Kaspi");
+        core.run_search_inner(&s).await.unwrap();
+        assert_eq!(core.store.recent_listings(id, 10).unwrap().len(), 2);
     }
 
     fn kz_catalog_body() -> String {

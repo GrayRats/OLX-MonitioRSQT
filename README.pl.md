@@ -2,7 +2,7 @@
 
 [English](README.md) · [Русский](README.ru.md) · **Polski**
 
-> Wersja 0.5.0 · [CHANGELOG](CHANGELOG.md) · [testy i uczciwa lista tego, czego nie sprawdzono](docs/TESTING.md) · [badanie OLX.kz](docs/RESEARCH-OLX-KZ.md)
+> Wersja 0.6.0 · [CHANGELOG](CHANGELOG.md) · [testy i uczciwa lista tego, czego nie sprawdzono](docs/TESTING.md) · [badanie OLX.kz](docs/RESEARCH-OLX-KZ.md)
 
 Serwer w Rust, który śledzi wyszukiwania na OLX i wysyła nowe ogłoszenia do Telegramu, z interfejsem Qt Quick (oficjalny [Qt Bridge for Rust](https://github.com/qt/qtbridge-rust), Qt ≥ 6.10, sprawdzone na 6.12.1). Opcjonalna ocena ogłoszeń przez AI (MCP, API zgodne z OpenAI lub lokalna Ollama), eksport do XLSX/CSV, cztery motywy i cztery języki interfejsu (English, Русский, Українська, Polski).
 
@@ -52,7 +52,7 @@ Pierwsze uruchomienie: karta Telegram → dodaj bota (token od @BotFather) → n
 * Obniżki cen, wyrazy wykluczające, miasto + promień, filtr ceny.
 
 ### Serwisy, kategorie, filtry
-* Serwisy to profile TOML (`profiles/*.toml`): olx.pl, olx.ua, olx.ro, olx.bg, olx.pt, olx.kz, olx.uz. Nowy rynek to nowy plik, bez zmian w kodzie. `olx.by` nie istnieje i jest zablokowany; olx.ba i olx.com.br nie są obsługiwane.
+* Serwisy to profile TOML (`profiles/*.toml`): olx.pl, olx.ua, olx.ro, olx.bg, olx.pt, olx.kz, olx.uz oraz **kaspi.kz** (Kaspi Shop: tekst, cena, stała lista kategorii) i **obyavleniya.kaspi.kz** (Kaspi Ogłoszenia: kategoria wymagana, pierwsza strona kategorii, `robots.txt` jest przestrzegany, tekst i cena filtrowane lokalnie). Kaspi nie ma miast, atrybutów ani filtra stanu. Nowy rynek to nowy plik, bez zmian w kodzie. `olx.by` nie istnieje i jest zablokowany; olx.ba i olx.com.br nie są obsługiwane.
 * Miasta (podpowiedzi, z powiatem), kategorie (poziomy 1–2 jednym zapytaniem, głębsze na żądanie).
 * Filtry: cena, kilka miast + promień, region, kilka kategorii, stan (nowy/używany), typ sprzedawcy, okres publikacji, zamiana, wyrazy wykluczające (bez rozróżniania znaków diakrytycznych).
 * **Cechy kategorii (v0.5):** marka, model, rok, przebieg, pamięć, pokoje, powierzchnia… Lista pochodzi z publicznego katalogu filtrów samego serwisu, więc dla każdej kategorii i rynku jest inna. Przy listach można wybrać kilka wartości (LUB), dla liczb podaje się zakres; wybór jest sprawdzany przed zapisem, a stare wyszukiwania działają jak dotąd. Filtr stanu jest oferowany tylko tam, gdzie serwis go ma (nie ma go w nieruchomościach). Dowody i analiza luk: [docs/RESEARCH-OLX-KZ.md](docs/RESEARCH-OLX-KZ.md).
