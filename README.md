@@ -1,94 +1,83 @@
 # OLX Radar
 
-> Версия 0.2.0 · [CHANGELOG](CHANGELOG.md) · [тестирование и честный список непроверенного](docs/TESTING.md)
+**English** · [Русский](README.ru.md) · [Polski](README.pl.md)
 
-## Быстрый старт
-```sh
-cargo run --release                  # окно (Qt 6.10+; проверено на 6.12.1)
-cargo run --release -- --headless    # сервер без окна (графическая сессия не нужна, остановка — Ctrl+C)
-cargo test                           # ≈110 тестов, без сети
-```
-Первый запуск: вкладка Telegram → добавить бота (токен от @BotFather) → написать боту `/start` → подтвердить чат → вкладка «Поиски» → «Новый поиск» → выбрать получателя. Первый прогон поиска только запоминает объявления.
+> Version 0.5.0 · [CHANGELOG](CHANGELOG.md) · [testing and an honest list of what is not verified](docs/TESTING.md) · [OLX.kz research](docs/RESEARCH-OLX-KZ.md)
 
-Rust-сервер слежения за объявлениями OLX + Qt Quick GUI (официальный [Qt Bridge for Rust](https://github.com/qt/qtbridge-rust), Qt ≥ 6.10, проверено на 6.12.1) + уведомления в Telegram (бот и/или чат).
+A Rust server that watches OLX searches and sends new listings to Telegram, with a Qt Quick GUI (the official [Qt Bridge for Rust](https://github.com/qt/qtbridge-rust), Qt ≥ 6.10, tested on 6.12.1). Optional AI scoring of listings (MCP, OpenAI-compatible APIs or a local Ollama), XLSX/CSV export, four themes and four interface languages (English, Русский, Українська, Polski).
 
-## Запуск и переменные окружения
-`cargo build --no-default-features` — сборка без Qt (только сервер). `OLX_RADAR_BOT_TOKEN=123:ABC cargo run -- --headless` — зарегистрировать бота из окружения (токен не попадает в аргументы командной строки).
+## Screenshots
+All screenshots use demo data and a local test server; no real listings, accounts or keys are shown.
 
-| Переменная | Назначение |
+| | |
 |---|---|
-| `OLX_RADAR_HOME` | каталог данных (по умолчанию `~/.local/share/olx-radar`: база `olx-radar.db` с правами 0600 — в ней токены ботов — и пользовательские профили `profiles/*.toml`) |
-| `OLX_RADAR_PROXY` | прокси для запросов к OLX (`http://`, `socks5://`) |
-| `OLX_RADAR_OFFLINE=1` | не ходить на OLX и в Telegram (планировщик и боты выключены); для тестов и демонстраций |
-| `OLX_RADAR_BOT_TOKEN` | зарегистрировать бота при старте |
-| `QT_SCALE_FACTOR` | масштаб интерфейса (имеет приоритет над настройкой в приложении) |
-| `RUST_LOG` | уровень журнала, по умолчанию `olx_radar=info` |
+| ![Searches](docs/screenshots/searches.png)<br>**Searches** — one card per search; *Results* opens it in its own tab | ![Listings with bulk actions](docs/screenshots/listings-bulk.png)<br>**Listings** — checkboxes, select-all, bulk action bar (export, favorites, status, links, AI comparison, Telegram, delete) |
+| ![Favorites](docs/screenshots/favorites.png)<br>**Favorites** — global, shared by all searches | ![Listing card](docs/screenshots/listing-card.png)<br>**Listing card** — price history, AI score and how it was produced |
+| ![AI Setup Center](docs/screenshots/ai-setup-center.png)<br>**AI Setup Center** — connection test, model discovery, “local” badge | ![Model test](docs/screenshots/ai-model-test.png)<br>**Model test and parameters** — only the parameters the provider supports |
+| ![Diagnostics](docs/screenshots/diagnostics.png)<br>**Diagnostics** — cause, fix steps and technical details of API / MCP / Telegram errors | ![Help](docs/screenshots/help.png)<br>**Help** — searchable, linked topics behind every “?” |
+| ![Search attributes](docs/screenshots/search-attributes.png)<br>**Category attributes** — brand, model, year, ranges, multi-select | ![Settings](docs/screenshots/settings.png)<br>**Settings** — themes, language, hints, deleted listings |
 
-**Лицензия не выбрана**: файла LICENSE нет, `Cargo.toml` помечен `publish = false`. Перед публикацией выберите лицензию. Фикстуры в `fixtures/` обезличены; прежние версии файлов остаются в истории git, поэтому для публичной версии репозиторий лучше создать заново.
+## Quick start
+```sh
+cargo run --release                  # window (Qt 6.10+; tested on 6.12.1)
+cargo run --release -- --headless    # server without a window (no graphical session needed, stop with Ctrl+C)
+cargo test                           # ~220 tests, no network
+```
+First run: Telegram tab → add a bot (token from @BotFather) → send the bot `/start` → approve the chat → Searches → *New search* → choose the recipient. The first run of a search only remembers the current listings.
 
-## Telegram: Bot ID / Chat ID
-* Для отправки нужен **токен** бота (@BotFather). Одного Bot ID недостаточно: он берётся из токена и проверяется через `getMe`.
-* Чат: напишите боту `/start` — чат появится в GUI как «ожидает», подтвердите его. Или введите Chat ID вручную.
-* Команды выполняют только подтверждённые чаты: `/add [домен] запрос | мин-макс | город,км`, `/list`, `/search`, `/pause ID`, `/resume ID`, `/del ID`, `/id`.
-* Новые команды: `/favorites` (избранное), `/fav pl:123`, `/top [N]` (лучшие по AI-оценке), `/ai pl:123` (анализ; если его нет — ставится в очередь и результат приходит в чат), `/price pl:123` (история цены), `/export [csv|xlsx] [all|rated|ai]` (файл с объявлениями, не чаще раза в минуту). ID объявления (`pl:123`) указан внизу каждого уведомления; под уведомлением есть кнопки «⭐ В избранное» и «🤖 Анализ».
-* **Чат видит только данные своих поисков** (тех, что привязаны к нему): `/top`, `/favorites`, `/ai`, `/price`, `/export` и кнопки не покажут и не изменят объявления чужих поисков; чат без поисков не видит ничего.
-* Уведомления: новое объявление, снижение цены, повторное появление (объявление вернулось в выдачу после 48 ч отсутствия), AI-оценка не ниже порога (по умолчанию 80), высокий риск (оценка ниже 20 или высокие скрытые затраты). С AI-блоком: оценка, вердикт, кратко, преимущества, риски, скрытые затраты. Каждый тип включается и выключается на вкладке Telegram. Если AI ещё не успел оценить объявление, сначала приходит обычное уведомление, а оценка — отдельным сообщением.
-* Каждый поиск привязан к паре (бот, чат). Можно несколько ботов и чатов.
+`cargo build --no-default-features` builds the server without Qt. `OLX_RADAR_BOT_TOKEN=123:ABC cargo run -- --headless` registers a bot from the environment (the token never appears in command-line arguments).
 
-## Поведение
-* Первый прогон поиска только запоминает объявления (без уведомлений).
-* «Новое» определяется по ID объявления и дате создания: новее самого свежего из запомненных на первом прогоне (по времени OLX, не по часам компьютера, так что неверные системные часы уведомления не теряют). Объявление, просто поднятое наверх выдачи, новым не считается. Изменение фильтров сбрасывает первый прогон; смена названия, интервала или получателя — нет.
-* Объявление помечается отправленным только после успешного `sendMessage`; при ошибке повторяется. 429 учитывает `retry_after`.
-* Уведомления о снижении цены, исключающие слова, город + радиус, фильтр цены.
-* При запуске накопленные команды бота пропускаются (нет повторного выполнения старых `/del`).
+| Variable | Purpose |
+|---|---|
+| `OLX_RADAR_HOME` | data directory (default `~/.local/share/olx-radar`: the database `olx-radar.db`, mode 0600 because it holds bot tokens, and user profiles `profiles/*.toml`) |
+| `OLX_RADAR_PROXY` | proxy for OLX requests (`http://`, `socks5://`) |
+| `OLX_RADAR_OFFLINE=1` | do not contact OLX or Telegram (scheduler and bots off); for tests and demos |
+| `OLX_RADAR_BOT_TOKEN` | register a bot at startup |
+| `QT_SCALE_FACTOR` | interface scale (overrides the in-app setting) |
+| `RUST_LOG` | log level, default `olx_radar=info` |
 
-## Площадки, справочники и фильтры (v0.2)
-* Площадки описываются профилями `profiles/*.toml` (домен, страна, язык, валюта, URL-шаблоны, какие фильтры серверные/клиентские). Новый рынок = новый файл в `profiles/` или в `~/.local/share/olx-radar/profiles/`, без правки кода. Плейсхолдеры в шаблонах: `{OLX} {TLD} {DOMAIN} {COUNTRY} {LANG} {SITE} {CITY} {CITY_ID} {REGION} {CATEGORY} {CATEGORY_ID} {QUERY} {MIN_PRICE} {MAX_PRICE} {RADIUS} {EXCLUDE_WORDS}`.
-* Города — автопоиск OLX (кэш в SQLite, различаются по району); категории — уровни 1–2 одним запросом, глубже по кнопке «▸ подкатегории» (API отдаёт не более 100 самых популярных). ID привязаны к домену и не переносятся между площадками.
-* Фильтры: цена, несколько городов + радиус, регион, несколько категорий, состояние (новый/Б.У.), тип продавца, срок публикации, обмен, исключающие слова. На сервере: цена, город/радиус, регион, категория, состояние, тип продавца. Локально: срок публикации, обмен, исключающие слова. **Обмен** определяется только по явному признаку в объявлении (универсального поля в API нет), иначе «неизвестно».
-* Схема БД версионируется (`PRAGMA user_version`); перед апгрейдом создаётся копия `olx-radar.db.bak-vN` (0600).
+**No licence is chosen**: there is no LICENSE file and `Cargo.toml` has `publish = false`. Pick a licence before publishing.
 
-## Таблица объявлений и AI-анализ (v0.2)
-* Вкладка «Найденные объявления»: один ряд на объявление (дедуп между поисками), 13 столбцов, сортировка по заголовку, ширина — перетаскиванием границы, видимость/порядок — «Столбцы…», быстрые фильтры и статистика (всего / оценено AI / шорт-лист AI ≥ 80 / высокий риск затрат), карточка по двойному клику, контекстное меню. Настройки таблицы хранятся в БД.
-* AI — **необязательный**: по умолчанию выключен, без него мониторинг работает как раньше. Вкладка «AI-анализ»: провайдер **MCP** (stdio-команда или HTTP-адрес; вызывается инструмент `analyze_listing` с аргументами `listing`, `instructions`, `prompt`, `response_schema`), **OpenAI-совместимый API** (LM Studio, llama.cpp, vLLM, OpenAI…) или **Ollama**. API-ключ берётся из переменной окружения, имя которой вы указываете; сам ключ нигде не хранится.
-* Провайдеру уходят только публичные данные объявления: название, цена, состояние, город, дата, описание (без HTML, до 4000 символов), признак «компания», история цены. Имя продавца, ссылки на фото и ваши данные не отправляются. Если провайдер внешний (OpenAI и т. п.), это данные объявлений OLX, которые покидают ваш компьютер; для полной приватности используйте локальную модель.
-* Анализируются только объявления, найденные монитором; новые и (по настройке) подешевевшие ставятся в очередь автоматически, вручную — из контекстного меню или карточки. Очередь хранится в БД: после перезапуска работа продолжается; одно объявление не анализируется параллельно дважды; ошибки повторяются 3 раза с задержкой 30/60/120 с, затем остаются в списке ошибок.
-* Ответ модели проверяется: JSON извлекается из текста, оценка ограничивается 0–100, **вердикт всегда вычисляется из оценки** по таблице (90–100 очень выгодное … 0–19 высокий риск), списки обрезаются; непригодный ответ — ошибка задачи, а не выдуманная оценка. Кэш: повторный вызов только при изменении текста объявления или модели (снижение цены и ручной запрос анализируют заново).
-* Модели с «размышлениями» (например Qwen3): включите «Отключить режим размышлений» или увеличьте лимит токенов, иначе ответ может не уместиться. Качество русского текста зависит от модели: у слабых/сильно квантованных моделей в ответах бывают вкрапления других языков.
-* Для тестов и демонстраций: `OLX_RADAR_OFFLINE=1` отключает планировщик и ботов (OLX и Telegram), AI-движок продолжает работать.
+## Features
+### Telegram
+* A **bot token** is required (Bot ID alone is not enough; it is derived from the token and verified with `getMe`). Chat: send the bot `/start`, then approve the chat in the GUI, or enter a Chat ID by hand.
+* Commands work only from approved chats: `/add [domain] query | min-max | city,km`, `/list`, `/search`, `/pause ID`, `/resume ID`, `/del ID`, `/id`, `/favorites`, `/fav pl:123`, `/top [N]`, `/ai pl:123`, `/price pl:123`, `/export [csv|xlsx] [all|rated|ai]`. The listing ID (`pl:123`) is at the bottom of every notification, which also has “⭐ Favorite” and “🤖 Analyze” buttons.
+* **A chat sees only the data of its own searches.**
+* Notifications: new listing, price drop, listing back in the results (after 48 h), AI score above a threshold, high risk. Each type can be switched on or off. Images can be attached by URL (nothing is downloaded).
+* Messages follow the interface language.
 
-## Экспорт (XLSX / CSV)
-Кнопка «Экспорт…» на вкладке «Найденные объявления». Режимы: все объявления / текущая выборка (с учётом фильтров) / выбранные строки / только AI ≥ 80 / с AI-анализом / без AI-анализа. Столбцы выбираются (по умолчанию как в таблице; дополнительно «Продавец» и «Ссылка»). Экспорт не обрезается на 5000 строк, как окно таблицы.
-* **XLSX**: листы «Объявления» (автоширина, автофильтр, закреплённая шапка, цена и дата — настоящими числом и датой, условное форматирование оценки AI, гиперссылка в названии), «AI-анализ», «История цен», «Статистика».
-* **CSV**: UTF-8 (BOM по выбору — Excel без него ломает кириллицу), разделитель `,` / `;` / табуляция, корректное экранирование кавычек и переносов строк.
-* Безопасность: заголовки и описания пишут посторонние люди. В XLSX всё — обычный текст, формулы не создаются; в CSV текст, начинающийся с `=`, `+`, `-`, `@`, получает ведущий `'` (иначе Excel/LibreOffice выполнили бы его как формулу).
+### Behaviour
+* The first run of a search only remembers listings. “New” is decided by listing ID and creation time (OLX's clock, not yours).
+* A listing is marked as sent only after `sendMessage` succeeded; failures are retried. 429 honours `retry_after`.
+* Search history, price drops, exclude words, city + radius, price filter.
 
-## Интерфейс, язык и настройки (v0.2)
-* Весь интерфейс, подтверждения, ошибки и уведомления — на русском. Сетевые ошибки объясняются по-человечески (нет соединения, тайм-аут, лимиты запросов, типовые ответы Telegram) и не содержат адресов и токенов. Тест `tests/ui_strings.rs` не даёт английским сообщениям вернуться.
-* Строка состояния показывает, чем занято приложение: проверка поисков, AI-анализ (в работе / в очереди), фоновые операции. На карточке поиска — метка «проверяется…».
-* Вкладка «Настройки»: масштаб интерфейса 75–200 % (применяется при следующем запуске; переменная `QT_SCALE_FACTOR` имеет приоритет), сброс настроек таблицы, сведения о программе. Размер окна и открытая вкладка запоминаются.
+### Marketplaces, categories, filters
+* Marketplaces are TOML profiles (`profiles/*.toml`): olx.pl, olx.ua, olx.ro, olx.bg, olx.pt, olx.kz, olx.uz. A new market is a new file, no code changes. `olx.by` does not exist and is blocked; olx.ba and olx.com.br are not supported.
+* Cities (autocomplete, with district), categories (levels 1–2 in one request, deeper levels on demand).
+* Filters: price, several cities + radius, region, several categories, condition (new/used), seller type, publication window, exchange, exclude words (diacritics-insensitive).
+* **Category attributes (v0.5):** brand, model, year, mileage, memory, rooms, area… The list comes from the marketplace's own public filter catalogue, so it is different for every category and market. Lists accept several values (OR), numbers take a range, choices are validated before saving, old searches keep working. A condition filter is offered only where the marketplace has one (not for real estate). Evidence and gap analysis: [docs/RESEARCH-OLX-KZ.md](docs/RESEARCH-OLX-KZ.md).
 
-## Массовые действия, темы, язык и вкладки (v0.3)
-* **Флажки** в первом столбце таблицы, «выбрать все» в шапке (выбирает всю текущую выборку), `Ctrl+A`, `Esc` — снять выбор. Выбор переживает сортировку и фильтры; если часть отмеченных скрыта фильтром, это написано в панели.
-* **Панель действий** появляется, как только что-то отмечено: Экспорт · В избранное / Из избранного · Статус · Копировать ссылки · Открыть ссылки · Сравнить AI · Отправить в TG · Удалить · Снять выбор. Удаление просит подтверждения и скрывает объявления из всех списков; поиски перестают их обновлять и слать уведомления; вернуть — «Настройки → Удалённые объявления».
-* **Отправка в Telegram**: каждое объявление уходит в чат своего поиска (если у поиска нет чата, но подтверждён ровно один чат — в него). Ошибки показываются по каждому объявлению.
-* **Вкладки поисков**: кнопка «Результаты» (или двойной щелчок по поиску) открывает вкладку с результатами этого поиска. Вкладка «Поиски» — общий список. Избранное и статусы общие.
-* **Темы** и **язык** — «Настройки → Внешний вид»; применяются сразу и сохраняются. Языки: Русский, English, Українська, Polski. Тексты хранятся в `assets/i18n/{en,uk,pl}.json` (ключ — русский текст); новый язык — новый файл и строка в `i18n::LANGUAGES`.
+### Listings table and bulk actions
+* One row per listing (deduplicated across searches), 14 columns, sorting, column order/width/visibility, quick filters, statistics, a card with images (optional) and price history.
+* **Checkbox selection** that survives sorting and filtering, select-all for the current selection, and a bulk bar: export, favorites, status (New / Watching / Contacted / Rejected / Done), copy and open links, **AI comparison** of 2–6 listings, **send to Telegram**, **delete** (hides the listing and stops searches from refreshing it; history is kept, restore in Settings). Partial errors are reported per listing.
+* One tab per opened search; open tabs, the current page, theme and language are remembered.
 
-## Характеристики категорий в поиске (v0.5)
-В окне поиска («Правка поиска» → «Характеристики») после выбора одной категории появляются её характеристики, полученные с самого сайта: марка, модель, год, пробег, память, операционная система и т. д. Для списков можно отметить несколько значений (сайт ищет любое из них), для чисел — задать диапазон. Выбор проверяется до сохранения и хранится в поиске; старые поиски работают как раньше. Подробности и доказательства — `docs/RESEARCH-OLX-KZ.md`.
+### AI (optional)
+* Off by default; monitoring works without it. Providers: **MCP** (stdio command or HTTP; tool `analyze_listing`, comparison tool `compare_listings`), **OpenAI-compatible API** (LM Studio, llama.cpp, vLLM, OpenAI…), **Ollama**. The API key is read from an environment variable you name; the key itself is never stored.
+* **AI Setup Center**: connection test with model / MCP-tool discovery, model test, parameters (temperature, Top P, max tokens, context window, structured output, thinking mode — shown only when the provider supports them), timeout/retries/concurrency/rate, configuration profiles, system-prompt editor with restore, model comparison on one listing (quality, speed, cost when prices are known), usage statistics, model catalog, queue, a “local” badge for fully local setups.
+* Only public listing data is sent (title, price, condition, city, date, description, company flag, price history); the seller's name is not. The score (0–100) is a recommendation of the model, not a guarantee. The verdict is always computed from the score by a fixed table; invalid answers become job errors, never invented scores. The answer language follows the interface language.
 
-## Диагностика, AI Setup Center и справка (v0.4)
-* **Вкладка «Диагностика»** собирает ошибки AI (API), MCP и Telegram: причина, шаги исправления, технические подробности, повторения. «Повторить» заново проверяет подключение, «Копировать» создаёт отчёт для поддержки. Ключи, токены и пароли в отчётах заменены на `***`.
-* **Вкладка AI**: подключение (с проверкой и списком моделей / инструментов MCP), модель и параметры (только те, что поддерживает провайдер), профили, системный промпт, сравнение моделей, статистика, каталог моделей, очередь. Ключ API не хранится: указывается имя переменной окружения.
-* **Справка**: значок «?» рядом с разделами и настройками; поиск по справке; можно отключить в «Настройки → Внешний вид → Обучающие подсказки».
-* Верхнее меню — значки (Поиски, Найденные, Избранное, вкладки поисков, AI, Диагностика, Telegram, Настройки); названия — во всплывающих подсказках.
+### Diagnostics and help
+* **Diagnostics** collects API / MCP / Telegram errors: title, cause (including the server's own reason), fix steps, HTTP code, endpoint, stage, server response, time and repeat counter; filter, *Repeat*, copy a report. Keys, tokens and passwords are masked (`***`) everywhere.
+* **Help**: a “?” beside sections and settings opens searchable, linked topics; hints can be turned off in Settings.
 
-## Поддержка сайтов
-olx.pl, olx.ua, olx.ro, olx.bg, olx.pt, olx.kz, olx.uz (общий JSON API `/api/v1/offers`).
-**Не поддерживаются:** olx.ba (другой API, из olx-mcp) и olx.com.br (HTML-скрапинг, из olx-monitor).
+### Export
+XLSX (sheets: Listings, AI analysis, Price history, Statistics; typed numbers and dates, conditional formatting, hyperlinks) and CSV (UTF-8 with optional BOM, `,` `;` or tab). Modes: all / current selection / selected rows / AI ≥ 80 / with AI / without AI. Formula injection is neutralised.
 
-## Тесты
-`cargo test` (mock OLX/Telegram, реальные фикстуры) · `cargo test -- --ignored live` (реальный OLX).
+### Interface
+Four themes — White-Blue-Green (default), Gruvbox Light (Sepia), Discord Dark, Black OLED — and four languages — English, Русский, Українська, Polski — switchable at run time. Translations live in `assets/i18n/{en,uk,pl}.json` (the key is the Russian text); a test refuses untranslated text.
 
-Источники идей: nikuscs/olx-tracker (API, схема), OLXRadar, olx-monitor, olx-mcp.
+## Development
+* `cargo test` — mock OLX/Telegram/AI servers, real fixtures; `cargo test -- --ignored live` — real OLX (read-only).
+* Database migrations are versioned (`PRAGMA user_version`); a backup `olx-radar.db.bak-vN` is made before an upgrade.
+* Ideas and algorithms from open MIT projects are listed in `NOTICE`: nikuscs/olx-tracker, OLXRadar, olx-monitor, olx-mcp.

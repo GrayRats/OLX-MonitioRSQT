@@ -353,7 +353,7 @@ pub fn classify(f: &Failure) -> Event {
         kind: kind.id.into(),
         title: tr(kind.title),
         cause,
-        steps: kind.fix.lines().map(tr).collect(),
+        steps: tr(kind.fix).lines().map(str::to_string).collect(),
         status: f.status,
         code: f.code.clone().unwrap_or_default(),
         endpoint: clean_endpoint(&f.endpoint),
@@ -435,7 +435,7 @@ impl Store {
             // show the history in the language that is active now
             if let Some(k) = KINDS.iter().find(|k| k.id == e.kind) {
                 e.title = tr(k.title);
-                e.steps = k.fix.lines().map(tr).collect();
+                e.steps = tr(k.fix).lines().map(str::to_string).collect();
             }
         }
         Ok(out)
@@ -591,6 +591,20 @@ mod tests {
         assert!(text.contains("[API]") && text.contains("[TELEGRAM]") && text.contains("boom"));
         assert_eq!(st.diag_clear().unwrap(), 3);
         assert!(st.diag_list(None, 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fix_steps_are_translated_as_a_whole_and_keep_their_count() {
+        for k in KINDS {
+            let ru = k.fix.lines().count();
+            for lang in ["en", "uk", "pl"] {
+                let t = crate::i18n::tr_in(lang, k.fix);
+                assert_eq!(t.lines().count(), ru, "{} in {lang}", k.id);
+                if lang == "en" {
+                    assert_ne!(t, k.fix, "{} has no English text", k.id);
+                }
+            }
+        }
     }
 
     #[test]
