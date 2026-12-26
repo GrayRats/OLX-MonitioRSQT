@@ -69,6 +69,8 @@ pub struct Query {
     pub attrs: Vec<(String, String)>,
     /// Kaspi Объявления: path of the chosen category page (filled by the core from the stored tree).
     pub category_path: Option<String>,
+    /// Kaspi Объявления: readable chain of the chosen category (`Электроника › Компьютеры › Ноутбуки`), shown as an ad parameter.
+    pub category_label: Option<String>,
     pub sort: Sort,
 }
 
@@ -95,6 +97,8 @@ pub struct Listing {
     pub business: Option<bool>,
     pub seller: Option<String>,
     pub description: Option<String>,
+    /// The ad's own parameters as `(name, value)` (rooms, area, floor, brand…); price, condition and exchange are separate fields.
+    pub attrs: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +143,8 @@ struct User {
 struct Param {
     key: String,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     value: serde_json::Value,
 }
 #[derive(Deserialize)]
@@ -176,6 +182,7 @@ pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
                     _ => {}
                 }
             }
+            let attrs = param_attrs(&o.params);
             Listing {
                 promoted: promoted.contains(&o.id),
                 id: o.id,
@@ -193,9 +200,29 @@ pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
                 business: o.business,
                 seller: o.user.and_then(|u| u.name),
                 description: o.description,
+                attrs,
             }
         })
         .collect())
+}
+
+/// Readable `(name, value)` pairs of the ad's parameters (bounded: an ad is untrusted input).
+fn param_attrs(params: &[Param]) -> Vec<(String, String)> {
+    params
+        .iter()
+        .filter(|p| !matches!(p.key.as_str(), "price" | "state" | "exchange"))
+        .filter_map(|p| {
+            let name = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty())?;
+            let v = &p.value;
+            let text = v.get("label").and_then(|x| x.as_str()).map(str::to_string)
+                .or_else(|| v.get("value").and_then(|x| x.as_f64()).map(|n| n.to_string()))
+                .or_else(|| v.get("key").and_then(|x| x.as_str()).map(str::to_string))
+                .or_else(|| v.as_str().map(str::to_string))?;
+            let text = text.trim();
+            (!text.is_empty()).then(|| (name.chars().take(80).collect(), text.chars().take(160).collect()))
+        })
+        .take(40)
+        .collect()
 }
 
 #[derive(Clone)]
@@ -342,6 +369,21 @@ impl OlxClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_ads_own_parameters_are_kept_as_name_value_pairs() {
+        let body = r#"{"data":[{"id":1,"title":"a","url":"u","params":[
+          {"key":"price","name":"Цена","value":{"value":100,"currency":"KZT"}},
+          {"key":"state","name":"Состояние","value":{"key":"used","label":"Б/у"}},
+          {"key":"rooms","name":"Количество комнат","type":"select","value":{"key":"2","label":"2"}},
+          {"key":"m","name":"Общая площадь","type":"input","value":{"key":"54","label":"54 м²"}},
+          {"key":"floor","name":"Этаж","value":{"value":5}},
+          {"key":"noname","value":{"label":"x"}},
+          {"key":"empty","name":"Пусто","value":{"label":" "}}]}],"metadata":{}}"#;
+        let l = parse_response(body).unwrap();
+        assert_eq!(l[0].attrs, [("Количество комнат".to_string(), "2".to_string()), ("Общая площадь".into(), "54 м²".into()), ("Этаж".into(), "5".into())]);
+        assert_eq!((l[0].price, l[0].state.as_deref()), (Some(100.0), Some("used")));
+    }
+
     #[test]
     fn parses_real_fixtures() {
         for d in domains().iter().filter(|d| profile::registry().get(d).is_some_and(|p| p.kind == profile::SourceKind::Olx)) {

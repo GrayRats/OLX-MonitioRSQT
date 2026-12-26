@@ -63,7 +63,7 @@ impl Engine {
         }
         let history = self.store.price_history_of(row.search_id, row.listing_id)?;
         let settings = AiSettings::load(&self.store);
-        let req = super::build_request_for(&settings, super::listing_payload(&row, &history));
+        let req = super::build_request_for(&settings, super::with_search_context(super::listing_payload(&row, &history), super::search_context(&self.store, row.search_id)));
         let started = Instant::now();
         let mut usage = super::setup::Usage { provider: settings.provider.clone(), model: model.clone(), kind: "analyze".into(), profile: super::setup::active_profile(&self.store), ..Default::default() };
         let done = match provider.complete(&req).await {

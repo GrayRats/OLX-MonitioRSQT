@@ -79,6 +79,41 @@ fn product_url(link: Option<&str>, id: i64) -> String {
     }
 }
 
+/// A text field of a card that may be a string, a number or an object with a name.
+fn text_of(v: &Value) -> Option<String> {
+    let t = match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Object(o) => ["name", "title", "label"].iter().find_map(|k| o.get(*k)?.as_str())?.to_string(),
+        _ => return None,
+    };
+    let t = t.trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+
+/// What a search card tells about a product (brand, category, rating, offers, price details, delivery).
+fn card_attrs(c: &Value, price: Option<f64>) -> Vec<(String, String)> {
+    let mut a: Vec<(String, String)> = vec![];
+    let mut put = |k: &str, v: Option<String>| {
+        if let Some(v) = v {
+            a.push((k.to_string(), v));
+        }
+    };
+    put("Бренд", text_of(&c["brand"]));
+    put("Категория", text_of(&c["category"]));
+    put("Рейтинг", c["rating"].as_f64().map(|r| format!("{r:.1}")));
+    put("Отзывов", c["reviewsQuantity"].as_i64().map(|n| n.to_string()));
+    if let (Some(list), Some(now)) = (c["unitPrice"].as_f64(), price)
+        && list > now
+    {
+        put("Цена без скидки", Some(format!("{list:.0}")));
+    }
+    put("Цена с бонусами", c["priceMinusBonus"].as_f64().map(|p| format!("{p:.0}")));
+    put("Доставка", text_of(&c["deliveryDuration"]));
+    put("Лучшее предложение", text_of(&c["bestMerchant"]));
+    a
+}
+
 pub fn parse_cards(body: &str) -> Result<Vec<Listing>> {
     let v: Value = serde_json::from_str(body).map_err(|e| anyhow!("{}: {e}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
     let cards = v["data"]["cards"].as_array().ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
@@ -88,16 +123,7 @@ pub fn parse_cards(body: &str) -> Result<Vec<Listing>> {
             let id = c["id"].as_i64().or_else(|| c["id"].as_str()?.parse().ok())?;
             let price = c["unitSalePrice"].as_f64().or_else(|| c["unitPrice"].as_f64());
             let photo = c["previewImages"][0].as_object().and_then(|i| ["medium", "large", "small"].iter().find_map(|k| i.get(*k)?.as_str())).map(str::to_string);
-            let mut notes = vec![];
-            if let Some(b) = c["brand"].as_str().filter(|b| !b.is_empty()) {
-                notes.push(format!("{}: {b}", crate::i18n::tr("Бренд")));
-            }
-            if let Some(r) = c["rating"].as_f64() {
-                notes.push(format!("{}: {r:.1} ({})", crate::i18n::tr("Рейтинг"), c["reviewsQuantity"].as_i64().unwrap_or(0)));
-            }
-            if let Some(m) = c["bestMerchant"].as_str().filter(|m| !m.is_empty()) {
-                notes.push(format!("{}: {m}", crate::i18n::tr("Лучшее предложение")));
-            }
+            let attrs = card_attrs(c, price);
             Some(Listing {
                 id,
                 title: c["title"].as_str()?.to_string(),
@@ -114,7 +140,8 @@ pub fn parse_cards(body: &str) -> Result<Vec<Listing>> {
                 exchange: None,
                 business: None,
                 seller: None,
-                description: (!notes.is_empty()).then(|| notes.join(" · ")),
+                description: None,
+                attrs,
             })
         })
         .collect())
@@ -159,7 +186,9 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert_eq!((l[0].id, l[0].price, l[0].currency.as_deref(), l[0].url.as_str()), (101, Some(250000.0), Some("KZT"), "https://kaspi.kz/shop/p/noutbuk-x-101/"));
         assert_eq!(l[0].photo.as_deref(), Some("https://img/1.jpg"));
-        assert!(l[0].description.as_deref().unwrap().contains("Acme") && l[0].description.as_deref().unwrap().contains("4.8"));
+        let a = |i: usize, k: &str| l[i].attrs.iter().find(|x| x.0 == k).map(|x| x.1.clone());
+        assert_eq!((a(0, "Бренд").as_deref(), a(0, "Рейтинг").as_deref(), a(0, "Отзывов").as_deref(), a(0, "Лучшее предложение").as_deref(), a(0, "Цена без скидки").as_deref()), (Some("Acme"), Some("4.8"), Some("31"), Some("Shop A"), Some("260000")));
+        assert!(l[1].attrs.is_empty(), "nothing is invented for a bare card");
         assert_eq!((l[1].price, l[1].url.as_str()), (Some(1500.0), "https://kaspi.kz/shop/p/chehol-102/"));
         assert!(parse_cards("{}").is_err() && parse_cards("<html>").is_err());
     }

@@ -44,7 +44,7 @@ pub fn parse_price(s: &str) -> Option<f64> {
 }
 
 /// Adverts of a category page (`pinia.search.listing.adverts`). The seller's name is never read.
-pub fn parse_adverts(state: &Value, base: &str) -> Vec<Listing> {
+pub fn parse_adverts(state: &Value, base: &str, category: Option<&str>) -> Vec<Listing> {
     state["pinia"]["search"]["listing"]["adverts"]
         .as_array()
         .map(|a| {
@@ -54,6 +54,7 @@ pub fn parse_adverts(state: &Value, base: &str) -> Vec<Listing> {
                     let title = x["title"].as_str()?.to_string();
                     let alias = x["alias"].as_str().filter(|s| !s.is_empty());
                     let price = x["price"].as_str().and_then(parse_price);
+                    let attrs = advert_attrs(x, category);
                     let photo = x["photoUrl"].as_str().filter(|u| u.starts_with("https://")).map(str::to_string);
                     Some(Listing {
                         id,
@@ -75,11 +76,37 @@ pub fn parse_adverts(state: &Value, base: &str) -> Vec<Listing> {
                         business: x["owner"]["kaspiAccount"]["isBusiness"].as_bool(),
                         seller: None,
                         description: x["text"].as_str().map(str::to_string),
+                        attrs,
                     })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// What the list page tells about an advert (the seller's name and account are never taken).
+fn advert_attrs(x: &Value, category: Option<&str>) -> Vec<(String, String)> {
+    let mut a: Vec<(String, String)> = vec![];
+    let mut put = |k: &str, v: Option<String>| {
+        if let Some(v) = v.filter(|v| !v.trim().is_empty()) {
+            a.push((k.to_string(), v));
+        }
+    };
+    put("Категория", category.map(str::to_string));
+    put("Регион", x["region"].as_str().map(str::to_string));
+    put(
+        "Тип цены",
+        match x["priceType"].as_str() {
+            Some("contract") => Some("Договорная".to_string()),
+            Some("free") => Some("Бесплатно".to_string()),
+            Some("price") => Some("Фиксированная".to_string()),
+            _ => None,
+        },
+    );
+    put("Продавец", x["owner"]["kaspiAccount"]["isBusiness"].as_bool().map(|b| if b { "Компания" } else { "Частное лицо" }.to_string()));
+    put("Фото", x["photoNumber"].as_i64().map(|n| n.to_string()));
+    put("Поднято", x["appliedServices"]["up"].as_str().map(str::to_string));
+    a
 }
 
 /// Local text and price filters (the site's own would need a query string).
@@ -150,7 +177,7 @@ impl OlxClient {
         };
         let html = self.kaspi_page(&q.domain, &format!("/{}/", path.trim_matches('/'))).await?;
         let base = self.site_base(&q.domain)?;
-        Ok(apply_local(parse_adverts(&extract_state(&html)?, &base), q))
+        Ok(apply_local(parse_adverts(&extract_state(&html)?, &base, q.category_label.as_deref()), q))
     }
 }
 
@@ -186,12 +213,17 @@ mod tests {
         assert_eq!(parse_price("1\u{a0}300\u{202f}000 ₸"), Some(1_300_000.0));
         assert_eq!(parse_price("Договорная"), None);
         let state = json!({"pinia": {"search": {"listing": {"adverts": [
-            {"id": 1, "alias": "asus-noutbuk", "title": "Ноутбук ASUS", "text": "8 ГБ, SSD", "price": "78 000 ₸", "region": "Астана", "date": "2026-12-26T16:35:19+05:00", "photoUrl": "https://cdn.example/1.jpg", "isPromoted": false, "owner": {"name": "Secret Name", "kaspiAccount": {"isBusiness": true}}},
-            {"id": 2, "alias": "", "title": "Ноутбук Acer", "text": "", "price": "Договорная", "region": "Алматы", "date": "2026-12-26T10:00:00+05:00", "owner": {"kaspiAccount": {"isBusiness": false}}},
+            {"id": 1, "alias": "asus-noutbuk", "title": "Ноутбук ASUS", "text": "8 ГБ, SSD", "price": "78 000 ₸", "priceType": "price", "photoNumber": 5, "appliedServices": {"up": "2026-12-26T16:35:19+05:00"}, "region": "Астана", "date": "2026-12-26T16:35:19+05:00", "photoUrl": "https://cdn.example/1.jpg", "isPromoted": false, "owner": {"name": "Secret Name", "kaspiAccount": {"isBusiness": true}}},
+            {"id": 2, "alias": "", "title": "Ноутбук Acer", "text": "", "price": "Договорная", "priceType": "contract", "region": "Алматы", "date": "2026-12-26T10:00:00+05:00", "owner": {"kaspiAccount": {"isBusiness": false}}},
             {"id": 3, "title": "Чехол", "price": "1 500 ₸", "region": "Астана"},
             {"title": "no id"}]}}}});
-        let all = parse_adverts(&state, "https://obyavleniya.kaspi.kz");
+        let all = parse_adverts(&state, "https://obyavleniya.kaspi.kz", Some("Электроника › Ноутбуки"));
         assert_eq!(all.len(), 3);
+        let a = |l: &Listing, k: &str| l.attrs.iter().find(|x| x.0 == k).map(|x| x.1.clone());
+        assert_eq!((a(&all[0], "Категория").as_deref(), a(&all[0], "Регион").as_deref(), a(&all[0], "Тип цены").as_deref(), a(&all[0], "Продавец").as_deref(), a(&all[0], "Фото").as_deref()), (Some("Электроника › Ноутбуки"), Some("Астана"), Some("Фиксированная"), Some("Компания"), Some("5")));
+        assert_eq!(a(&all[0], "Поднято").as_deref(), Some("2026-12-26T16:35:19+05:00"));
+        assert!(!all[0].attrs.iter().any(|x| x.1.contains("Secret")), "the owner's name is never a parameter");
+        assert_eq!(a(&all[1], "Тип цены").as_deref(), Some("Договорная"));
         assert_eq!((all[0].url.as_str(), all[0].price, all[0].currency.as_deref(), all[0].business, all[0].seller.clone()), ("https://obyavleniya.kaspi.kz/a/asus-noutbuk-1", Some(78000.0), Some("KZT"), Some(true), None), "the owner's name is not kept");
         assert_eq!((all[1].url.as_str(), all[1].price, all[1].currency.clone()), ("https://obyavleniya.kaspi.kz/a/2", None, None));
         let q = |text: &str, min: Option<f64>, max: Option<f64>| Query { query: text.into(), min_price: min, max_price: max, ..Default::default() };

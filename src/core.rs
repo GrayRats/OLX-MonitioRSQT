@@ -163,7 +163,18 @@ impl Core {
         if self.olx.kind_of(domain) == crate::olx::profile::SourceKind::KaspiClassifieds {
             let tree = self.store.categories(domain, None).unwrap_or_default();
             for q in queries.iter_mut() {
-                q.category_path = q.category_id.and_then(|id| tree.iter().find(|c| c.id == id)).map(|c| c.path.clone());
+                let chain = |id: i64| {
+                    let (mut names, mut cur) = (vec![], tree.iter().find(|c| c.id == id));
+                    while let Some(c) = cur {
+                        names.push(c.name.clone());
+                        cur = c.parent_id.and_then(|p| tree.iter().find(|x| x.id == p));
+                    }
+                    names.reverse();
+                    names.join(" › ")
+                };
+                let found = q.category_id.and_then(|id| tree.iter().find(|c| c.id == id));
+                q.category_path = found.map(|c| c.path.clone());
+                q.category_label = found.map(|c| chain(c.id)).filter(|s| !s.is_empty());
             }
             return;
         }

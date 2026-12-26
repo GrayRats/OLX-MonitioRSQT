@@ -2750,6 +2750,26 @@ ApplicationWindow {
                     }
                 }
 
+                Label { text: tx("Параметры"); font.bold: true; visible: card.d && card.d.row.attrs.length > 0 }
+                GridLayout {
+                    visible: card.d && card.d.row.attrs.length > 0
+                    Layout.fillWidth: true
+                    columns: 2
+                    columnSpacing: 12
+                    rowSpacing: 2
+                    Repeater {
+                        model: card.d ? card.d.row.attrs : []
+                        delegate: Item {
+                            required property var modelData
+                            Layout.columnSpan: 2
+                            Layout.fillWidth: true
+                            implicitHeight: pv.implicitHeight
+                            Label { id: pk; width: Math.min(220, parent.width * 0.4); elide: Text.ElideRight; opacity: 0.7; text: tx(modelData[0]) }
+                            Label { id: pv; x: pk.width + 12; width: parent.width - x; wrapMode: Text.Wrap; text: tx(modelData[1]) }
+                        }
+                    }
+                }
+
                 Label { text: tx("Описание"); font.bold: true }
                 Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.description_text !== "" ? card.d.description_text : tx("Описание отсутствует") }
             }

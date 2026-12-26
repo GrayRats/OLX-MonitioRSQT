@@ -76,6 +76,7 @@ pub fn build_queries(s: &crate::store::Search) -> anyhow::Result<Vec<Query>> {
                 seller: f.seller.clone(),
                 attrs: crate::olx::attrs::query_params(&f.attrs, *k),
                 category_path: None,
+                category_label: None,
                 // polling always reads newest-first, whatever sort the user picked
                 sort: Sort::Newest,
             });

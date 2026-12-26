@@ -1,7 +1,7 @@
 //! "Compare AI": one request with several listings, answered in free text in the interface language.
 //! Uses the same providers as the scoring (`Kind::Compare` switches off the score schema and makes an
 //! MCP provider call its comparison tool). The answer is shown to the user, never stored as a score.
-use super::{AnalysisRequest, Kind, answer_language, listing_payload};
+use super::{AnalysisRequest, Kind, answer_language, listing_payload, search_context, with_search_context};
 use crate::listings::Row;
 use crate::store::Store;
 use anyhow::{Result, bail};
@@ -25,7 +25,15 @@ Answer in {language}.";
 /// Build the request for already loaded rows (their order is the numbering in the answer).
 pub type RowWithHistory = (Row, Vec<(String, Option<f64>)>);
 
+/// The buyer's search criteria of the search each row came from (index = row index), when known.
+pub type Contexts = Vec<Option<serde_json::Value>>;
+
 pub fn build_request(rows: &[RowWithHistory], lang: &str) -> Result<AnalysisRequest> {
+    build_request_with(rows, &[], lang)
+}
+
+/// Like [`build_request`] with the search criteria of each row (missing entries = none).
+pub fn build_request_with(rows: &[RowWithHistory], ctx: &[Option<serde_json::Value>], lang: &str) -> Result<AnalysisRequest> {
     if rows.len() < MIN_LISTINGS {
         bail!("{}", crate::i18n::trf("Для сравнения нужно минимум {0} объявления", &[&MIN_LISTINGS]));
     }
@@ -36,7 +44,7 @@ pub fn build_request(rows: &[RowWithHistory], lang: &str) -> Result<AnalysisRequ
         .iter()
         .enumerate()
         .map(|(i, (r, h))| {
-            let mut p = listing_payload(r, h);
+            let mut p = with_search_context(listing_payload(r, h), ctx.get(i).cloned().flatten());
             if let Some(d) = p["description"].as_str() {
                 p["description"] = json!(d.chars().take(DESCRIPTION_CHARS).collect::<String>());
             }
@@ -46,8 +54,9 @@ pub fn build_request(rows: &[RowWithHistory], lang: &str) -> Result<AnalysisRequ
         .collect();
     let listing = json!({ "listings": items });
     let user = format!(
-        "Listings to compare (JSON):\n{}\n\nIMPORTANT: write the answer in {}.\n{}",
+        "Listings to compare (JSON):\n{}\n\n{}\n\nIMPORTANT: write the answer in {}.\n{}",
         serde_json::to_string_pretty(&listing)?,
+        super::CONTEXT_HINT,
         answer_language(lang),
         super::translate_line(lang)
     );
@@ -69,7 +78,8 @@ pub async fn compare(store: &Store, keys: &[String]) -> Result<String> {
         let history = store.listing_details(&r.domain, r.listing_id)?.map(|d| d.history).unwrap_or_default();
         full.push((r, history));
     }
-    let req = build_request(&full, crate::i18n::lang())?;
+    let ctx: Contexts = full.iter().map(|(r, _)| search_context(store, r.search_id)).collect();
+    let req = build_request_with(&full, &ctx, crate::i18n::lang())?;
     let provider = super::provider::build(&settings)?;
     let text = provider.analyze(&req).await?;
     let text = text.trim();

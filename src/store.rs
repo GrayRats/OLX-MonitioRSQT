@@ -19,6 +19,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("007_listing_meta", include_str!("../migrations/007_listing_meta.sql")),
     ("008_diag_ai", include_str!("../migrations/008_diag_ai.sql")),
     ("009_filter_defs", include_str!("../migrations/009_filter_defs.sql")),
+    ("010_listing_attrs", include_str!("../migrations/010_listing_attrs.sql")),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -469,7 +470,7 @@ impl Store {
                         .as_deref()
                         .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                         .is_some_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() >= REAPPEAR_AFTER_HOURS);
-                    tx.execute("UPDATE listings SET last_seen=?3 WHERE search_id=?1 AND listing_id=?2", params![search.id, l.id, now()])?;
+                    tx.execute("UPDATE listings SET last_seen=?3, attrs=COALESCE(?4, attrs) WHERE search_id=?1 AND listing_id=?2", params![search.id, l.id, now(), attrs_json(&l.attrs)])?;
                     let dropped = matches!((old, l.price), (Some(o), Some(n)) if n < o) && search.notify_drops;
                     if notified == 0 {
                         pending.push(Pending { listing: l.clone(), old_price: None, reappeared: false });
@@ -528,13 +529,18 @@ fn is_after(created: &str, seeded: &str) -> bool {
     }
 }
 
+/// The ad's parameters as stored (`None` when the source gave none, so an earlier value is kept).
+fn attrs_json(a: &[(String, String)]) -> Option<String> {
+    (!a.is_empty()).then(|| serde_json::to_string(a).unwrap_or_default())
+}
+
 fn insert_listing(tx: &rusqlite::Transaction, search_id: i64, l: &Listing, notified: bool) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO listings(search_id,listing_id,title,url,price,currency,city,created,first_seen,notified,
-           domain,state,exchange,business,seller,description,photo,last_seen,price_local,photos)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT domain FROM searches WHERE id=?1),?11,?12,?13,?14,?15,?16,?9,?17,?18)",
+           domain,state,exchange,business,seller,description,photo,last_seen,price_local,photos,attrs)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT domain FROM searches WHERE id=?1),?11,?12,?13,?14,?15,?16,?9,?17,?18,?19)",
         params![search_id, l.id, l.title, l.url, l.price, l.currency, l.city, l.created, now(), notified as i64,
-                l.state, l.exchange, l.business, l.seller, l.description, l.photo, l.price_local, serde_json::to_string(&l.photos)?],
+                l.state, l.exchange, l.business, l.seller, l.description, l.photo, l.price_local, serde_json::to_string(&l.photos)?, attrs_json(&l.attrs)],
     )?;
     tx.execute("INSERT INTO price_history VALUES(?1,?2,?3,?4)", params![search_id, l.id, l.price, now()])?;
     Ok(())
@@ -698,6 +704,19 @@ mod tests {
         let mut c = Connection::open(&path).unwrap();
         c.pragma_update(None, "user_version", 99i64).unwrap();
         assert!(migrate(&mut c, Some(&path)).is_err());
+    }
+
+    #[test]
+    fn the_ads_parameters_are_stored_read_back_and_kept_when_a_later_poll_has_none() {
+        let st = Store::memory().unwrap();
+        let s = mk(&st, "a");
+        st.seed(s.id, &[l(1, 10.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        assert!(st.listing_row(&s.domain, 1).unwrap().unwrap().attrs.is_empty(), "listings seen before the parameters existed have none");
+        let with = Listing { attrs: vec![("Комнат".into(), "2".into())], ..l(1, 10.0, "2020-01-01T00:00:00+00:00") };
+        st.diff(&s, &[with]).unwrap();
+        assert_eq!(st.listing_row(&s.domain, 1).unwrap().unwrap().attrs, [("Комнат".to_string(), "2".to_string())], "filled in on the next poll");
+        st.diff(&s, &[l(1, 10.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        assert_eq!(st.listing_row(&s.domain, 1).unwrap().unwrap().attrs.len(), 1, "an answer without parameters does not erase them");
     }
 
     #[test]
