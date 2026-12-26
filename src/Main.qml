@@ -162,6 +162,7 @@ ApplicationWindow {
         property string glyph: ""
         property string tip: ""
         implicitHeight: 46
+        width: root.iconTabWidth
         ToolTip.visible: hovered && tip !== ""
         ToolTip.delay: 300
         ToolTip.text: tip
@@ -588,6 +589,10 @@ ApplicationWindow {
     ListModel { id: openTabs }
     readonly property var pageKeys: ["searches", "all", "fav"].concat(openSearches.map(i => "s:" + i), ["ai", "diag", "tg", "settings"])
     /// `list` keeps the order of the tabs that stay; new ids come at the end.
+    // Result tabs share what the seven icon tabs (56 px each) do not need, but keep the number and the close
+    // button readable; then the bar scrolls. The icon tabs split the rest (1 px: the style overlaps tabs).
+    readonly property real searchTabWidth: Math.max(124, Math.min(260, (width - 7 * 56) / Math.max(1, openSearches.length)))
+    readonly property real iconTabWidth: Math.max(44, (width + 6 - openSearches.length * (searchTabWidth - 1)) / 7)
     function setOpenSearches(list) {
         const old = openSearches
         let current = pageKeys[tabs.currentIndex]
@@ -755,8 +760,7 @@ ApplicationWindow {
                 implicitHeight: 46
                 leftPadding: 8
                 rightPadding: 6
-                // what the icon tabs do not need is shared by the result tabs, never so narrow that the number or the close button are cut
-                width: Math.max(leftPadding + rightPadding + idLabel.implicitWidth + 80, Math.min(260, (root.width - 56 * (tabs.count - openTabs.count)) / Math.max(1, openTabs.count)))
+                width: root.searchTabWidth
                 Accessible.name: "#" + sid + " " + name
                 ToolTip.visible: hovered && !closeBtn.hovered && nameLabel.truncated
                 ToolTip.delay: 400
