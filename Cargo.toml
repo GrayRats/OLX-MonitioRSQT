@@ -1,6 +1,6 @@
 [package]
 name = "olx_radar"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "OLX tracker: Rust server + Qt GUI + Telegram notifications"
 publish = false  # no licence chosen yet: add a LICENSE file and a `license` field before publishing
