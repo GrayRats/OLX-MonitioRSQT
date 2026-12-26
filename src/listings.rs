@@ -333,6 +333,17 @@ impl Store {
         Ok(c.query_row(&format!("{SELECT} WHERE l.domain IS ?1 AND l.listing_id = ?2 ORDER BY l.rowid DESC LIMIT 1"), rusqlite::params![domain, listing_id], map_row).optional()?)
     }
 
+    /// The newest listings of all searches, each once and without those the user deleted.
+    pub fn newest_listings(&self, limit: usize) -> Result<Vec<Row>> {
+        let c = self.c();
+        let mut st = c.prepare(&format!(
+            "{SELECT} WHERE l.rowid IN (SELECT MAX(x.rowid) FROM listings x GROUP BY x.domain, x.listing_id ORDER BY 1 DESC LIMIT ?1)
+             AND NOT EXISTS(SELECT 1 FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id=l.listing_id AND m.excluded=1)"
+        ))?;
+        let v = st.query_map([limit as i64], map_row)?.collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
     /// A listing as seen by the given searches only (a chat must not read other chats' data).
     pub fn listing_in_scope(&self, domain: &str, listing_id: i64, scope: &[i64]) -> Result<Option<Row>> {
         use rusqlite::OptionalExtension;

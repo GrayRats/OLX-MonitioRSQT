@@ -54,11 +54,20 @@ pub fn build_request_with(rows: &[RowWithHistory], ctx: &[Option<serde_json::Val
             p
         })
         .collect();
-    let listing = json!({ "listings": items });
+    // every pair compared by the program: what agrees, what contradicts
+    let pairs: Vec<_> = (0..rows.len())
+        .flat_map(|i| (i + 1..rows.len()).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            let m = crate::sml::compare(&rows[i].0, &rows[j].0);
+            json!({ "a": i + 1, "b": j + 1, "similarity": m.score, "kind": m.kind, "agrees": m.reasons, "differences": m.differences })
+        })
+        .collect();
+    let listing = json!({ "listings": items, "pairwise": pairs });
     let user = format!(
-        "Listings to compare (JSON):\n{}\n\n{}\n\nIMPORTANT: write the answer in {}.\n{}",
+        "Listings to compare (JSON):\n{}\n\n{}\n{}\n\nIMPORTANT: write the answer in {}.\n{}",
         serde_json::to_string_pretty(&listing)?,
         super::CONTEXT_HINT,
+        crate::sml::HINT,
         answer_language(lang),
         super::translate_line(lang)
     );

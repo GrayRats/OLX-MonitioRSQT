@@ -581,6 +581,17 @@ impl Backend {
         self.sync_op("search", r);
     }
     #[qslot]
+    fn load_more(&self, id: String) {
+        let c = self.core.clone();
+        self.spawn_op("load_more", async move { c.load_more(id.parse()?).await });
+    }
+    /// Similar listings and the usual price: `refs_result("similar")`.
+    #[qslot]
+    fn similar(&self, key: String) {
+        let c = self.core.clone();
+        self.spawn_refs("similar", async move { Ok(c.similar(&key).await?.to_string()) });
+    }
+    #[qslot]
     fn run_search(&self, id: String) {
         let c = self.core.clone();
         self.spawn_op("run", async move {

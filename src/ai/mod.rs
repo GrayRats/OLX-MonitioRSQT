@@ -323,9 +323,10 @@ pub(crate) fn translate_line(lang: &str) -> String {
 pub fn build_request_for(settings: &AiSettings, listing: Value) -> AnalysisRequest {
     // Small local models drift into other languages; repeat the requirement right next to the data.
     let user = format!(
-        "Listing data (JSON):\n{}\n\n{}\n\nIMPORTANT: answer with a single JSON object and write all text fields (summary, pros, risks, hidden_costs) ONLY in {}.\n{}",
+        "Listing data (JSON):\n{}\n\n{}\n{}\n\nIMPORTANT: answer with a single JSON object and write all text fields (summary, pros, risks, hidden_costs) ONLY in {}.\n{}",
         serde_json::to_string_pretty(&listing).unwrap_or_default(),
         CONTEXT_HINT,
+        crate::sml::HINT,
         answer_language(crate::i18n::lang()),
         translate_line(crate::i18n::lang())
     );

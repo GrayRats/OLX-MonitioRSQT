@@ -19,6 +19,7 @@ pub mod olx;
 pub mod retry;
 pub mod secrets;
 
+pub mod sml;
 pub mod store;
 pub mod text;
 pub mod telegram;
