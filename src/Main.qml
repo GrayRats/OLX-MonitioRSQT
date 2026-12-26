@@ -755,8 +755,8 @@ ApplicationWindow {
                 implicitHeight: 46
                 leftPadding: 8
                 rightPadding: 6
-                // an equal share of the bar, but never so narrow that the number or the close button are cut
-                width: Math.max(leftPadding + rightPadding + idLabel.implicitWidth + 80, Math.min(260, root.width / tabs.count))
+                // what the icon tabs do not need is shared by the result tabs, never so narrow that the number or the close button are cut
+                width: Math.max(leftPadding + rightPadding + idLabel.implicitWidth + 80, Math.min(260, (root.width - 56 * (tabs.count - openTabs.count)) / Math.max(1, openTabs.count)))
                 Accessible.name: "#" + sid + " " + name
                 ToolTip.visible: hovered && !closeBtn.hovered && nameLabel.truncated
                 ToolTip.delay: 400
