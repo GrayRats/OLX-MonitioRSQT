@@ -1,0 +1,5 @@
+{"data":[
+ {"author":"Тестовый Автор","orderNumber":"ORDER-TEST","date":"01.02.2026","rating":5,"comment":{"plus":" тихий ","minus":"  ","text":"Хорошая вещь"},"merchant":{"name":"Лавка А"}},
+ {"author":"Тестовый Автор","orderNumber":"ORDER-TEST","rating":0,"comment":null}],
+ "summary":{"global":3.9,"statistic":[{"rate":5,"count":9},{"rate":4,"count":5},{"rate":3,"count":3},{"rate":2,"count":1},{"rate":1,"count":2}]},
+ "groupSummary":[{"id":"ALL","total":20},{"id":"COMMENT","total":7}]}

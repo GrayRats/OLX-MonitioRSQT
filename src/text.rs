@@ -32,6 +32,22 @@ pub fn fold(s: &str) -> String {
     out
 }
 
+/// The phrases of a comma-separated list: spaces tidied, empty ones and repeats (whatever the case) dropped.
+pub fn split_phrases(s: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let phrase = part.split_whitespace().collect::<Vec<_>>().join(" ");
+        if phrase.is_empty() {
+            continue;
+        }
+        if seen.insert(phrase.to_lowercase()) {
+            out.push(phrase);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::fold;
@@ -50,5 +66,35 @@ mod tests {
         assert_eq!(fold(&fold("Łódź")), fold("Łódź"));
         // decomposed input (a + combining ogonek) behaves like precomposed
         assert_eq!(fold("a\u{0328}"), "a");
+    }
+}
+
+#[cfg(test)]
+mod phrase_tests {
+    use super::split_phrases;
+
+    #[test]
+    fn splits_and_trims() {
+        assert_eq!(split_phrases("a ,  b "), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn collapses_inner_whitespace() {
+        assert_eq!(split_phrases("hello   world\t there"), vec!["hello world there".to_string()]);
+    }
+
+    #[test]
+    fn drops_empty_phrases() {
+        assert_eq!(split_phrases(" , ,,a,, "), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn dedupes_case_insensitively_keeping_first() {
+        assert_eq!(split_phrases("Apple, apple, APPLE, banana"), vec!["Apple".to_string(), "banana".to_string()]);
+    }
+
+    #[test]
+    fn dedupes_cyrillic() {
+        assert_eq!(split_phrases("тест, Тест"), vec!["тест".to_string()]);
     }
 }

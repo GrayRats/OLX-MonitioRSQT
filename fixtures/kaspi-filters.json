@@ -1,0 +1,9 @@
+{"data":{"cards":[],"filters":[
+  {"id":"price","title":"Цена","type":"multiselect","unit":null,"rows":[{"id":":price:до 10 000 т","title":"до 10 000 т","count":3}]},
+  {"id":"manufacturerName","title":"Производитель","type":"multiselect","unit":null,"rows":[{"id":":manufacturerName:Acme","title":"Acme","count":12},{"id":":manufacturerName:Globex","title":"Globex","count":4},{"id":"","title":"no id"},{"id":":manufacturerName:Initech","title":""}]},
+  {"id":"Smartphones*Memory size","title":"Размер встроенной памяти","type":"multiselect","unit":null,"rows":[{"id":":Smartphones*Memory size:128 ГБ","title":"128 ГБ","count":7},{"id":":Smartphones*Memory size:256 ГБ","title":"256 ГБ","count":5}]},
+  {"id":"allMerchants","title":"Продавцы","type":"multiselect","unit":null,"rows":[{"id":":allMerchants:000001","title":"Shop A","count":2}]},
+  {"id":"Smartphones*5G","title":"5G","type":"refine","unit":null,"rows":[{"id":":Smartphones*5G:true","title":"да","count":9},{"id":":Smartphones*5G:false","title":"нет","count":3}]},
+  {"id":"Smartphones*Battery capacity","title":"Ёмкость аккумулятора","type":"multiselect","unit":"мАч","rows":[{"id":":Smartphones*Battery capacity:2000 - 3000 мАч","title":"2000 - 3000 мАч","count":6}]},
+  {"id":"Smartphones*Empty","title":"Пусто","type":"multiselect","unit":null,"rows":[]}
+]}}

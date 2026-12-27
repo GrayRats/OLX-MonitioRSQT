@@ -21,6 +21,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("009_filter_defs", include_str!("../migrations/009_filter_defs.sql")),
     ("010_listing_attrs", include_str!("../migrations/010_listing_attrs.sql")),
     ("011_history_paging", include_str!("../migrations/011_history_paging.sql")),
+    ("012_loading", include_str!("../migrations/012_loading.sql")),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,9 +64,11 @@ pub struct Search {
     pub total_listings: i64,
     /// Older results may still be loaded on request.
     pub has_more: bool,
+    /// How many listings the background loading should reach (0 = nothing asked).
+    pub load_target: i64,
+    /// Last check without an error.
+    pub last_ok: Option<String>,
 }
-/// Where each request of a search continues (`None` = no more pages).
-pub type Cursors = Vec<Option<u32>>;
 /// `(listing_id, title, price, currency, url)`
 pub type RecentListing = (i64, String, Option<f64>, Option<String>, String);
 /// A new-listing / price-drop event awaiting delivery.
@@ -125,7 +128,8 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-const SEARCH_COLS: &str = "id,name,domain,query,min_price,max_price,city_id,city_name,distance,category_id,sort,exclude,interval_s,notify_drops,active,target_id,seeded_at,last_run,last_error,filters,(SELECT COUNT(*) FROM listings l WHERE l.search_id=searches.id),paging";
+const SEARCH_COLS: &str = "id,name,domain,query,min_price,max_price,city_id,city_name,distance,category_id,sort,exclude,interval_s,notify_drops,active,target_id,seeded_at,last_run,last_error,filters,(SELECT COUNT(*) FROM listings l WHERE l.search_id=searches.id),
+    (NOT EXISTS(SELECT 1 FROM search_loads x WHERE x.search_id=searches.id) OR EXISTS(SELECT 1 FROM search_loads x WHERE x.search_id=searches.id AND (x.status IN ('open','waiting','failed') OR (x.status='limited' AND x.split=0)))),load_target,last_ok";
 
 fn row_search(r: &rusqlite::Row) -> rusqlite::Result<Search> {
     Ok(Search {
@@ -151,12 +155,10 @@ fn row_search(r: &rusqlite::Row) -> rusqlite::Result<Search> {
         filters: serde_json::from_str(&r.get::<_, String>(19)?).unwrap_or_default(),
         total_listings: r.get(20)?,
         // unknown (a search from before paging was stored) counts as "maybe": the first attempt finds out
-        has_more: r.get::<_, Option<String>>(16)?.is_some() && parse_cursors(r.get(21)?).is_none_or(|c| c.iter().any(Option::is_some)),
+        has_more: r.get::<_, Option<String>>(16)?.is_some() && r.get(21)?,
+        load_target: r.get(22)?,
+        last_ok: r.get(23)?,
     })
-}
-
-fn parse_cursors(s: Option<String>) -> Option<Cursors> {
-    serde_json::from_str(&s?).ok()
 }
 
 impl Store {
@@ -289,10 +291,16 @@ impl Store {
     /// Changing what is fetched (query/filters) resets seeding so stale results never spam the chat;
     /// cosmetic edits (name, interval, recipient) keep history.
     pub fn update_search(&self, s: &Search) -> Result<()> {
-        let mut resort = false;
+        let (mut resort, mut more_phrases) = (false, false);
         let reset = match self.search(s.id)? {
-            Some(o) => {
+            Some(mut o) => {
                 resort = o.sort != s.sort;
+                let (old, new) = (crate::text::split_phrases(&o.query), crate::text::split_phrases(&s.query));
+                // phrases were added and nothing else changed: what is here stays, the new requests are read silently
+                if !old.is_empty() && o.query != s.query && old.iter().all(|p| new.contains(p)) {
+                    more_phrases = true;
+                    o.query = s.query.clone();
+                }
                 (o.domain.as_str(), o.query.as_str(), o.min_price, o.max_price, o.city_id, o.distance, o.category_id, o.exclude.as_str(), &o.filters)
                     != (s.domain.as_str(), s.query.as_str(), s.min_price, s.max_price, s.city_id, s.distance, s.category_id, s.exclude.as_str(), &s.filters)
             }
@@ -309,16 +317,15 @@ impl Store {
             self.c().execute("DELETE FROM price_history WHERE search_id=?1", [s.id])?;
         }
         if reset || resort {
-            // another order means other pages: "load more" starts over (listings already here are skipped)
-            self.c().execute("UPDATE searches SET paging=NULL WHERE id=?1", [s.id])?;
+            // another order means other pages: loading starts over (listings already here are skipped)
+            self.c().execute("DELETE FROM search_loads WHERE search_id=?1", [s.id])?;
         }
-        Ok(())
-    }
-    pub fn cursors(&self, search_id: i64) -> Result<Option<Cursors>> {
-        Ok(parse_cursors(self.c().query_row("SELECT paging FROM searches WHERE id=?1", [search_id], |r| r.get(0)).optional()?.flatten()))
-    }
-    pub fn set_cursors(&self, search_id: i64, c: &Cursors) -> Result<()> {
-        self.c().execute("UPDATE searches SET paging=?2 WHERE id=?1", params![search_id, serde_json::to_string(c)?])?;
+        if reset {
+            self.c().execute("UPDATE searches SET load_target=0, last_ok=NULL WHERE id=?1", [s.id])?;
+        } else if more_phrases {
+            // older ads of the new phrase are not news
+            self.c().execute("UPDATE searches SET seeded_at=MAX(COALESCE(seeded_at,''),?2) WHERE id=?1 AND seeded_at IS NOT NULL", params![s.id, now()])?;
+        }
         Ok(())
     }
     pub fn listing_ids(&self, search_id: i64) -> Result<std::collections::HashSet<i64>> {
@@ -327,8 +334,9 @@ impl Store {
         let v = st.query_map([search_id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
         Ok(v)
     }
-    /// Older results loaded on request: stored silently, never replacing what is already here. Returns how many were new.
-    pub fn add_loaded(&self, search_id: i64, items: &[Listing]) -> Result<usize> {
+    /// Older results loaded in the background: stored silently, never replacing what is already here. Returns how many were new.
+    /// An ad created after `fresh_after` is not old: it is left for the next check, which announces it.
+    pub fn add_loaded(&self, search_id: i64, items: &[Listing], fresh_after: Option<&str>) -> Result<usize> {
         let mut c = self.c();
         let tx = c.transaction()?;
         let mut n = 0;
@@ -337,7 +345,8 @@ impl Store {
             if known {
                 continue;
             }
-            insert_listing(&tx, search_id, l, true)?;
+            let fresh = fresh_after.is_some_and(|t| l.created.as_deref().is_some_and(|c| is_after(c, t)));
+            insert_listing(&tx, search_id, l, !fresh)?;
             // it was never on the first page: its first appearance there is not a comeback
             tx.execute("UPDATE listings SET last_seen=NULL WHERE search_id=?1 AND listing_id=?2", params![search_id, l.id])?;
             n += 1;
@@ -351,8 +360,9 @@ impl Store {
         let old: Option<String> = c.query_row("SELECT attrs FROM listings WHERE domain IS ?1 AND listing_id=?2 ORDER BY rowid DESC LIMIT 1", params![domain, listing_id], |r| r.get(0)).optional()?.flatten();
         let photos = if d.photos.is_empty() { None } else { Some(serde_json::to_string(&d.photos)?) };
         c.execute(
-            "UPDATE listings SET detailed=1, attrs=COALESCE(?3,attrs), state=COALESCE(?4,state), description=COALESCE(?5,description), address=COALESCE(?6,address), photos=COALESCE(?7,photos) WHERE domain IS ?1 AND listing_id=?2",
-            params![domain, listing_id, attrs_json(&merge_attrs(old.as_deref(), &d.attrs)), d.state, d.description, d.address, photos],
+            "UPDATE listings SET detailed=1, attrs=COALESCE(?3,attrs), state=COALESCE(?4,state), description=COALESCE(?5,description), address=COALESCE(?6,address), photos=COALESCE(?7,photos),
+               views=COALESCE(?8,views), seller=COALESCE(?9,seller), seller_since=COALESCE(?10,seller_since), business=COALESCE(?11,business) WHERE domain IS ?1 AND listing_id=?2",
+            params![domain, listing_id, attrs_json(&merge_attrs(old.as_deref(), &d.attrs)), d.state, d.description, d.address, photos, d.views, d.seller_name, d.seller_since, d.is_business],
         )?;
         Ok(())
     }
@@ -380,7 +390,7 @@ impl Store {
         Ok(())
     }
     pub fn mark_run(&self, id: i64, error: Option<&str>) -> Result<()> {
-        self.c().execute("UPDATE searches SET last_run=?2, last_error=?3 WHERE id=?1", params![id, now(), error])?;
+        self.c().execute("UPDATE searches SET last_run=?2, last_error=?3, last_ok=CASE WHEN ?3 IS NULL THEN ?2 ELSE last_ok END WHERE id=?1", params![id, now(), error])?;
         Ok(())
     }
 
@@ -518,7 +528,8 @@ impl Store {
             if excluded {
                 continue; // deleted by the user: no refresh, no alert
             }
-            let existing: Option<(Option<f64>, i64, Option<String>, Option<String>)> = tx
+            type Known = (Option<f64>, i64, Option<String>, Option<String>);
+            let existing: Option<Known> = tx
                 .query_row(
                     "SELECT price,notified,last_seen,attrs FROM listings WHERE search_id=?1 AND listing_id=?2",
                     params![search.id, l.id],
@@ -538,7 +549,7 @@ impl Store {
                         .as_deref()
                         .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                         .is_some_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() >= REAPPEAR_AFTER_HOURS);
-                    tx.execute("UPDATE listings SET last_seen=?3, attrs=COALESCE(?4, attrs) WHERE search_id=?1 AND listing_id=?2", params![search.id, l.id, now(), attrs_json(&merge_attrs(attrs.as_deref(), &l.attrs))])?;
+                    tx.execute("UPDATE listings SET last_seen=?3, attrs=COALESCE(?4, attrs), refreshed=COALESCE(?5, refreshed) WHERE search_id=?1 AND listing_id=?2", params![search.id, l.id, now(), attrs_json(&merge_attrs(attrs.as_deref(), &l.attrs)), l.refreshed])?;
                     let dropped = matches!((old, l.price), (Some(o), Some(n)) if n < o) && search.notify_drops;
                     if notified == 0 {
                         pending.push(Pending { listing: l.clone(), old_price: None, reappeared: false });
@@ -641,10 +652,10 @@ fn merge_attrs(stored: Option<&str>, fresh: &[(String, String)]) -> Vec<(String,
 fn insert_listing(tx: &rusqlite::Transaction, search_id: i64, l: &Listing, notified: bool) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO listings(search_id,listing_id,title,url,price,currency,city,created,first_seen,notified,
-           domain,state,exchange,business,seller,description,photo,last_seen,price_local,photos,attrs,address)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT domain FROM searches WHERE id=?1),?11,?12,?13,?14,?15,?16,?9,?17,?18,?19,?20)",
+           domain,state,exchange,business,seller,description,photo,last_seen,price_local,photos,attrs,address,refreshed)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT domain FROM searches WHERE id=?1),?11,?12,?13,?14,?15,?16,?9,?17,?18,?19,?20,?21)",
         params![search_id, l.id, l.title, l.url, l.price, l.currency, l.city, l.created, now(), notified as i64,
-                l.state, l.exchange, l.business, l.seller, l.description, l.photo, l.price_local, serde_json::to_string(&l.photos)?, attrs_json(&l.attrs), l.address],
+                l.state, l.exchange, l.business, l.seller, l.description, l.photo, l.price_local, serde_json::to_string(&l.photos)?, attrs_json(&l.attrs), l.address, l.refreshed],
     )?;
     tx.execute("INSERT INTO price_history VALUES(?1,?2,?3,?4)", params![search_id, l.id, l.price, now()])?;
     Ok(())

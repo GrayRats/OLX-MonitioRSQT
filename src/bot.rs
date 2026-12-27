@@ -90,7 +90,7 @@ pub fn parse_add(args: &str) -> Result<AddSpec, String> {
     if parts.any(|p| !p.is_empty()) {
         return Err(crate::i18n::tr("Слишком много частей: запрос | мин-макс | город,км | категория"));
     }
-    if query.is_empty() && !(domain == CLASSIFIEDS && !category.is_empty()) {
+    if query.is_empty() && category.is_empty() {
         return Err(crate::i18n::trf("Укажите запрос: /add pl iphone 12 | 100-500 | Warszawa,30", &[]));
     }
     Ok(AddSpec { domain, query: query.into(), min, max, city, distance, category })

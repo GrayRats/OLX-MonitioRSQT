@@ -15,6 +15,24 @@ pub fn net_message(e: reqwest::Error) -> String {
     }
 }
 
+/// A refusal of a site with its status: the loader decides by it whether trying again makes sense.
+#[derive(Debug)]
+pub struct HttpError {
+    pub status: u16,
+    message: String,
+}
+impl HttpError {
+    pub fn new(status: StatusCode, message: String) -> Self {
+        Self { status: status.as_u16(), message }
+    }
+}
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for HttpError {}
+
 /// `service` is a short name shown to the user ("OLX", "AI-провайдер", "MCP").
 pub fn http_message(service: &str, status: StatusCode, body: &str) -> String {
     let tail: String = body.chars().take(160).collect::<String>().replace('\n', " ");

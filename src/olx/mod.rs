@@ -88,6 +88,8 @@ pub struct Listing {
     /// What the ad says about the place beyond the city (district), when the source gives it.
     pub address: Option<String>,
     pub created: Option<String>, // RFC3339
+    /// When the seller last renewed the ad (RFC3339). OLX orders its "newest" results by this, not by `created`.
+    pub refreshed: Option<String>,
     pub photo: Option<String>,
     /// All photo URLs (400x300), first one equals `photo`.
     pub photos: Vec<String>,
@@ -108,11 +110,32 @@ struct Resp {
     data: Vec<Offer>,
     #[serde(default)]
     metadata: Meta,
+    #[serde(default)]
+    links: Option<Links>,
+}
+#[derive(Deserialize)]
+struct Links {
+    #[serde(default, rename = "self")]
+    this: Option<Link>,
+    #[serde(default)]
+    next: Option<Link>,
+}
+#[derive(Deserialize)]
+struct Link {
+    href: String,
+}
+impl Link {
+    fn offset(&self) -> Option<u32> {
+        self.href.split(['?', '&']).find_map(|p| p.strip_prefix("offset="))?.parse().ok()
+    }
 }
 #[derive(Deserialize, Default)]
 struct Meta {
     #[serde(default)]
-    promoted: Vec<i64>,
+    /// Positions in `data` (not ids) of the promoted ads. They come on top of `limit`.
+    promoted: Vec<usize>,
+    #[serde(default)]
+    total_elements: Option<u64>,
 }
 #[derive(Deserialize)]
 struct Offer {
@@ -121,6 +144,8 @@ struct Offer {
     url: String,
     #[serde(default)]
     created_time: Option<String>,
+    #[serde(default)]
+    last_refresh_time: Option<String>,
     #[serde(default)]
     params: Vec<Param>,
     #[serde(default)]
@@ -165,12 +190,21 @@ struct Photo {
 }
 
 pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
-    let r: Resp = serde_json::from_str(body).with_context(|| crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)"))?;
+    Ok(parse_page(body)?.items)
+}
+
+/// One answer. [`Page::next`] is what the server itself names as the next page; `None` with `links` present is the end.
+fn parse_page(body: &str) -> Result<Page> {
+    let r: Resp = serde_json::from_str(body).with_context(|| crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)"))?;
     let promoted = r.metadata.promoted;
-    Ok(r
+    let total = r.metadata.total_elements;
+    let next = r.links.as_ref().and_then(|l| l.next.as_ref()?.offset());
+    let paged = r.links.is_some_and(|l| l.this.is_some());
+    let items: Vec<Listing> = r
         .data
         .into_iter()
-        .map(|o| {
+        .enumerate()
+        .map(|(i, o)| {
             let (mut price, mut currency, mut state, mut price_local) = (None, None, None, None);
             let mut exchange = (o.offer_type.as_deref() == Some("exchange")).then_some(true);
             for p in &o.params {
@@ -189,7 +223,7 @@ pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
             let attrs = param_attrs(&o.params);
             let (city, district) = o.location.map_or((None, None), |l| (l.city, l.district));
             Listing {
-                promoted: promoted.contains(&o.id),
+                promoted: promoted.contains(&i),
                 id: o.id,
                 title: o.title,
                 url: o.url,
@@ -199,6 +233,7 @@ pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
                 city: city.map(|c| c.name),
                 address: district.map(|d| d.name).filter(|d| !d.trim().is_empty()),
                 created: o.created_time,
+                refreshed: o.last_refresh_time,
                 photos: o.photos.iter().map(|p| p.link.replace("{width}x{height}", "800x600")).collect(),
                 photo: o.photos.first().map(|p| p.link.replace("{width}x{height}", "400x300")),
                 state,
@@ -209,7 +244,9 @@ pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
                 attrs,
             }
         })
-        .collect())
+        .collect();
+    let read = items.iter().filter(|l| !l.promoted).count() as u32;
+    Ok(Page { items, next, total, read, paged })
 }
 
 /// Readable `(name, value)` pairs of the ad's parameters (bounded: an ad is untrusted input).
@@ -237,10 +274,16 @@ fn param_attrs(params: &[Param]) -> Vec<(String, String)> {
 pub struct Page {
     pub items: Vec<Listing>,
     pub next: Option<u32>,
+    /// How many results the site says there are.
+    pub total: Option<u64>,
+    /// Results of this page on the site: without promoted extras, before any local check.
+    pub read: u32,
+    /// The answer says itself where the next page is (or that there is none).
+    pub(crate) paged: bool,
 }
 
-/// OLX refuses offsets above this.
-const MAX_OFFSET: u32 = 1000;
+/// OLX shows only this many results of one request, whatever the real number is.
+pub const MAX_OFFSET: u32 = 1000;
 
 #[derive(Clone)]
 pub struct OlxClient {
@@ -365,11 +408,13 @@ impl OlxClient {
         let url = self.endpoint(&q.domain, |p| &p.api_search)?;
         let (status, body) = self.get_text(&q.domain, || self.http.get(&url).query(&params)).await.map_err(|e| anyhow::anyhow!("OLX: {}", crate::errors::net_message(e)))?;
         if !status.is_success() {
-            bail!("{}", crate::errors::http_message("OLX", status, &body));
+            return Err(crate::errors::HttpError::new(status, crate::errors::http_message("OLX", status, &body)).into());
         }
-        let items = parse_response(&body)?;
-        let next = offset + items.len() as u32;
-        Ok(Page { next: (!items.is_empty() && next < MAX_OFFSET).then_some(next), items })
+        let mut page = parse_page(&body)?;
+        // promoted ads are extras: counting them as results would skip as many regular ones
+        let next = page.next.or_else(|| (!page.paged && page.read > 0).then_some(offset + page.read));
+        page.next = next.filter(|n| *n > offset && *n < MAX_OFFSET);
+        Ok(page)
     }
 
     /// Fetch up to `max` listings, paginating.
@@ -381,7 +426,7 @@ impl OlxClient {
             if (out.len() as u32) >= max {
                 break;
             }
-            let Page { items, next } = self.page(q, offset, 50).await?;
+            let Page { items, next, .. } = self.page(q, offset, 50).await?;
             let before = out.len();
             let empty = items.is_empty();
             for l in items {
@@ -537,6 +582,31 @@ mod live {
         // the server refuses a filter that does not belong to the category with HTTP 400
         let e = c.search(&q(vec![("filter_enum_bogus[0]".into(), "1".into())]), 0, 5).await.unwrap_err().to_string();
         assert!(e.contains("400") || e.contains("filter_enum_bogus"), "{e}");
+    }
+
+    /// What paging looks like on the real site: totals, promoted ads on top of `limit`, dates, the last offset. Six requests.
+    /// `cargo test --lib live_paging_facts -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "contacts live OLX"]
+    async fn live_paging_facts() {
+        let c = OlxClient::new(None, None).unwrap();
+        let url = c.endpoint("olx.kz", |p| &p.api_search).unwrap();
+        let mut seen = std::collections::HashMap::new();
+        for (offset, query) in [(0u32, "iphone"), (50, "iphone"), (65, "iphone"), (950, "iphone"), (1000, "iphone"), (0, "")] {
+            let p = [("query", query.to_string()), ("offset", offset.to_string()), ("limit", "50".into()), ("sort_by", "created_at:desc".into()), ("region_id", "8".into()), ("category_id", "85".into())];
+            let (status, body) = c.get_text("olx.kz", || c.http.get(&url).query(&p)).await.unwrap();
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let data = v["data"].as_array().cloned().unwrap_or_default();
+            let dup = data.iter().filter(|o| seen.insert(o["id"].as_i64(), offset).is_some()).count();
+            let mut meta = v["metadata"].clone();
+            meta.as_object_mut().map(|m| m.remove("adverts"));
+            let day = |o: &serde_json::Value, k: &str| o[k].as_str().unwrap_or("-").chars().take(16).collect::<String>();
+            let dates: Vec<_> = data.iter().map(|o| format!("{}/{}", day(o, "created_time"), day(o, "last_refresh_time"))).collect();
+            eprintln!("offset {offset} «{query}» {status}: {} offers, {dup} seen before, meta {}", data.len(), meta.to_string().chars().take(500).collect::<String>());
+            eprintln!("  links {}", v["links"].to_string().chars().take(300).collect::<String>());
+            eprintln!("  created/refreshed: {:?} … {:?}", &dates[..dates.len().min(18)], dates.last());
+            if !status.is_success() { eprintln!("  {}", body.chars().take(300).collect::<String>()); }
+        }
     }
 
     #[tokio::test]

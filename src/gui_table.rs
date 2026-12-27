@@ -23,6 +23,9 @@ impl From<CellData> for Cell {
 const SETTING_COLUMNS: &str = "table.columns";
 const SETTING_SORT: &str = "table.sort";
 
+/// Rows of one page of the table.
+pub const PAGE_ROWS: usize = crate::loader::PAGE as usize;
+
 /// Key of the leading selection column (not a data column: it never appears in the column lists).
 pub const SELECT_COLUMN: &str = "select";
 
@@ -66,8 +69,10 @@ pub mod listings_model {
     pub struct ListingsModel {
         core: Arc<Core>,
         columns: Vec<String>,
+        /// Everything that matches (up to `MAX_ROWS`); the table shows `page` of it.
         rows: Vec<Vec<Cell>>,
         pending: Option<Vec<Vec<Cell>>>,
+        page: usize,
         filter: ListingFilter,
         stats: Stats,
         signature: u64,
@@ -98,6 +103,7 @@ pub mod listings_model {
                 columns,
                 rows: vec![],
                 pending: None,
+                page: 0,
                 filter: ListingFilter::default(),
                 stats: Stats::default(),
                 signature: 0,
@@ -113,13 +119,13 @@ pub mod listings_model {
         type Item = Cell;
 
         fn row_count(&self) -> usize {
-            self.rows.len()
+            self.page_rows().len()
         }
         fn column_count(&self) -> usize {
             self.columns.len() + 1 // + the leading selection column
         }
         fn get(&self, index: (usize, usize)) -> Option<&Cell> {
-            self.rows.get(index.0)?.get(index.1)
+            self.page_rows().get(index.0)?.get(index.1)
         }
         fn reset_unnotified(&mut self) {
             if let Some(p) = self.pending.take() {
@@ -133,6 +139,8 @@ pub mod listings_model {
         qproperty!("analyzed", Read = get_analyzed, Notify = stats_changed);
         qproperty!("shortlist", Read = get_shortlist, Notify = stats_changed);
         qproperty!("high_risk", Read = get_high_risk, Notify = stats_changed);
+        qproperty!("page", Read = get_page, Notify = page_changed);
+        qproperty!("pages", Read = get_pages, Notify = page_changed);
         qproperty!("columns_json", Read = get_columns_json, Notify = columns_changed);
         qproperty!("sort_key", Read = get_sort_key, Notify = sort_changed);
         qproperty!("sort_desc", Read = get_sort_desc, Notify = sort_changed);
@@ -140,6 +148,27 @@ pub mod listings_model {
         pub fn get_total(&self) -> i32 {
             self.stats.total as i32
         }
+        pub fn get_page(&self) -> i32 {
+            self.page as i32 + 1
+        }
+        pub fn get_pages(&self) -> i32 {
+            self.rows.len().div_ceil(PAGE_ROWS).max(1) as i32
+        }
+        fn page_rows(&self) -> &[Vec<Cell>] {
+            let from = (self.page * PAGE_ROWS).min(self.rows.len());
+            &self.rows[from..(from + PAGE_ROWS).min(self.rows.len())]
+        }
+        /// Show another page (from 1); a number outside the list goes to its nearest end.
+        #[qslot]
+        pub fn go_to_page(&mut self, page: i32) {
+            let page = (page.max(1) as usize).min(self.get_pages() as usize) - 1;
+            if page != self.page {
+                self.page = page;
+                self.reset();
+            }
+            self.page_changed();
+        }
+
         pub fn get_analyzed(&self) -> i32 {
             self.stats.analyzed as i32
         }
@@ -162,6 +191,8 @@ pub mod listings_model {
 
         #[qsignal]
         pub fn stats_changed(&mut self);
+        #[qsignal]
+        pub fn page_changed(&mut self);
         #[qsignal]
         pub fn columns_changed(&mut self);
         #[qsignal]
@@ -228,8 +259,11 @@ pub mod listings_model {
                 return;
             }
             self.signature = sig;
+            // more rows never move the user to another page; fewer may leave the page empty
+            self.page = self.page.min(cells.len().div_ceil(PAGE_ROWS).saturating_sub(1));
             self.pending = Some(cells);
             self.reset();
+            self.page_changed();
         }
 
         #[qslot]
@@ -243,6 +277,7 @@ pub mod listings_model {
             match serde_json::from_str::<ListingFilter>(&json) {
                 Ok(f) => {
                     self.filter = f;
+                    self.page = 0;
                     self.run_query(true);
                 }
                 Err(e) => tracing::warn!("bad filter json: {e}"),
@@ -260,6 +295,7 @@ pub mod listings_model {
             }
             let _ = self.core.store.set_setting(SETTING_SORT, &format!("{}:{}", self.sort_key, if self.sort_desc { "desc" } else { "asc" }));
             self.sort_changed();
+            self.page = 0;
             self.run_query(true);
         }
 
@@ -316,7 +352,7 @@ pub mod listings_model {
 
         #[qslot]
         pub fn row_key(&self, row: i32) -> String {
-            usize::try_from(row).ok().and_then(|r| self.rows.get(r)).and_then(|r| r.first()).map(|c| c.key.clone()).unwrap_or_default()
+            usize::try_from(row).ok().and_then(|r| self.page_rows().get(r)).and_then(|r| r.first()).map(|c| c.key.clone()).unwrap_or_default()
         }
 
         /// Full details of one listing for the card (JSON), empty string when it is gone.

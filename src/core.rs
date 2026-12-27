@@ -11,16 +11,12 @@ use tokio::task::JoinHandle;
 use crate::filters::{self, Filters};
 use crate::notify::{Note, NotifySettings, MAX_CAPTION, MAX_TEXT};
 use crate::olx::profile::SourceKind;
-use crate::olx::{valid_domain, Listing, OlxClient, Query, Sort};
-use crate::store::{Cursors, Pending, Search, Store};
+use crate::olx::{valid_domain, Listing, OlxClient, Sort};
+use crate::store::{Pending, Search, Store};
 use crate::telegram::{bot_id_from_token, SendError, Telegram};
 
-/// Listings gathered by the first run of a search.
-pub const FIRST_LOAD: usize = 50;
-/// Listings added by one "load more".
-pub const MORE_STEP: usize = 50;
-/// Upper bound of result pages requested by one first run or "load more" (a started round is finished).
-pub const MAX_REQUESTS: usize = 12;
+/// Result pages one request may read during a poll when all of the ads on them are new.
+const POLL_PAGES: usize = 4;
 /// Ads whose own page is read during one poll (Kaspi Объявления).
 const DETAILS_PER_POLL: usize = 8;
 
@@ -40,6 +36,19 @@ pub struct Core {
     catalogs: std::sync::Mutex<HashMap<String, Arc<Vec<crate::olx::attrs::FilterDef>>>>,
     /// `domain:category` whose sub-categories were already requested this run (a leaf has none: do not ask again).
     expanded: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Background loading of older results (see [`crate::loader`]): wakes it up; is it running at all?
+    pub(crate) loader_wake: tokio::sync::Notify,
+    pub(crate) loader_on: std::sync::atomic::AtomicBool,
+}
+
+/// Which of the common filters apply (see [`Core::search_options`]).
+struct FilterFlags {
+    state: bool,
+    exchange: bool,
+    seller: bool,
+    radius: bool,
+    region: bool,
+    period: bool,
 }
 
 /// Where the database and profiles live (set once by the binary; shown in «О программе»).
@@ -95,7 +104,7 @@ impl Core {
                 let _ = tx.send(());
             }),
         );
-        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(Default::default()), catalogs: std::sync::Mutex::new(HashMap::new()), expanded: std::sync::Mutex::new(Default::default()) })
+        Arc::new(Self { ai, store, olx, tg, changed, pollers: Mutex::new(HashMap::new()), running: Mutex::new(()), last_export: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(Default::default()), catalogs: std::sync::Mutex::new(HashMap::new()), expanded: std::sync::Mutex::new(Default::default()), loader_wake: Default::default(), loader_on: Default::default() })
     }
 
     pub fn refresh_secrets(&self) {
@@ -129,6 +138,9 @@ impl Core {
         }
         let me = self.clone();
         tokio::spawn(async move { me.scheduler_loop().await });
+        self.loader_on.store(true, std::sync::atomic::Ordering::Relaxed);
+        let me = self.clone();
+        tokio::spawn(async move { me.loader_loop().await });
         let me = self.clone();
         tokio::spawn(async move { me.poller_supervisor().await });
     }
@@ -166,7 +178,7 @@ impl Core {
 
     /// Drop the condition filter from requests for categories that do not have one: the marketplace answers
     /// HTTP 400 ("filter_enum_state not applicable") instead of ignoring it. Without a catalogue nothing is dropped.
-    async fn adapt_queries(&self, domain: &str, queries: &mut [crate::olx::Query]) {
+    pub(crate) async fn adapt_queries(&self, domain: &str, queries: &mut [crate::olx::Query]) {
         // Kaspi Объявления reads a category *page*: the path comes from the stored tree
         if self.olx.kind_of(domain) == crate::olx::profile::SourceKind::KaspiClassifieds {
             let tree = self.store.categories(domain, None).unwrap_or_default();
@@ -206,37 +218,53 @@ impl Core {
         let kind = self.olx.kind_of(&s.domain);
         let now = chrono::Utc::now();
         if s.seeded_at.is_none() {
-            let sort = Sort::parse(&s.sort);
             // `seeded_at` must be the newest creation time: with another order the loaded listings do not show it,
             // and without it old ads would raise alerts
             let mut newest = vec![];
-            if sort != Sort::Newest && kind != SourceKind::KaspiClassifieds {
+            if Sort::parse(&s.sort) != Sort::Newest && kind != SourceKind::KaspiClassifieds {
                 for q in &queries {
                     newest.extend(self.olx.page(q, 0, 50).await?.items);
                 }
             }
-            for q in &mut queries {
-                q.sort = sort;
-            }
-            let mut cursors = vec![Some(0); queries.len()];
-            let (items, error) = self.collect(s, &queries, &mut cursors, &mut HashSet::new(), FIRST_LOAD).await?;
+            let (items, error) = self.first_pages(s).await?;
             if let Some(e) = error {
                 tracing::warn!("search {} ({}): first run incomplete: {e}", s.id, s.name);
                 // what the failed request would have shown is unknown: nothing created before now may raise an alert
                 newest.push(Listing { created: Some(now.to_rfc3339()), ..Default::default() });
             }
             self.store.seed_since(s.id, &items, &newest)?;
-            self.store.set_cursors(s.id, &cursors)?;
+            self.store.set_load_target(s.id, Self::wanted(s))?;
+            self.wake_loader(); // the rest is read in the background
             tracing::info!("search {} seeded with {} listings (silent)", s.id, items.len());
             return Ok(0);
         }
+        if s.load_target == 0 {
+            // a search from a version that skipped listings while loading: read it again, what is here stays
+            self.store.set_load_target(s.id, Self::wanted(s))?;
+            self.wake_loader();
+        }
+        let since = s.last_ok.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
         let mut pages = vec![];
         let mut failed = None;
         for q in &queries {
-            match self.olx.search(q, 0, 50).await {
-                Ok(p) => pages.push(p),
-                Err(e) => {
-                    failed.get_or_insert(e);
+            let mut offset = 0;
+            for _ in 0..POLL_PAGES {
+                match self.olx.page(q, offset, 50).await {
+                    Ok(p) => {
+                        // everything on the page is newer than the last check: there may be more of it on the next one
+                        let mut dates = p.items.iter().filter(|l| !l.promoted).filter_map(filters::listed_at).peekable();
+                        let all_new = dates.peek().is_some() && dates.all(|d| since.is_some_and(|t| d > t));
+                        let next = p.next.filter(|n| all_new && *n > offset);
+                        pages.push(p.items);
+                        match next {
+                            Some(n) => offset = n,
+                            None => break,
+                        }
+                    }
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                        break;
+                    }
                 }
             }
         }
@@ -259,85 +287,8 @@ impl Core {
         }
     }
 
-    /// Read result pages in rounds (one page per request that has more) until `want` unknown listings are gathered.
-    /// `cursors` move forward only for pages that were read; the second value is the error that stopped the reading
-    /// after something had been done already.
-    async fn collect(&self, s: &Search, queries: &[Query], cursors: &mut Cursors, known: &mut HashSet<i64>, want: usize) -> Result<(Vec<Listing>, Option<anyhow::Error>)> {
-        let limit = (want / queries.len().max(1)).clamp(10, 50) as u32;
-        let now = chrono::Utc::now();
-        let (mut out, mut error, mut requests, mut read) = (vec![], None, 0, 0);
-        while cursors.iter().any(Option::is_some) {
-            // the whole round, so that no city is starved by the ones before it
-            for (q, cursor) in queries.iter().zip(cursors.iter_mut()) {
-                let Some(offset) = *cursor else { continue };
-                requests += 1;
-                match self.olx.page(q, offset, limit).await {
-                    Ok(page) => {
-                        read += 1;
-                        *cursor = page.next.filter(|n| *n > offset);
-                        out.extend(filters::apply_client(page.items, &s.filters, &s.exclude, now).into_iter().filter(|l| known.insert(l.id)));
-                    }
-                    Err(e) => {
-                        error.get_or_insert(e);
-                    }
-                }
-            }
-            if out.len() >= want || requests >= MAX_REQUESTS || error.is_some() {
-                break;
-            }
-        }
-        match error {
-            Some(e) if read == 0 => Err(e),
-            e => Ok((out, e)),
-        }
-    }
-
-    /// Older results on request: stored silently (no Telegram messages, no AI jobs).
-    pub async fn load_more(&self, id: i64) -> Result<String> {
-        let _g = self.running.lock().await;
-        let Some(s) = self.store.search(id)? else { bail!("{}", crate::i18n::trf("поиск №{0} не найден", &[&id])) };
-        if s.seeded_at.is_none() {
-            bail!("{}", crate::i18n::tr("Сначала выполните проверку поиска, затем можно загрузить ещё"));
-        }
-        self.set_checking(id, true);
-        let res = self.load_more_inner(&s).await;
-        self.set_checking(id, false);
-        self.notify_changed();
-        res
-    }
-
-    async fn load_more_inner(&self, s: &Search) -> Result<String> {
-        let mut queries = filters::build_queries(s)?;
-        self.adapt_queries(&s.domain, &mut queries).await;
-        for q in &mut queries {
-            q.sort = Sort::parse(&s.sort);
-        }
-        // a search saved by an older version has no positions: start over, what is here already is skipped
-        let mut cursors = self.store.cursors(s.id)?.filter(|c| c.len() == queries.len()).unwrap_or_else(|| vec![Some(0); queries.len()]);
-        let mut known = self.store.listing_ids(s.id)?;
-        known.extend(self.excluded_ids(&s.domain)?);
-        let (items, error) = self.collect(s, &queries, &mut cursors, &mut known, MORE_STEP).await?;
-        // published since the last check: left to the next one, which announces it (here it would be stored without a word)
-        let last = s.last_run.as_deref().filter(|_| s.active).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
-        let created = |l: &Listing| l.created.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
-        let items: Vec<_> = items.into_iter().filter(|l| last.is_none() || created(l) <= last).collect();
-        let added = self.store.add_loaded(s.id, &items)?;
-        self.store.set_cursors(s.id, &cursors)?;
-        let mut message = if added > 0 {
-            crate::i18n::trf("Загружено объявлений: {0}", &[&added])
-        } else if cursors.iter().all(Option::is_none) {
-            crate::i18n::tr("Больше объявлений нет")
-        } else {
-            crate::i18n::tr("На проверенных страницах подходящих объявлений нет, можно продолжить загрузку")
-        };
-        if let Some(e) = error {
-            message = format!("{message}. {}", crate::i18n::trf("Загрузка остановлена ошибкой: {0}", &[&e]));
-        }
-        Ok(message)
-    }
-
     /// Listings the user deleted on this marketplace.
-    fn excluded_ids(&self, domain: &str) -> Result<Vec<i64>> {
+    pub(crate) fn excluded_ids(&self, domain: &str) -> Result<Vec<i64>> {
         let c = self.store.c();
         let mut st = c.prepare("SELECT listing_id FROM listing_meta WHERE domain IS ?1 AND excluded=1")?;
         let v = st.query_map([domain], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
@@ -405,15 +356,18 @@ impl Core {
 
     /// Similar listings from the database (see [`crate::sml`]) for the listing card. The ad's own page is read first if it has not been.
     pub async fn similar(&self, key: &str) -> Result<serde_json::Value> {
-        let details = self.enrich(key).await.unwrap_or_else(|e| {
-            tracing::warn!("details of {key}: {e}");
-            false
-        });
+        let (details, details_error) = match self.enrich(key).await {
+            Ok(read) => (read, None),
+            Err(e) => {
+                tracing::warn!("details of {key}: {e}");
+                (false, Some(e.to_string()))
+            }
+        };
         let (domain, id) = crate::bulk::parse_key(key)?;
         let Some(row) = self.store.listing_row(domain, id)? else { bail!("{}", crate::i18n::tr("Объявление не найдено")) };
         let store = self.store.clone();
         let report = tokio::task::spawn_blocking(move || crate::sml::similar(&store, &row)).await??;
-        Ok(json!({"key": key, "items": report.items, "market": report.market, "details": details}))
+        Ok(json!({"key": key, "items": report.items, "market": report.market, "details": details, "details_error": details_error}))
     }
 
     fn set_checking(&self, id: i64, on: bool) {
@@ -793,7 +747,6 @@ impl Core {
             filters.published_within_h = None;
             filters.published_from = None;
             filters.published_to = None;
-            filters.attrs.clear();
         }
         if !filters.cities.is_empty() || !i.city.trim().is_empty() {
             // a city is more precise than its region, and the requests carry only the city
@@ -833,14 +786,9 @@ impl Core {
         filters.states.retain(|s| s == "new" || s == "used");
         filters.attrs.retain(|a| !a.is_empty());
         self.validate_attrs(&i.domain, &filters).await?;
-        let query = i.query.trim().to_string();
-        if query.is_empty() {
-            if kind != SourceKind::KaspiClassifieds {
-                bail!("{}", crate::i18n::tr("пустой поисковый запрос"));
-            }
-            if filters.categories.is_empty() {
-                bail!("{}", crate::i18n::tr("Укажите поисковый запрос или выберите категорию"));
-            }
+        let query = crate::text::split_phrases(&i.query).join(", ");
+        if query.is_empty() && filters.categories.is_empty() {
+            bail!("{}", crate::i18n::tr("Укажите поисковый запрос или выберите категорию"));
         }
         let (mut city_id, mut city_name) = (None, None);
         if !i.city.trim().is_empty() {
@@ -946,15 +894,13 @@ impl Core {
 
     /// The marketplace's filter catalogue: memory → database (fresh for a week) → the API.
     /// A failed refresh falls back to an older copy rather than losing the feature.
-    /// Kaspi Объявления: only what was stored per category (see `classifieds_attributes`); Kaspi Shop has none.
+    /// The Kaspi sources: only what was stored per category (see `category_attributes`).
     pub async fn filter_catalog(&self, domain: &str, refresh: bool) -> Result<Arc<Vec<crate::olx::attrs::FilterDef>>> {
         if !valid_domain(domain) {
             bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
         }
-        match self.olx.kind_of(domain) {
-            SourceKind::KaspiClassifieds => return Ok(Arc::new(self.store.filter_catalog_load(domain)?.map(|c| c.1).unwrap_or_default())),
-            SourceKind::KaspiShop => return Ok(Arc::default()),
-            SourceKind::Olx => {}
+        if self.olx.kind_of(domain) != SourceKind::Olx {
+            return Ok(Arc::new(self.store.filter_catalog_load(domain)?.map(|c| c.1).unwrap_or_default()));
         }
         if !refresh && let Some(c) = self.catalogs.lock().unwrap_or_else(|e| e.into_inner()).get(domain) {
             return Ok(c.clone());
@@ -967,7 +913,13 @@ impl Core {
         let defs = if fresh && !refresh {
             cached.map(|c| c.1).unwrap_or_default()
         } else {
-            match self.olx.fetch_filter_catalog(domain).await {
+            let fetched = self.olx.fetch_filter_catalog(domain).await.and_then(|d| {
+                if d.is_empty() {
+                    bail!("{}", crate::i18n::trf("{0}: список характеристик не получен (формат ответа мог измениться)", &[&domain]));
+                }
+                Ok(d)
+            });
+            match fetched {
                 Ok(d) => {
                     self.store.filter_catalog_save(domain, &d)?;
                     d
@@ -995,27 +947,28 @@ impl Core {
         self.store.category_scope(domain, &roots)
     }
 
+    /// The definitions and the category scope an attribute choice is checked against. `None`: the choice belongs
+    /// to no category of the search (the Kaspi sources: a filter belongs to exactly the category it was read from).
+    async fn attr_context(&self, domain: &str, f: &Filters, a: &crate::olx::attrs::AttrFilter) -> Result<Option<(Arc<Vec<crate::olx::attrs::FilterDef>>, HashSet<i64>)>> {
+        if a.category_id.is_some_and(|c| !f.categories.iter().any(|x| x.id == c)) {
+            return Ok(None);
+        }
+        if self.olx.kind_of(domain) == SourceKind::Olx {
+            return Ok(Some((self.filter_catalog(domain, false).await?, self.attr_scope(domain, f, a)?)));
+        }
+        let id = match (a.category_id, f.categories.as_slice()) {
+            (Some(c), _) => c,
+            (None, [one]) => one.id,
+            _ => return Ok(None),
+        };
+        Ok(Some((Arc::new(self.category_attributes(domain, id, false).await?), HashSet::from([id]))))
+    }
+
     /// Reject attribute choices that the marketplace would refuse (HTTP 400) or silently turn into an empty result.
     async fn validate_attrs(&self, domain: &str, f: &Filters) -> Result<()> {
-        if f.attrs.is_empty() {
-            return Ok(());
-        }
-        let defs = self.filter_catalog(domain, false).await?;
         for a in &f.attrs {
-            if let Some(c) = a.category_id
-                && !f.categories.iter().any(|x| x.id == c)
-            {
+            let Some((defs, scope)) = self.attr_context(domain, f, a).await? else {
                 bail!("{}", crate::i18n::tr("Характеристика привязана к категории, которой нет в поиске"));
-            }
-            // Kaspi Объявления: a filter belongs to exactly the category page it was read from
-            let scope = if self.olx.kind_of(domain) == SourceKind::KaspiClassifieds {
-                match (a.category_id, f.categories.as_slice()) {
-                    (Some(c), _) => HashSet::from([c]),
-                    (None, [one]) => HashSet::from([one.id]),
-                    _ => bail!("{}", crate::i18n::tr("Характеристика привязана к категории, которой нет в поиске")),
-                }
-            } else {
-                self.attr_scope(domain, f, a)?
             };
             if let Err(m) = crate::olx::attrs::validate(&defs, a, &scope) {
                 bail!("{m}");
@@ -1040,28 +993,116 @@ impl Core {
         self.store.category_scope(domain, ids)
     }
 
-    /// What the search dialog offers for the chosen categories: attribute definitions and whether the condition
-    /// (new / used) applies to them at all.
+    /// Which of the common filters the source applies to these categories. For OLX the condition and exchange
+    /// depend on the category: `catalogue` = look them up (needs the filter catalogue), otherwise they stay as the
+    /// profile says.
+    async fn filter_support(&self, domain: &str, category_ids: &[i64], catalogue: bool) -> Result<FilterFlags> {
+        use crate::olx::profile::Support;
+        let p = crate::olx::profile::registry().get(domain).map(|p| p.filters.clone()).unwrap_or_default();
+        let has = |s: Support| s != Support::None;
+        let mut s = FilterFlags { state: has(p.condition), exchange: has(p.exchange), seller: has(p.seller_type), radius: has(p.radius), region: has(p.region), period: has(p.published) };
+        if catalogue && self.olx.kind_of(domain) == SourceKind::Olx {
+            let defs = self.filter_catalog(domain, false).await?;
+            let scope = self.scope_with_subtree(domain, category_ids).await?;
+            // a parent category shows the condition when any of its sub-categories has it
+            s.state &= category_ids.is_empty() || crate::olx::attrs::supports(&defs, crate::olx::attrs::STATE_KEY, &scope);
+            // exchange only where the catalogue really lists it: an unknown key is not a "yes" here
+            s.exchange &= defs.iter().any(|d| d.key.contains("exchange") && d.applies_to(&scope));
+        }
+        Ok(s)
+    }
+
+    /// What the search dialog offers for the chosen categories: attribute definitions and which of the common
+    /// filters apply.
     pub async fn search_options(&self, domain: &str, category_ids: &[i64], refresh: bool) -> Result<serde_json::Value> {
         let attrs = self.attributes_for(domain, category_ids, refresh).await?;
-        if self.olx.kind_of(domain) == SourceKind::KaspiClassifieds {
-            // the condition is one of the category's own filters there
-            return Ok(json!({"attrs": attrs, "state": false}));
+        let s = self.filter_support(domain, category_ids, true).await?;
+        Ok(json!({"attrs": attrs, "state": s.state, "exchange": s.exchange, "seller": s.seller, "radius": s.radius, "region": s.region, "period": s.period}))
+    }
+
+    /// The filters without what the source or the chosen categories do not support, and the names of what was
+    /// removed. For the dialog when the category changes; saving a search never does this silently.
+    pub async fn fit_filters(&self, domain: &str, f: &Filters) -> Result<(Filters, Vec<String>)> {
+        if !valid_domain(domain) {
+            bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
         }
-        let defs = self.filter_catalog(domain, false).await?;
-        let scope = self.scope_with_subtree(domain, category_ids).await?;
-        // a parent category shows the condition when any of its sub-categories has it
-        let state = category_ids.is_empty() || crate::olx::attrs::supports(&defs, crate::olx::attrs::STATE_KEY, &scope);
-        Ok(json!({"attrs": attrs, "state": state}))
+        let ids: Vec<i64> = f.categories.iter().map(|c| c.id).collect();
+        let support = self.filter_support(domain, &ids, !f.states.is_empty() || f.exchange.is_some()).await?;
+        let mut out = f.clone();
+        let mut removed = vec![];
+        let mut drop = |label: &str| removed.push(crate::i18n::tr(label));
+        if !support.region && (f.region_id.is_some() || f.region_name.is_some()) {
+            (out.region_id, out.region_name) = (None, None);
+            drop("весь регион");
+        }
+        if !support.state && !f.states.is_empty() {
+            out.states.clear();
+            drop("Состояние");
+        }
+        if !support.exchange && f.exchange.is_some() {
+            out.exchange = None;
+            drop("Обмен");
+        }
+        if !support.seller && f.seller.is_some() {
+            out.seller = None;
+            drop("Продавец");
+        }
+        if !support.period && (f.published_within_h.is_some() || f.published_from.is_some() || f.published_to.is_some()) {
+            (out.published_within_h, out.published_from, out.published_to) = (None, None, None);
+            drop("Опубликовано");
+        }
+
+        out.attrs.clear();
+        let wanted: Vec<_> = f.attrs.iter().filter(|a| !a.is_empty()).collect();
+        if !wanted.is_empty() && self.olx.kind_of(domain) == SourceKind::Olx {
+            self.scope_with_subtree(domain, &ids).await?; // a parent offers what its sub-categories have
+        }
+        let (mut lost, mut names) = (false, Vec::<String>::new());
+        for a in wanted {
+            let context = self.attr_context(domain, f, a).await?;
+            let mut kept = a.clone();
+            let fits = context.as_ref().is_some_and(|(defs, scope)| {
+                kept.values.retain(|v| {
+                    let one = crate::olx::attrs::AttrFilter { key: a.key.clone(), values: vec![v.clone()], ..Default::default() };
+                    crate::olx::attrs::validate(defs, &one, scope).is_ok()
+                });
+                // and what is left must pass the check made when saving (a reversed range does not)
+                defs.iter().any(|d| d.key == a.key && d.applies_to(scope)) && !kept.is_empty() && crate::olx::attrs::validate(defs, &kept, scope).is_ok()
+            });
+            if fits && kept.values.len() == a.values.len() {
+                out.attrs.push(kept);
+                continue;
+            }
+            if fits {
+                out.attrs.push(kept);
+            }
+            lost = true;
+            // the site's own name of the filter; the key is never shown
+            let label = match context.as_ref().and_then(|(defs, _)| defs.iter().find(|d| d.key == a.key)) {
+                Some(d) => Some(d.label.clone()),
+                None => self.store.filter_catalog_load(domain)?.and_then(|c| c.1.into_iter().find(|d| d.key == a.key)).map(|d| d.label),
+            };
+            if let Some(l) = label.filter(|l| !names.contains(l)) {
+                names.push(l);
+            }
+        }
+        if lost {
+            let title = crate::i18n::tr("Характеристики");
+            removed.push(if names.is_empty() { title } else { format!("{title}: {}", names.join(", ")) });
+        }
+        Ok((out, removed))
     }
 
     /// Attribute definitions for the chosen categories (what the search dialog offers), best first.
     /// If a category has no known sub-categories yet its subtree is loaded once, because brand-like filters
-    /// are defined on the leaves.
+    /// are defined on the leaves. The Kaspi sources have filters for exactly one category.
     pub async fn attributes_for(&self, domain: &str, category_ids: &[i64], refresh: bool) -> Result<Vec<crate::olx::attrs::FilterDef>> {
-        if self.olx.kind_of(domain) == SourceKind::KaspiClassifieds {
+        if !valid_domain(domain) {
+            bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
+        }
+        if self.olx.kind_of(domain) != SourceKind::Olx {
             return match category_ids {
-                [id] => self.classifieds_attributes(domain, *id, refresh).await,
+                [id] => self.category_attributes(domain, *id, refresh).await,
                 _ => Ok(vec![]),
             };
         }
@@ -1070,22 +1111,29 @@ impl Core {
         Ok(crate::olx::attrs::applicable(&defs, &scope).into_iter().cloned().collect())
     }
 
-    /// The filters of one Kaspi Объявления category: the stored copy, otherwise read from the category's page
-    /// (once per run) and merged into the stored catalogue.
-    async fn classifieds_attributes(&self, domain: &str, id: i64, refresh: bool) -> Result<Vec<crate::olx::attrs::FilterDef>> {
+    /// The filters of one Kaspi category: the stored copy, otherwise read from the site and merged into the stored
+    /// catalogue.
+    async fn category_attributes(&self, domain: &str, id: i64, refresh: bool) -> Result<Vec<crate::olx::attrs::FilterDef>> {
         let stored: Vec<_> = self.filter_catalog(domain, false).await?.iter().filter(|d| d.categories == [id]).cloned().collect();
-        if !refresh && !stored.is_empty() {
-            return Ok(stored);
-        }
+        // a category already read in this run may really have none
         let key = format!("{domain}:filters:{id}");
-        if !self.expanded.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) && !refresh {
+        if !refresh && (!stored.is_empty() || self.expanded.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)) {
             return Ok(stored);
         }
-        let Some(path) = self.store.categories(domain, None)?.into_iter().find(|c| c.id == id).map(|c| c.path) else {
-            self.expanded.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-            bail!("{}", crate::i18n::trf("категория {0} неизвестна для площадки {1}", &[&id, &domain]));
+        let unknown = || anyhow!("{}", crate::i18n::trf("категория {0} неизвестна для площадки {1}", &[&id, &domain]));
+        let fetched = if self.olx.kind_of(domain) == SourceKind::KaspiShop {
+            crate::kaspi::shop::category_code(id).ok_or_else(unknown)?;
+            self.olx.shop_filters(domain, id).await
+        } else {
+            let path = self.store.categories(domain, None)?.into_iter().find(|c| c.id == id).map(|c| c.path).ok_or_else(unknown)?;
+            self.olx.classifieds_filters(domain, id, &path).await
         };
-        match self.olx.classifieds_filters(domain, id, &path).await {
+        match fetched {
+            // a page that changed its shape reads as "nothing": that must not erase what is stored
+            Ok(fresh) if fresh.is_empty() && !stored.is_empty() => {
+                tracing::warn!("filters of {domain} category {id} not refreshed: the page lists none");
+                Ok(stored)
+            }
             Ok(fresh) => {
                 // held across load and save: two categories read at once must not overwrite each other
                 let _guard = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1093,10 +1141,11 @@ impl Core {
                 all.retain(|d| d.categories != [id]);
                 all.extend(fresh.iter().cloned());
                 self.store.filter_catalog_save(domain, &all)?;
+                // marked only now: a second caller must not take an unfinished read for "no filters"
+                self.expanded.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
                 Ok(fresh)
             }
             Err(e) => {
-                self.expanded.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
                 if stored.is_empty() {
                     return Err(e);
                 }
@@ -1194,10 +1243,21 @@ impl Core {
 
     /// Full UI state as JSON (never contains bot tokens).
     pub fn snapshot(&self) -> serde_json::Value {
+        let searches = self.store.searches().unwrap_or_default();
+        // by search id; the requests one by one are only in the figures of a search
+        let loading: serde_json::Map<_, _> = searches
+            .iter()
+            .filter_map(|s| {
+                let mut v = serde_json::to_value(self.store.load_progress(s).ok()?).ok()?;
+                v.as_object_mut()?.remove("requests");
+                Some((s.id.to_string(), v))
+            })
+            .collect();
         json!({
             "bots": self.store.bots().unwrap_or_default(),
             "targets": self.store.targets().unwrap_or_default(),
-            "searches": self.store.searches().unwrap_or_default(),
+            "searches": searches,
+            "loading": loading,
             "domains": crate::olx::domains(),
             "ai": self.ai_state(),
             "checking": self.checking.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect::<Vec<_>>(),
@@ -1765,6 +1825,7 @@ mod tests {
 #[cfg(test)]
 mod paging_tests {
     use super::*;
+    use crate::olx::Query;
     use wiremock::{
         matchers::{method, path, path_regex, query_param},
         Mock, MockServer, Request, ResponseTemplate,
@@ -1807,64 +1868,188 @@ mod paging_tests {
     }
 
     #[tokio::test]
-    async fn first_run_stops_at_fifty_and_load_more_continues_to_the_end_without_duplicates() {
+    async fn the_first_run_seeds_one_page_and_the_loading_continues_to_the_target_and_the_end() {
         let srv = MockServer::start().await;
-        Mock::given(path("/api/v1/offers")).respond_with(catalogue(120)).mount(&srv).await;
+        Mock::given(path("/api/v1/offers")).respond_with(catalogue(420)).mount(&srv).await;
         let core = core_for(&srv).await;
         let id = core.save_search(input(&[])).await.unwrap();
-        let e = core.load_more(id).await.unwrap_err().to_string();
+        let e = core.load_more(id, 1).await.unwrap_err().to_string();
         assert!(e.contains("Сначала выполните"), "{e}");
         core.run_search(id).await.unwrap();
-        assert_eq!(core.store.search(id).unwrap().unwrap().total_listings, FIRST_LOAD as i64);
-        assert_eq!(core.store.cursors(id).unwrap(), Some(vec![Some(50)]));
-        assert_eq!(srv.received_requests().await.unwrap().len(), 1);
-        assert!(core.load_more(id).await.unwrap().contains("50"));
-        assert!(core.load_more(id).await.unwrap().contains("20"));
-        let s = core.store.search(id).unwrap().unwrap();
-        assert_eq!((s.total_listings, s.has_more), (120, false));
-        assert_eq!(core.load_more(id).await.unwrap(), "Больше объявлений нет");
+        let get = || core.store.search(id).unwrap().unwrap();
+        assert_eq!((get().total_listings, get().load_target), (50, crate::loader::FIRST_LOAD));
+        while core.load_step(id).await.unwrap() {}
+        assert_eq!((get().total_listings, get().has_more), (300, true));
+        assert!(core.load_more(id, 2).await.unwrap().contains("100"));
+        assert!(core.load_more(id, 1).await.unwrap().contains("20"));
+        assert_eq!((get().total_listings, get().has_more), (420, false));
+        assert_eq!(core.store.load_progress(&get()).unwrap().state, "complete");
+        assert_eq!(core.load_more(id, 1).await.unwrap(), "Новых объявлений не найдено");
         assert!(core.store.ai_jobs(10).unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn every_city_gets_its_page_and_a_search_saved_before_paging_starts_over() {
+    async fn every_phrase_and_city_gets_its_page_and_repeats_are_stored_once() {
         let srv = MockServer::start().await;
-        Mock::given(path("/api/v1/offers")).respond_with(catalogue(40)).mount(&srv).await;
+        Mock::given(path("/api/v1/offers")).respond_with(catalogue(60)).mount(&srv).await;
         let core = core_for(&srv).await;
-        let id = core.save_search(input(&[1, 2, 3])).await.unwrap();
-        core.run_search(id).await.unwrap();
-        let ids = core.store.listing_ids(id).unwrap();
-        assert!([1, 2, 3].iter().all(|c| ids.contains(&(c * 1000 + 1))), "no city starves another: {ids:?}");
-        // 16 per request: 48 after one round is not enough yet, so all three are asked again
-        assert_eq!(core.store.cursors(id).unwrap(), Some(vec![Some(32); 3]));
-        // as saved by an older version: no positions at all
-        core.store.c().execute("UPDATE searches SET paging=NULL", []).unwrap();
-        assert!(core.store.search(id).unwrap().unwrap().has_more);
-        let message = core.load_more(id).await.unwrap();
-        assert!(message.contains("Загружено объявлений"), "{message}");
+        let id = core.save_search(SearchInput { query: " iphone 15 ,, IPHONE 15, айфон  15 ".into(), ..input(&[1, 2]) }).await.unwrap();
         let s = core.store.search(id).unwrap().unwrap();
-        assert_eq!(s.total_listings as usize, core.store.listing_ids(id).unwrap().len());
-        assert_eq!(s.total_listings, 120, "the eight older ones of every city were added");
+        assert_eq!(s.query, "iphone 15, айфон 15");
+        core.run_search(id).await.unwrap();
+        while core.load_step(id).await.unwrap() {}
+        let s = core.store.search(id).unwrap().unwrap();
+        assert_eq!(s.total_listings, 120, "both phrases find the same 60 per city");
+        let p = core.store.load_progress(&s).unwrap();
+        assert_eq!(p.requests.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["iphone 15 · c1", "iphone 15 · c2", "айфон 15 · c1", "айфон 15 · c2"]);
+        assert_eq!((p.state, p.scanned), ("complete", 240));
+        // one phrase more: nothing is lost, only its own requests are read
+        srv.reset().await;
+        Mock::given(path("/api/v1/offers")).and(query_param("query", "apple")).respond_with(offers(900_001..900_003, OLD)).up_to_n_times(2).mount(&srv).await;
+        Mock::given(path("/api/v1/offers")).respond_with(offers(0..0, OLD)).mount(&srv).await;
+        core.save_search(SearchInput { id, query: "iphone 15, айфон 15, apple".into(), ..input(&[1, 2]) }).await.unwrap();
+        assert_eq!(core.store.search(id).unwrap().unwrap().total_listings, 120);
+        while core.load_step(id).await.unwrap() {}
+        assert_eq!(core.store.search(id).unwrap().unwrap().total_listings, 122);
+        assert!(srv.received_requests().await.unwrap().iter().all(|r| r.url.as_str().contains("apple")));
+        // a phrase less is another search: it starts over
+        core.save_search(SearchInput { id, query: "apple".into(), ..input(&[1, 2]) }).await.unwrap();
+        assert_eq!(core.store.search(id).unwrap().unwrap().total_listings, 0);
     }
 
     #[tokio::test]
-    async fn an_error_in_the_middle_keeps_what_was_read_and_the_failed_position() {
+    async fn a_failing_request_waits_while_the_others_go_on_and_a_refused_one_is_reported() {
         let srv = MockServer::start().await;
-        let good = catalogue(200);
-        Mock::given(path("/api/v1/offers")).and(query_param("city_id", "2")).respond_with(ResponseTemplate::new(400)).mount(&srv).await;
+        let good = catalogue(80);
+        Mock::given(path("/api/v1/offers")).and(query_param("city_id", "2")).respond_with(ResponseTemplate::new(500)).mount(&srv).await;
+        Mock::given(path("/api/v1/offers")).and(query_param("city_id", "3")).respond_with(ResponseTemplate::new(400)).mount(&srv).await;
         Mock::given(path("/api/v1/offers")).respond_with(good).mount(&srv).await;
         let core = core_for(&srv).await;
         let id = core.save_search(input(&[1, 2, 3])).await.unwrap();
-        core.run_search(id).await.unwrap(); // partial first run is kept
-        assert_eq!(core.store.search(id).unwrap().unwrap().total_listings, 32);
-        assert_eq!(core.store.cursors(id).unwrap(), Some(vec![Some(16), Some(0), Some(16)]));
-        let message = core.load_more(id).await.unwrap();
-        assert!(message.contains("Загружено объявлений: 32") && message.contains("Загрузка остановлена ошибкой"), "{message}");
-        assert_eq!(core.store.cursors(id).unwrap(), Some(vec![Some(32), Some(0), Some(32)]));
+        core.run_search(id).await.unwrap(); // a partial first run is kept
+        while core.load_step(id).await.unwrap() {}
+        let s = core.store.search(id).unwrap().unwrap();
+        assert_eq!(s.total_listings, 80);
+        let p = core.store.load_progress(&s).unwrap();
+        assert_eq!(p.requests.iter().map(|l| l.status.as_str()).collect::<Vec<_>>(), ["complete", "waiting", "failed"]);
+        assert_eq!((p.state, p.found), ("waiting_retry", None), "never called complete");
+        assert!(p.retry_at.is_some() && p.requests[2].error.as_deref().unwrap().contains("400"));
+        // the site is back: "load more" tries again at once
+        srv.reset().await;
+        Mock::given(path("/api/v1/offers")).respond_with(catalogue(80)).mount(&srv).await;
+        core.load_more(id, 4).await.unwrap();
+        let s = core.store.search(id).unwrap().unwrap();
+        assert_eq!((s.total_listings, core.store.load_progress(&s).unwrap().state), (240, "complete"));
         // the first request of all failing with nothing read is an error
+        srv.reset().await;
+        Mock::given(path("/api/v1/offers")).respond_with(ResponseTemplate::new(400)).mount(&srv).await;
         let first = core.save_search(input(&[2])).await.unwrap();
         assert!(core.run_search(first).await.is_err());
         assert!(core.store.search(first).unwrap().unwrap().seeded_at.is_none());
+    }
+
+    /// Answers like the real site: newest renewal first, 15 promoted ads (positions, not ids) on top of `limit`, links, a cap of 1000.
+    /// Ad `i` was renewed `i * step_h` hours ago; every third one was created years before.
+    fn olx_like(total: i64, step_h: i64) -> impl Fn(&Request) -> ResponseTemplate {
+        move |r| {
+            let (offset, limit) = (param(r, "offset").unwrap(), param(r, "limit").unwrap());
+            let price = |i: i64| 1000 + i * 7919 % 100_000;
+            let bound = |k: &str| r.url.query_pairs().find(|(x, _)| x == k).and_then(|(_, v)| v.parse::<f64>().ok());
+            let (from, to) = (bound("filter_float_price:from").unwrap_or(0.0), bound("filter_float_price:to").unwrap_or(f64::MAX));
+            let all: Vec<i64> = (1..=total).filter(|i| (from..=to).contains(&(price(*i) as f64))).collect();
+            let shown = (all.len() as i64).min(1000);
+            let now = chrono::Utc::now();
+            let ad = |i: i64| {
+                let at = now - chrono::Duration::hours(i * step_h) - chrono::Duration::minutes(5);
+                let created = if i % 3 == 0 { OLD.to_string() } else { at.to_rfc3339() };
+                json!({"id": i, "title": format!("t{i}"), "url": format!("https://x/{i}"), "created_time": created, "last_refresh_time": at.to_rfc3339(),
+                       "params": [{"key": "price", "value": {"value": price(i), "currency": "KZT"}}]})
+            };
+            let mut data: Vec<_> = (0..15).map(|n| ad(all[(offset + n * 37) as usize % all.len()])).collect();
+            data.extend((offset..shown.min(offset + limit)).map(|n| ad(all[n as usize])));
+            let mut links = json!({"self": {"href": format!("https://x/?offset={offset}&limit={limit}")}});
+            if offset + limit < shown {
+                links["next"] = json!({"href": format!("https://x/?offset={}&limit={limit}", offset + limit)});
+            }
+            ResponseTemplate::new(200).set_body_json(json!({"data": data, "metadata": {"promoted": (0..15).collect::<Vec<_>>(), "total_elements": shown}, "links": links}))
+        }
+    }
+
+    #[tokio::test]
+    async fn three_months_are_loaded_without_gaps_through_errors_and_a_restart() {
+        let srv = MockServer::start().await;
+        // 800 ads over 133 days; the third page fails, the fifth one never answers properly
+        Mock::given(path("/api/v1/offers")).and(query_param("offset", "100")).respond_with(ResponseTemplate::new(500)).up_to_n_times(3).mount(&srv).await;
+        Mock::given(path("/api/v1/offers")).and(query_param("offset", "200")).respond_with(ResponseTemplate::new(200).set_body_string("<html>")).up_to_n_times(1).mount(&srv).await;
+        Mock::given(path("/api/v1/offers")).respond_with(olx_like(800, 4)).mount(&srv).await;
+        let core = core_for(&srv).await;
+        let id = core.save_search(SearchInput { filters: Filters { published_within_h: Some(90 * 24), ..Default::default() }, ..input(&[]) }).await.unwrap();
+        core.run_search(id).await.unwrap();
+        while core.load_step(id).await.unwrap() {}
+        let get = || core.store.search(id).unwrap().unwrap();
+        assert_eq!(core.store.load_progress(&get()).unwrap().state, "waiting_retry");
+        // the pause is over; a new engine on the same database goes on from there
+        for _ in 0..2 {
+            core.store.c().execute("UPDATE search_loads SET retry_at='2020-01-01T00:00:00+00:00' WHERE status='waiting'", []).unwrap();
+            while core.load_step(id).await.unwrap() {}
+        }
+        let ids = core.store.listing_ids(id).unwrap();
+        let inside: HashSet<i64> = (1..=800).filter(|i| i * 4 < 90 * 24).collect();
+        let missing: Vec<_> = inside.difference(&ids).collect();
+        assert!(missing.is_empty(), "missing {missing:?}");
+        assert_eq!(ids.difference(&inside).count(), 0, "nothing older than the period");
+        let p = core.store.load_progress(&get()).unwrap();
+        assert_eq!((p.state, get().has_more), ("complete", false));
+        assert!(p.scanned <= 650, "reading stops at the start of the period");
+    }
+
+    #[tokio::test]
+    async fn a_list_cut_off_by_the_site_is_read_in_price_ranges_and_never_called_complete() {
+        let srv = MockServer::start().await;
+        Mock::given(path("/api/v1/offers")).respond_with(olx_like(2600, 1)).mount(&srv).await;
+        let core = core_for(&srv).await;
+        let id = core.save_search(SearchInput { filters: Filters { published_within_h: Some(365 * 24), ..Default::default() }, ..input(&[]) }).await.unwrap();
+        core.run_search(id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async { while core.load_step(id).await.unwrap() {} }).await.expect("ends");
+        let s = core.store.search(id).unwrap().unwrap();
+        let p = core.store.load_progress(&s).unwrap();
+        assert_eq!((p.state, p.found, p.found_is_minimum, s.has_more), ("site_limited", Some(1000), true, false));
+        assert_eq!(s.total_listings, 2600, "{:?}", p.requests.iter().map(|l| (&l.label, l.scanned, &l.status)).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn an_ad_published_while_loading_is_still_announced_and_a_burst_is_read_to_its_end() {
+        let srv = MockServer::start().await;
+        Mock::given(path("/api/v1/offers")).respond_with(catalogue(60)).mount(&srv).await;
+        let core = core_for(&srv).await;
+        let id = core.save_search(input(&[])).await.unwrap();
+        core.run_search(id).await.unwrap();
+        srv.reset().await;
+        // 130 new ads since the last check: three pages
+        Mock::given(path("/api/v1/offers")).respond_with(|r: &Request| {
+            let o = param(r, "offset").unwrap();
+            offers((o..130.min(o + 50)).map(|i| 5000 + i), NEW)
+        }).mount(&srv).await;
+        core.load_step(id).await.unwrap();
+        let unsent = |c: &Arc<Core>| c.store.c().query_row("SELECT COUNT(*) FROM listings WHERE notified=0", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert!(unsent(&core) > 0, "left for the next check to announce");
+        let _ = core.run_search(id).await; // no chat: they stay unsent
+        assert_eq!(unsent(&core), 130);
+    }
+
+    #[tokio::test]
+    async fn a_category_without_words_is_enough_on_every_marketplace() {
+        let srv = MockServer::start().await;
+        let core = core_for(&srv).await;
+        let c = |id| crate::olx::Category { id, parent_id: None, name: "Телефоны".into(), path: "x".into(), depth: 1 };
+        core.store.replace_categories("olx.pl", &[c(85)]).unwrap();
+        for (domain, id) in [("olx.pl", 85), ("kaspi.kz", 22)] {
+            let i = SearchInput { domain: domain.into(), query: " , ".into(), filters: Filters { categories: vec![filters::CategoryRef { id, name: "Телефоны".into() }], ..Default::default() }, ..Default::default() };
+            let s = core.prepare_search(i).await.unwrap();
+            assert_eq!((s.query.as_str(), s.name.as_str()), ("", "Телефоны"));
+        }
+        let q = Query { domain: "kaspi.kz".into(), category_id: Some(22), ..Default::default() };
+        assert!(!crate::kaspi::shop::params(&q, 0).iter().any(|p| p.0 == "text"), "an empty text gives an empty answer");
     }
 
     #[tokio::test]
@@ -1920,7 +2105,7 @@ mod paging_tests {
         assert!(error(SearchInput { min_price: Some(9.0), max_price: Some(1.0), ..input(&[]) }).await.contains("больше цены"));
         assert!(error(SearchInput { sort: "cheap".into(), ..input(&[]) }).await.contains("cheap"));
         assert!(error(SearchInput { filters: Filters { published_from: Some("x".into()), ..Default::default() }, ..input(&[]) }).await.contains("дату публикации"));
-        assert!(error(SearchInput { query: " ".into(), ..input(&[]) }).await.contains("пустой"));
+        assert!(error(SearchInput { query: " ".into(), ..input(&[]) }).await.contains("выберите категорию"));
     }
 
     #[tokio::test]
@@ -1940,7 +2125,136 @@ mod paging_tests {
             .await
             .unwrap();
         assert!(s.filters.seller.is_none() && s.filters.published_from.is_none() && s.filters.published_within_h.is_none());
-        assert!(core.search_options("kaspi.kz", &[last.id], false).await.unwrap()["attrs"].as_array().unwrap().is_empty());
+        // the mock serves nothing: the filters cannot be read, which is an error and not "no filters"
+        assert!(core.search_options("kaspi.kz", &[last.id], false).await.is_err());
+        assert!(core.search_options("kaspi.kz", &[last.id, 1], false).await.unwrap()["attrs"].as_array().unwrap().is_empty());
+    }
+
+    fn shop_filters_body() -> String {
+        std::fs::read_to_string(format!("{}/fixtures/kaspi-filters.json", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+    const PHONES: i64 = 22;
+    fn choice(key: &str, values: &[&str], cat: i64) -> crate::olx::attrs::AttrFilter {
+        crate::olx::attrs::AttrFilter { key: key.into(), values: values.iter().map(|v| v.to_string()).collect(), category_id: Some(cat), ..Default::default() }
+    }
+    fn in_categories(ids: &[i64], attrs: Vec<crate::olx::attrs::AttrFilter>) -> Filters {
+        Filters { categories: ids.iter().map(|id| filters::CategoryRef { id: *id, name: format!("c{id}") }).collect(), attrs, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn kaspi_shop_attributes_are_read_cached_validated_and_reach_the_request() {
+        let srv = MockServer::start().await;
+        let filters = Mock::given(method("GET"))
+            .and(path("/yml/product-view/pl/filters"))
+            .and(query_param("q", ":category:Smartphones"))
+            .and(query_param("page", "0"))
+            .and(query_param("sort", "relevance"))
+            .and(query_param("c", crate::kaspi::shop::DEFAULT_CITY))
+            .respond_with(ResponseTemplate::new(200).set_body_string(shop_filters_body()))
+            .expect(2)
+            .mount_as_scoped(&srv)
+            .await;
+        let core = core_for(&srv).await;
+        let o = core.search_options("kaspi.kz", &[PHONES], false).await.unwrap();
+        for flag in ["state", "exchange", "seller", "radius", "region", "period"] {
+            assert_eq!(o[flag], false, "{flag}");
+        }
+        let keys: Vec<&str> = o["attrs"].as_array().unwrap().iter().filter_map(|a| a["key"].as_str()).collect();
+        assert_eq!(keys, ["shop:manufacturerName", "shop:Smartphones*Memory size", "shop:Smartphones*5G", "shop:Smartphones*Battery capacity"]);
+        assert_eq!((o["attrs"][1]["values"][0]["value"].as_str(), o["attrs"][3]["unit"].as_str()), (Some("128 ГБ"), Some("мАч")));
+        core.search_options("kaspi.kz", &[PHONES], false).await.unwrap(); // stored: no request
+        core.search_options("kaspi.kz", &[PHONES], true).await.unwrap();
+        assert!(srv.received_requests().await.unwrap().iter().all(|r| !r.url.query_pairs().any(|(k, _)| k == "text")));
+        assert_eq!(core.store.filter_catalog_load("kaspi.kz").unwrap().unwrap().1.len(), 4, "replaced, not appended");
+        drop(filters);
+
+        let mk = |cats: &[i64], a: crate::olx::attrs::AttrFilter| SearchInput { domain: "kaspi.kz".into(), filters: in_categories(cats, vec![a]), ..Default::default() };
+        assert!(core.save_search(mk(&[PHONES], choice("shop:Smartphones*Memory size", &["1 ТБ"], PHONES))).await.is_err(), "no such value");
+        assert!(core.save_search(mk(&[PHONES], choice("shop:allMerchants", &["x"], PHONES))).await.is_err(), "not an attribute");
+        assert!(core.save_search(mk(&[PHONES], choice("shop:manufacturerName", &["Acme"], 2))).await.is_err(), "a category that is not searched");
+        let mut i = mk(&[PHONES], choice("shop:Smartphones*Memory size", &["128 ГБ", "256 ГБ"], PHONES));
+        i.filters.attrs.push(choice("shop:manufacturerName", &["Acme"], PHONES));
+        let id = core.save_search(i).await.unwrap();
+        let s = core.store.search(id).unwrap().unwrap();
+        let queries = filters::build_queries(&s).unwrap();
+        let q = crate::kaspi::shop::params(&queries[0], 0).into_iter().find(|p| p.0 == "q").unwrap().1;
+        assert_eq!(q, ":category:Smartphones:Smartphones*Memory size:128 ГБ:Smartphones*Memory size:256 ГБ:manufacturerName:Acme");
+        assert!(core.search_options("kaspi.kz", &[PHONES, 2], false).await.unwrap()["attrs"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_broken_attribute_answer_is_an_error_and_is_not_cached() {
+        for body in ["<html>", r#"{"data":{"cards":[]}}"#, r#"{"data":{"filters":[]}}"#] {
+            let srv = MockServer::start().await;
+            Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_string(body)).expect(2).mount(&srv).await;
+            let core = core_for(&srv).await;
+            for _ in 0..2 {
+                let e = core.search_options("kaspi.kz", &[PHONES], false).await.unwrap_err().to_string();
+                assert!(e.contains("список характеристик не получен"), "{e}");
+            }
+            assert!(core.store.filter_catalog_load("kaspi.kz").unwrap().is_none());
+        }
+        let srv = MockServer::start().await;
+        Mock::given(path("/api/v1/offers/metadata/filters/")).respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":{}}"#)).mount(&srv).await;
+        let e = core_for(&srv).await.search_options("olx.pl", &[], false).await.unwrap_err().to_string();
+        assert!(e.contains("список характеристик не получен"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn options_and_fit_filters_follow_the_source_and_the_category() {
+        let srv = MockServer::start().await;
+        let mut catalogue: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/fixtures/olx.kz.filters.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        catalogue["data"]["filter_bool_exchange"] = json!([{"label": "Обмен", "type": "checkbox", "options": [{"categories": [38]}], "values": []}]);
+        Mock::given(path("/api/v1/offers/metadata/filters/")).respond_with(ResponseTemplate::new(200).set_body_json(catalogue)).mount(&srv).await;
+        Mock::given(path("/yml/product-view/pl/filters")).respond_with(ResponseTemplate::new(200).set_body_string(shop_filters_body())).mount(&srv).await;
+        let core = core_for(&srv).await;
+        let c = |id, parent_id, name: &str| crate::olx::Category { id, parent_id, name: name.into(), path: name.into(), depth: 1 };
+        core.store.replace_categories("olx.kz", &[c(1, None, "Недвижимость"), c(38, None, "Компьютеры"), c(44, None, "Телефоны"), c(85, Some(44), "Смартфоны")]).unwrap();
+        let flags = |o: serde_json::Value| ["state", "exchange", "seller", "radius", "region", "period"].map(|k| o[k].as_bool().unwrap());
+        let options = async |domain: &str, ids: &[i64]| flags(core.search_options(domain, ids, false).await.unwrap());
+        assert_eq!(options("olx.kz", &[38]).await, [true, true, true, true, true, true]);
+        assert_eq!(options("olx.kz", &[85]).await, [false, false, true, true, true, true], "the trimmed catalogue lists no condition for phones");
+        assert_eq!(options("olx.kz", &[1]).await, [false, false, true, true, true, true]);
+        assert_eq!(options("olx.kz", &[]).await, [true, false, true, true, true, true]);
+        assert_eq!(options(KL, &[]).await, [false, false, true, false, false, true]);
+        assert_eq!(options("kaspi.kz", &[]).await, [false; 6]);
+
+        let full = |ids: &[i64], attrs| Filters {
+            region_id: Some(1),
+            states: vec!["used".into()],
+            exchange: Some(true),
+            seller: Some("private".into()),
+            published_within_h: Some(24),
+            ..in_categories(ids, attrs)
+        };
+        // the category changed from phones to real estate
+        let phone = choice("filter_enum_mobile_phone_manufacturer", &["2065"], 85);
+        let (fit, removed) = core.fit_filters("olx.kz", &full(&[1], vec![phone.clone()])).await.unwrap();
+        assert_eq!((fit.states.len(), fit.exchange, fit.seller.is_some(), fit.region_id, fit.attrs.len()), (0, None, true, Some(1), 0));
+        assert_eq!(removed, ["Состояние", "Обмен", "Характеристики: Марка телефона"]);
+        // a parent offers the attributes of its sub-categories; only the unknown value goes
+        let two = choice("filter_enum_mobile_phone_manufacturer", &["2065", "999999"], 44);
+        let (fit, removed) = core.fit_filters("olx.kz", &in_categories(&[44], vec![two])).await.unwrap();
+        assert_eq!((fit.attrs[0].values.clone(), removed), (vec!["2065".to_string()], vec!["Характеристики: Марка телефона".to_string()]));
+        let years = crate::olx::attrs::AttrFilter { key: "filter_float_motor_year".into(), from: Some(2020.0), to: Some(2010.0), ..Default::default() };
+        core.store.replace_categories("olx.kz", &[c(108, None, "Легковые")]).unwrap();
+        let (fit, removed) = core.fit_filters("olx.kz", &in_categories(&[108], vec![years])).await.unwrap();
+        assert!(fit.attrs.is_empty() && removed.len() == 1, "what saving would refuse is not kept: {removed:?}");
+        core.store.replace_categories("olx.kz", &[c(1, None, "Недвижимость"), c(38, None, "Компьютеры")]).unwrap();
+        let good = full(&[38], vec![]);
+        assert_eq!(core.fit_filters("olx.kz", &good).await.unwrap(), (good, vec![]));
+
+        let shop = choice("shop:manufacturerName", &["Acme"], PHONES);
+        let (fit, removed) = core.fit_filters("kaspi.kz", &full(&[PHONES], vec![shop.clone()])).await.unwrap();
+        assert_eq!(fit, in_categories(&[PHONES], vec![shop.clone()]));
+        assert_eq!(removed, ["весь регион", "Состояние", "Обмен", "Продавец", "Опубликовано"]);
+        core.search_options("kaspi.kz", &[PHONES], false).await.unwrap();
+        let (fit, removed) = core.fit_filters("kaspi.kz", &in_categories(&[2], vec![shop])).await.unwrap();
+        assert!(fit.attrs.is_empty() && removed.len() == 1 && removed[0].starts_with("Характеристики: "), "{removed:?}");
+
+        let (fit, removed) = core.fit_filters(KL, &full(&[268], vec![])).await.unwrap();
+        assert_eq!((fit.seller.is_some(), fit.published_within_h, fit.region_id, fit.states.len()), (true, Some(24), None, 0));
+        assert_eq!(removed, ["весь регион", "Состояние", "Обмен"]);
     }
 
     fn nuxt(state: &str) -> ResponseTemplate {
@@ -1967,6 +2281,12 @@ mod paging_tests {
         core.search_options(KL, &[268], true).await.unwrap();
         assert_eq!(core.store.filter_catalog_load(KL).unwrap().unwrap().1.len(), 1, "replaced, not appended");
         assert!(core.search_options(KL, &[268, 5], false).await.unwrap()["attrs"].as_array().unwrap().is_empty());
+        {
+            // a refresh that finds no filters on the page keeps the stored ones
+            let _empty = Mock::given(path("/elektronika/noutbuki/")).respond_with(nuxt("{pinia:{}}")).with_priority(1).expect(1).mount_as_scoped(&srv).await;
+            assert_eq!(core.search_options(KL, &[268], true).await.unwrap()["attrs"][0]["key"], "filter_enum_k143");
+            assert_eq!(core.store.filter_catalog_load(KL).unwrap().unwrap().1.len(), 1);
+        }
         let mk = |cat: i64, value: &str| SearchInput {
             domain: KL.into(),
             filters: Filters {

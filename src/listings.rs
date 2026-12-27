@@ -87,6 +87,13 @@ pub struct Row {
     /// District or street, when the ad states it.
     pub address: Option<String>,
     pub created: Option<String>,
+    /// When the seller renewed the ad.
+    pub refreshed: Option<String>,
+    /// Page views, as the site counts them (not a sign of demand).
+    pub views: Option<i64>,
+    pub seller_since: Option<String>,
+    /// The user has opened the listing here.
+    pub viewed: bool,
     pub first_seen: String,
     pub photo: Option<String>,
     pub first_price: Option<f64>,
@@ -177,7 +184,8 @@ const SELECT: &str = "SELECT l.domain, l.listing_id, l.search_id, l.title, l.url
     a.score, a.verdict, a.summary, a.pros, a.risks, a.hidden_costs, a.cost_level, a.confidence, a.analyzed_at, a.model,
     EXISTS(SELECT 1 FROM favorites fv WHERE fv.domain IS l.domain AND fv.listing_id = l.listing_id) AS fav,
     COALESCE((SELECT m.status FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id = l.listing_id), 'new') AS st,
-    a.meta, l.attrs, l.address
+    a.meta, l.attrs, l.address, l.refreshed, l.views, l.seller_since,
+    EXISTS(SELECT 1 FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id = l.listing_id AND m.viewed_at IS NOT NULL)
   FROM listings l
   LEFT JOIN ai_analysis a ON a.domain IS l.domain AND a.listing_id = l.listing_id";
 
@@ -227,6 +235,10 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         status: r.get(30)?,
         attrs: r.get::<_, Option<String>>(32)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         address: r.get(33)?,
+        refreshed: r.get(34)?,
+        views: r.get(35)?,
+        seller_since: r.get(36)?,
+        viewed: r.get(37)?,
         ai,
     })
 }

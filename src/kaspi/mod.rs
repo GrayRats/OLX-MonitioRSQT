@@ -3,6 +3,8 @@
 pub mod cities;
 pub mod classifieds;
 pub mod nuxt;
+pub mod product;
+pub mod reviews;
 pub mod robots;
 pub mod shop;
 

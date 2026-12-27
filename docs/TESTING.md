@@ -1,6 +1,6 @@
-# Тестирование OLX Radar 0.7.0
+# Тестирование OLX Radar 0.8.0
 
-Все автоматические проверки: `cargo test` (≈115 тестов, без сети и без графической сессии) и `cargo clippy --all-targets` (без предупреждений).
+Все автоматические проверки: `cargo test` (около 400 тестов, без сети и без графической сессии) и `cargo clippy --all-targets` (без предупреждений).
 Проверки на реальных сервисах помечены `#[ignore]` и запускаются явно.
 
 ## Матрица критериев приёмки
@@ -20,7 +20,10 @@
 | Экспорт XLSX / CSV | XLSX читается обратно (`calamine`): листы, типы ячеек, нет формул; CSV round-trip; 6 режимов; >5000 строк | `export::tests`, `export::csv::tests` |
 | Telegram: уведомления и команды | wiremock: клавиатуры, документ (multipart), `callback_query`, все команды, права доступа; город, радиус и категория в `/add` и `/search` | `telegram::tests`, `notify::tests`, `bot::tests` (`add_and_search_honour_city_and_category`), `core::tests` |
 | Telegram: сообщение об объявлении и его изменение | компактный HTML и пределы длины, настройки характеристик, 0–2 фото с откатом к тексту, «Показать / Скрыть» меняет то же сообщение, готовый анализ дописывается, отклонённое сообщение не задерживает остальные | `notify::tests`, `core::tests::the_analysis_opens_and_closes_in_place`, `core::tests::a_finished_analysis_is_added_to_the_message_already_in_the_chat`, `core::tests::a_refused_message_does_not_hold_up_the_others`, `telegram::tests::an_edit_that_changes_nothing_is_fine` |
-| Постраничная загрузка и «Загрузить ещё» | первая проверка до 50, без повторов и AI-задач, все города, позиции после ошибки; страницы Kaspi Shop | `core::paging_tests::first_run_stops_at_fifty_and_load_more_continues_to_the_end_without_duplicates`, `core::paging_tests::every_city_gets_its_page_and_a_search_saved_before_paging_starts_over`, `core::paging_tests::an_error_in_the_middle_keeps_what_was_read_and_the_failed_position`, `kaspi::shop::tests::deep_pages_use_the_other_endpoint_the_price_is_checked_here_and_400_ends_the_list` |
+| Полнота загрузки | продвигаемые объявления не сдвигают страницы, повторы с растущей паузой, продолжение после перезапуска, предел площадки виден, деление по ценам | `loader`, `core::paging_tests`; вживую `cargo test live_three_months -- --ignored` |
+| Карточка, статистика, план запросов | данные Kaspi Shop читаются один раз и хранятся сутки, авторы отзывов не сохраняются, отзывы отдельно от объявлений | `cards`, `kaspi::product`, `kaspi::reviews` |
+| Рынок | новые и б/у, разные валюты не смешиваются, большая группа не вытесняет маленькую, повторы убираются | `sml::market` |
+| Массовый анализ до 20 | пределы, одна ошибка не останавливает остальные, отмена, повтор, перезапуск; продавец, дата, регион, бонусы и доставка не уходят в модель | `ai::batch::tests` |
 | Повторы запросов | растущие паузы, три попытки при 5xx и тайм-аутах, отказ 4xx не повторяется, `Retry-After`; сбой части запросов не скрывает остальное | `retry::tests`, `core::paging_tests::a_failing_request_of_a_poll_does_not_hide_what_the_others_found` |
 | Kaspi Объявления: адрес поиска и проверка ответа | фильтры в пути адреса, `robots.txt`, непринятый фильтр замечается, страницы и локальная цена, данные со страницы объявления | `kaspi::classifieds::tests` (`every_filter_becomes_a_part_of_the_address`, `a_dropped_filter_is_noticed`, `categories_and_first_page_are_read_and_robots_txt_is_obeyed`), `core::paging_tests::new_classifieds_ads_are_completed_from_their_own_pages` |
 | История сравнений и анализов | отчёт открывается без запроса к AI, «Обновить» добавляет версию, ошибка не портит сохранённое, прежние оценки в карточке | `ai::compare::tests::a_report_is_stored_and_opened_again_without_asking_the_ai`, `ai::compare::tests::force_adds_a_version_and_a_failure_keeps_the_saved_ones`, `ai::queue::tests::replaced_analyses_move_to_the_history_with_their_meta` |
@@ -52,6 +55,7 @@ OLX_TEST_AI_URL=http://127.0.0.1:1234/v1 OLX_TEST_AI_MODEL=<модель> OLX_TE
 ```
 
 ## Что автоматически НЕ проверено (честный список)
+- **0.8.0:** массовый анализ проверен на имитации модели, не на настоящей. Окна снимались программной отрисовкой Qt без видеокарты; нажатия мышью и подсказки при наведении проверены не все.
 - Мок-сервер (wiremock) подвисает на ответах крупнее ~16 КБ при тесте (особенность тестовой связки); поэтому в мок-тестах используется уменьшенная копия каталога, а разбор настоящих мегабайтных ответов проверяется живым тестом.
 - Формат булевых фильтров `filter_bool_*` не проверен на сервере.
 - **Живая отправка в Telegram**: нужен подтверждённый чат (написать боту `/start`, подтвердить во вкладке Telegram, «Тест»). Вся логика проверена на моке Bot API.

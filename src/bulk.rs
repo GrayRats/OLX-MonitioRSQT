@@ -97,8 +97,14 @@ pub fn rows(store: &Store, keys: &[String]) -> (Vec<Row>, Report) {
 
 /// Links of the listings, one per line, for "copy links" / "open links".
 pub fn urls(store: &Store, keys: &[String]) -> (Vec<String>, Report) {
+    let (links, rep) = links(store, keys);
+    (links.into_iter().map(|l| l.1).collect(), rep)
+}
+
+/// `(key, url)` of the listings that can be opened.
+pub fn links(store: &Store, keys: &[String]) -> (Vec<(String, String)>, Report) {
     let (rows, rep) = rows(store, keys);
-    (rows.into_iter().map(|r| r.url).filter(|u| u.starts_with("http")).collect(), rep)
+    (rows.into_iter().filter(|r| r.url.starts_with("http")).map(|r| (r.key(), r.url)).collect(), rep)
 }
 
 #[cfg(test)]

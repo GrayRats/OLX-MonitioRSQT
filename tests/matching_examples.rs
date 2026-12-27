@@ -9,6 +9,7 @@ const MODEL: Kind = Kind::SameModel;
 const SIM: Kind = Kind::Similar;
 const DIFF: Kind = Kind::Different;
 
+#[allow(clippy::too_many_arguments)]
 fn row(domain: &str, id: i64, title: &str, price: Option<f64>, cur: Option<&str>, city: Option<&str>, desc: &str, attrs: &[(&str, &str)]) -> Row {
     Row {
         domain: domain.to_string(),
@@ -328,7 +329,7 @@ fn messages_match_expectations() {
     ]});
 
     // 19. the visible limit counts entities as one char
-    let entities = format!("{}", "&amp;".repeat(10));
+    let entities = "&amp;".repeat(10);
     msgs.push(Msg { name: "visible_len entity", html: entities.clone(), limit: 10, checks: vec![
         ("&amp; counts as one", visible_len(&entities) == 10),
     ]});

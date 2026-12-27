@@ -25,9 +25,9 @@ const KEY_PREFIX: &str = "filter_enum_k";
 
 /// The `window.__NUXT__` literal of an HTML page, evaluated safely (no JavaScript is run).
 pub fn extract_state(html: &str) -> Result<Value> {
-    let start = html.find("window.__NUXT__=").ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
+    let start = html.find("window.__NUXT__=").ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")))?;
     let end = html[start..].find("</script>").map_or(html.len(), |e| start + e);
-    nuxt::parse_nuxt(&html[start..end]).map_err(|e| anyhow!("{}: {e}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))
+    nuxt::parse_nuxt(&html[start..end]).map_err(|e| anyhow!("{}: {e}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")))
 }
 
 /// Category tree from the home page state (`pinia.category.categoriesByLevel`).
@@ -190,6 +190,7 @@ pub fn parse_adverts(state: &Value, base: &str, category: Option<&str>) -> Vec<L
                         city: x["region"].as_str().map(str::to_string),
                         address: None,
                         created: x["date"].as_str().map(str::to_string),
+                        refreshed: None,
                         photos: photo.iter().cloned().collect(),
                         photo,
                         promoted: x["isPromoted"].as_bool().unwrap_or(false),
@@ -272,11 +273,20 @@ pub struct AdDetails {
     pub description: Option<String>,
     pub address: Option<String>,
     pub photos: Vec<String>,
+    /// How many times the advert page was viewed.
+    pub views: Option<i64>,
+    /// The owner's public name, for the card.
+    pub seller_name: Option<String>,
+    /// Since when the owner is on the site, as the site writes it.
+    pub seller_since: Option<String>,
+    pub is_business: Option<bool>,
 }
 
-/// Parameters, full text, address and pictures from the state of an advert page. The owner is never read.
+/// Parameters, full text, address, pictures, view count and seller from the state of an advert page. Of the owner only the
+/// public name (for the card, never sent to the AI), the date on the site and the business flag are read.
 pub fn parse_ad(state: &Value) -> Option<AdDetails> {
-    let ad = state["fetch"].as_object()?.values().map(|v| &v["advert"]).find(|a| a["itemData"].is_object())?;
+    let entry = state["fetch"].as_object()?.values().find(|v| v["advert"]["itemData"].is_object())?;
+    let ad = &entry["advert"];
     let mut d = AdDetails::default();
     for p in ad["parameters"].as_array().into_iter().flatten() {
         let (Some(name), Some(value)) = (p["label"].as_str().map(str::trim), p["value"].as_str().map(str::trim).map(str::to_string).or_else(|| p["value"].as_f64().map(|n| n.to_string()))) else { continue };
@@ -294,6 +304,14 @@ pub fn parse_ad(state: &Value) -> Option<AdDetails> {
     d.description = text(&ad["itemData"]["text"]);
     d.address = text(&ad["itemData"]["address"]);
     d.photos = ad["images"].as_array().into_iter().flatten().filter_map(|i| i["src"].as_str()).filter(|u| u.starts_with("https://")).take(10).map(str::to_string).collect();
+    // these are either inside the advert object or next to it
+    let near = |key: &str| if ad[key].is_object() { &ad[key] } else { &entry[key] };
+    d.views = near("views")["nb_views"].as_i64().filter(|n| *n >= 0);
+    let owner = near("owner");
+    let short = |v: &Value, max: usize| text(v).map(|t| t.chars().take(max).collect());
+    d.seller_name = short(&owner["name"], 120);
+    d.seller_since = short(&owner["dateOnSite"], 60);
+    d.is_business = owner["kaspiAccount"]["isBusiness"].as_bool();
     Some(d)
 }
 
@@ -347,7 +365,7 @@ impl OlxClient {
             bail!("{}", crate::i18n::trf("{0}: такой страницы нет (категория, характеристика или объявление больше не существует)", &[&domain]));
         }
         if !status.is_success() {
-            bail!("{}", crate::errors::http_message("Kaspi Объявления", status, ""));
+            return Err(crate::errors::HttpError::new(status, crate::errors::http_message("Kaspi Объявления", status, "")).into());
         }
         Ok(body)
     }
@@ -372,7 +390,7 @@ impl OlxClient {
     pub async fn classifieds_ad(&self, domain: &str, url: &str) -> Result<AdDetails> {
         let path = url.split_once("/a/").map(|(_, p)| format!("/a/{}/", p.trim_end_matches('/'))).unwrap_or_default();
         let html = self.kaspi_page(domain, &path).await?;
-        parse_ad(&extract_state(&html)?).ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))
+        parse_ad(&extract_state(&html)?).ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")))
     }
 
     /// One page of results (24 adverts); city, category, attributes and words are applied by the site, the price here.
@@ -395,7 +413,7 @@ impl OlxClient {
         }
         // without a total the next page is asked for as long as this one was full
         let more = listing["count"].as_u64().map_or(raw as u32 >= PAGE_SIZE, |n| u64::from(page * PAGE_SIZE) < n);
-        Ok(Page { items: apply_local(items, q, !trusted), next: more.then_some(page * PAGE_SIZE) })
+        Ok(Page { items: apply_local(items, q, !trusted), next: more.then_some(page * PAGE_SIZE), total: listing["count"].as_u64(), read: raw as u32, ..Default::default() })
     }
 }
 
@@ -566,13 +584,53 @@ mod tests {
     }
 
     #[test]
-    fn an_advert_page_gives_parameters_text_and_pictures_but_not_the_owner() {
+    fn an_advert_page_gives_parameters_text_pictures_and_the_public_name_of_the_owner() {
         let st = json!({"fetch": {"x:0": {"ownerTitle": "Secret"}, "y:0": {"advert": {"owner": {"name": "Secret"}, "images": [{"src": "https://cdn.example.com/1.jpg"}, {"src": "http://x/2.jpg"}],
             "parameters": [{"name": "sostoyanie", "label": "Состояние", "value": "Б/у"}, {"name": "ram", "label": "Память", "value": 16}, {"label": "Пусто", "value": " "}],
             "itemData": {"address": null, "text": " Полный текст "}}}}});
         let d = parse_ad(&st).unwrap();
-        assert_eq!(d, AdDetails { attrs: vec![("Память".into(), "16".into())], state: Some("used".into()), description: Some("Полный текст".into()), address: None, photos: vec!["https://cdn.example.com/1.jpg".into()] });
+        assert_eq!(d, AdDetails { attrs: vec![("Память".into(), "16".into())], state: Some("used".into()), description: Some("Полный текст".into()), address: None, photos: vec!["https://cdn.example.com/1.jpg".into()], views: None, seller_name: Some("Secret".into()), seller_since: None, is_business: None });
         assert!(parse_ad(&json!({"fetch": {}})).is_none() && parse_ad(&json!({})).is_none());
+    }
+
+    #[test]
+    fn views_and_seller_are_read_from_the_advert_or_next_to_it() {
+        let views = json!({"nb_views": 42, "nb_phone_views": 7, "nb_views_private": 3});
+        let owner = json!({"id": 9001, "name": "  Айдар  ", "dateOnSite": " с мая 2020 ", "phones": ["+7 700 000 00 00"], "logo": "https://cdn.example.com/logo.jpg", "kaspiAccount": {"isBusiness": false}});
+        let want = AdDetails { views: Some(42), seller_name: Some("Айдар".into()), seller_since: Some("с мая 2020".into()), is_business: Some(false), ..Default::default() };
+        let inside = json!({"fetch": {"a:0": {"advert": {"itemData": {}, "views": views, "owner": owner}}}});
+        assert_eq!(parse_ad(&inside).unwrap(), want);
+        let beside = json!({"fetch": {"a:0": {"advert": {"itemData": {}}, "views": views, "owner": owner}}});
+        assert_eq!(parse_ad(&beside).unwrap(), want);
+        // nothing deeper, and nothing from another part of the state
+        let elsewhere = json!({"fetch": {"a:0": {"advert": {"itemData": {"views": views, "owner": owner}}, "other": {"views": views, "owner": owner}}, "b:0": {"views": views, "owner": owner}}});
+        assert_eq!(parse_ad(&elsewhere).unwrap(), AdDetails::default());
+
+        let long = json!({"fetch": {"a:0": {"advert": {"itemData": {}, "views": {"nb_views": 0}, "owner": {"name": "я".repeat(200), "dateOnSite": "д".repeat(100)}}}}});
+        let d = parse_ad(&long).unwrap();
+        assert_eq!((d.views, d.seller_name, d.seller_since), (Some(0), Some("я".repeat(120)), Some("д".repeat(60))));
+    }
+
+    #[test]
+    fn missing_or_malformed_views_and_seller_are_left_empty() {
+        for (views, owner) in [
+            (json!(null), json!(null)),
+            (json!({}), json!({})),
+            (json!({"nb_views": "42"}), json!({"name": 5, "dateOnSite": 2020, "kaspiAccount": {"isBusiness": "true"}})),
+            (json!({"nb_views": -1}), json!({"name": "   ", "dateOnSite": "", "kaspiAccount": null})),
+            (json!({"nb_views": 1.5}), json!("Айдар")),
+            (json!([42]), json!(["Айдар"])),
+        ] {
+            let st = json!({"fetch": {"a:0": {"advert": {"itemData": {}, "views": views, "owner": owner}}}});
+            assert_eq!(parse_ad(&st).unwrap(), AdDetails::default(), "{st}");
+        }
+    }
+
+    #[test]
+    fn views_and_seller_survive_the_state_written_as_function_arguments() {
+        let html = r#"<html><script>window.__NUXT__=(function(a,b,c,d,e){return {fetch:{"x:0":{advert:{itemData:{text:a},views:{nb_views:b},owner:{id:e,name:c,dateOnSite:d,kaspiAccount:{isBusiness:!0}}}}}}}("Текст",15,"Магазин Пример","2021-03-01",1));</script></html>"#;
+        let want = AdDetails { description: Some("Текст".into()), views: Some(15), seller_name: Some("Магазин Пример".into()), seller_since: Some("2021-03-01".into()), is_business: Some(true), ..Default::default() };
+        assert_eq!(parse_ad(&extract_state(html).unwrap()).unwrap(), want);
     }
 
     #[tokio::test]

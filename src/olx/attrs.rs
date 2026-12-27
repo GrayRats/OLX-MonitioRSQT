@@ -17,6 +17,8 @@ const GENERIC_KEYS: &[&str] = &["filter_enum_price", "filter_float_price", "filt
 const CATEGORY_BOUND_GENERIC: &[&str] = &["filter_enum_state"];
 /// Key of the condition filter ("new" / "used").
 pub const STATE_KEY: &str = "filter_enum_state";
+/// Prefix of a Kaspi Shop attribute key; the rest is the site's own filter id (`Smartphones*Memory size`).
+pub const SHOP_KEY_PREFIX: &str = "shop:";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Choice {
@@ -56,8 +58,8 @@ impl FilterDef {
 
 /// Parse the catalogue body. Generic filters are left out; definitions without categories are skipped.
 pub fn parse_catalog(body: &str) -> anyhow::Result<Vec<FilterDef>> {
-    let v: Value = serde_json::from_str(body).map_err(|e| anyhow::anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)") + &format!(" ({e})")))?;
-    let Some(map) = v["data"].as_object() else { anyhow::bail!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")) };
+    let v: Value = serde_json::from_str(body).map_err(|e| anyhow::anyhow!("{}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)") + &format!(" ({e})")))?;
+    let Some(map) = v["data"].as_object() else { anyhow::bail!("{}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")) };
     let mut out = vec![];
     for (key, defs) in map {
         let kind = match key.as_str() {
@@ -153,8 +155,10 @@ pub fn validate(defs: &[FilterDef], a: &AttrFilter, scope: &HashSet<i64>) -> Res
     if fits.is_empty() {
         return Err(crate::i18n::trf("фильтр «{0}» не подходит выбранной категории", &[&a.key]));
     }
-    if a.key.starts_with("filter_enum_") {
-        for v in a.values.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+    let shop = a.key.starts_with(SHOP_KEY_PREFIX);
+    if shop || a.key.starts_with("filter_enum_") {
+        // the shop's values go into the request exactly as the site wrote them
+        for v in a.values.iter().map(|v| if shop { v.as_str() } else { v.trim() }).filter(|v| !v.trim().is_empty()) {
             if !fits.iter().any(|d| d.values.is_empty() || d.values.iter().any(|c| c.value == v)) {
                 return Err(crate::i18n::trf("значение «{0}» не подходит фильтру «{1}»", &[&v, &a.key]));
             }
@@ -178,7 +182,18 @@ pub fn query_params(attrs: &[AttrFilter], category_id: Option<i64>) -> Vec<(Stri
 }
 
 /// Query pairs for one attribute filter. `key` is the full API key, e.g. "filter_enum_model" or "filter_float_motor_year".
+/// For a Kaspi Shop key the pairs are `(filter id, value)`, one per value.
 pub fn attr_params(key: &str, values: &[String], from: Option<f64>, to: Option<f64>) -> Vec<(String, String)> {
+    if let Some(id) = key.strip_prefix(SHOP_KEY_PREFIX) {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for v in values {
+            // a ':' would be read by the site as the start of another filter
+            if !v.trim().is_empty() && !v.contains(':') && !id.contains(':') && !out.iter().any(|(_, s)| s == v) {
+                out.push((id.to_string(), v.clone()));
+            }
+        }
+        return out;
+    }
     // Rule 4: only ASCII letters, digits, '_' and ':' are ever allowed.
     if !key
         .chars()

@@ -2,6 +2,7 @@
 pub mod ai;
 pub mod bot;
 pub mod bulk;
+pub mod cards;
 pub mod core;
 pub mod diag;
 pub mod errors;
@@ -12,6 +13,7 @@ pub mod icons;
 pub mod images;
 pub mod kaspi;
 pub mod listings;
+pub mod loader;
 pub mod netinfo;
 pub mod notify;
 pub mod verdict;

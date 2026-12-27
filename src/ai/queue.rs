@@ -60,6 +60,12 @@ impl Store {
     /// Like [`ai_enqueue`](Self::ai_enqueue); `notify` is the chat to answer. If the listing is already
     /// queued, the chat is attached to the existing job (so a second asker still gets the result).
     pub fn ai_enqueue_for(&self, domain: &str, listing_id: i64, reason: &str, notify: Option<i64>) -> Result<bool> {
+        Ok(self.ai_enqueue_job(domain, listing_id, reason, notify)?.1)
+    }
+
+    /// [`ai_enqueue_for`](Self::ai_enqueue_for) that also returns the id of the active job (new or already there),
+    /// read under the same lock so that the engine cannot finish the job in between.
+    pub(crate) fn ai_enqueue_job(&self, domain: &str, listing_id: i64, reason: &str, notify: Option<i64>) -> Result<(i64, bool)> {
         let c = self.c();
         let n = c.execute(
             "INSERT OR IGNORE INTO ai_queue(domain,listing_id,reason,enqueued_at,notify_target) VALUES(?1,?2,?3,?4,?5)",
@@ -71,7 +77,8 @@ impl Store {
                 params![domain, listing_id, notify],
             )?;
         }
-        Ok(n > 0)
+        let id = c.query_row("SELECT id FROM ai_queue WHERE domain=?1 AND listing_id=?2 AND status IN ('queued','running')", params![domain, listing_id], |r| r.get(0))?;
+        Ok((id, n > 0))
     }
 
     /// Atomically take the oldest due job and mark it running (attempt counter +1).

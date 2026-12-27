@@ -4,8 +4,9 @@
 //! explained error, never circumvented. Checked live in December 2026: `…/pl/filters` serves pages 0 and 1 only (HTTP 400
 //! from page 2 on), the pages after that come from `…/pl/results`, whose `data` is the bare list of cards. A price range in
 //! the request is ignored by the server, so the price is checked here.
+use crate::olx::attrs::{Choice, FilterDef, SHOP_KEY_PREFIX};
 use crate::olx::{Category, Listing, OlxClient, Page, Query, Sort};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use serde_json::Value;
 
 /// Astana (`kaspi.kz/shop/nur-sultan/`); the default when no city is chosen.
@@ -40,6 +41,10 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("Smartphones", "Смартфоны"),
 ];
 
+/// Bounds of the attribute list of a category.
+const MAX_GROUPS: usize = 40;
+const MAX_ROWS: usize = 200;
+
 /// Catalogue as a flat list of categories (ids are positions in [`CATEGORIES`], from 1).
 pub fn categories() -> Vec<Category> {
     CATEGORIES.iter().enumerate().map(|(i, (code, name))| Category { id: i as i64 + 1, parent_id: None, name: (*name).into(), path: (*code).into(), depth: 1 }).collect()
@@ -61,14 +66,19 @@ fn sort_param(s: Sort) -> &'static str {
 /// Query parameters of one page.
 pub fn params(q: &Query, page: u32) -> Vec<(String, String)> {
     let mut p = vec![
-        ("text".to_string(), q.query.clone()),
-        ("page".into(), page.to_string()),
+        ("page".to_string(), page.to_string()),
         ("c".into(), q.city_id.map_or_else(|| DEFAULT_CITY.to_string(), |c| c.to_string())),
         ("ui".into(), "d".into()),
         ("sort".into(), sort_param(q.sort).into()),
     ];
+    // an empty `text` makes the site answer with a redirect and no products
+    if !q.query.is_empty() {
+        p.push(("text".into(), q.query.clone()));
+    }
     if let Some(code) = q.category_id.and_then(category_code) {
-        p.push(("q".into(), format!(":category:{code}")));
+        // attribute rows carry their own `:<filter id>:<value>`
+        let attrs: String = q.attrs.iter().map(|(k, v)| format!(":{k}:{v}")).collect();
+        p.push(("q".into(), format!(":category:{code}{attrs}")));
     }
     p
 }
@@ -115,14 +125,14 @@ fn card_attrs(c: &Value) -> Vec<(String, String)> {
 }
 
 pub fn parse_cards(body: &str) -> Result<Vec<Listing>> {
-    Ok(parse_page(body)?.0)
+    Ok(parse_page(body)?.items)
 }
 
-/// The usable cards of a page and how many cards it had in total.
-fn parse_page(body: &str) -> Result<(Vec<Listing>, usize)> {
-    let v: Value = serde_json::from_str(body).map_err(|e| anyhow!("{}: {e}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
-    let cards = v["data"]["cards"].as_array().or_else(|| v["data"].as_array()).ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
-    let items = cards
+/// The usable cards of a page; `read` counts all cards it had.
+fn parse_page(body: &str) -> Result<Page> {
+    let v: Value = serde_json::from_str(body).map_err(|e| anyhow!("{}: {e}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")))?;
+    let cards = v["data"]["cards"].as_array().or_else(|| v["data"].as_array()).ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")))?;
+    let items: Vec<Listing> = cards
         .iter()
         .filter_map(|c| {
             let id = c["id"].as_i64().or_else(|| c["id"].as_str()?.parse().ok())?;
@@ -140,6 +150,7 @@ fn parse_page(body: &str) -> Result<(Vec<Listing>, usize)> {
                 address: None,
                 // when the product appeared in the catalogue: tells a new product from an old one that moved up
                 created: c["createdTime"].as_str().filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()).map(str::to_string),
+                refreshed: None,
                 photos: photo.iter().cloned().collect(),
                 photo,
                 promoted: false,
@@ -152,7 +163,43 @@ fn parse_page(body: &str) -> Result<(Vec<Listing>, usize)> {
             })
         })
         .collect();
-    Ok((items, cards.len()))
+    Ok(Page { read: cards.len() as u32, total: v["data"]["total"].as_u64(), items, ..Default::default() })
+}
+
+/// The attribute filters of a category, from `data.filters` of the search answer. The price has its own fields and
+/// the sellers list is not a property of a product. A row's id is `:<filter id>:<value>`.
+pub fn parse_filters(body: &str, category: i64) -> Result<Vec<FilterDef>> {
+    let failed = || anyhow!("{}", crate::i18n::trf("{0}: список характеристик не получен (формат ответа мог измениться)", &[&"Kaspi Shop"]));
+    let v: Value = serde_json::from_str(body).map_err(|_| failed())?;
+    let groups = v["data"]["filters"].as_array().ok_or_else(failed)?;
+    let text = |v: &Value| v.as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    let mut seen = std::collections::HashSet::new();
+    let defs: Vec<FilterDef> = groups
+        .iter()
+        .filter_map(|g| {
+            let id = g["id"].as_str().filter(|id| !id.is_empty() && !id.contains(':') && !matches!(*id, "price" | "allMerchants"))?;
+            let prefix = format!(":{id}:");
+            let values: Vec<Choice> = g["rows"]
+                .as_array()?
+                .iter()
+                .filter_map(|r| {
+                    let value = r["id"].as_str()?.strip_prefix(&prefix).filter(|v| !v.trim().is_empty() && !v.contains(':'))?;
+                    Some(Choice { label: text(&r["title"])?, value: value.to_string() })
+                })
+                .take(MAX_ROWS)
+                .collect();
+            let label = text(&g["title"])?;
+            (!values.is_empty() && seen.insert(id)).then(|| FilterDef { key: format!("{SHOP_KEY_PREFIX}{id}"), kind: "enum".into(), ui: "select".into(), label, unit: text(&g["unit"]), values, categories: vec![category], ranges: vec![], order: 0 })
+        })
+        .take(MAX_GROUPS)
+        .enumerate()
+        .map(|(i, d)| FilterDef { order: i as i64, ..d })
+        .collect();
+    // a category of the shop always has at least the brand: nothing usable means the answer was not understood
+    if defs.is_empty() {
+        return Err(failed());
+    }
+    Ok(defs)
 }
 
 /// Is the price inside the wanted range? A card without a price is kept: it cannot be judged.
@@ -161,26 +208,43 @@ fn price_fits(l: &Listing, q: &Query) -> bool {
 }
 
 impl OlxClient {
+    /// One request to the shop; a refusal for too many requests is explained and never worked around.
+    async fn shop_get(&self, domain: &str, url: &str, query: &[(String, String)]) -> Result<(reqwest::StatusCode, String)> {
+        let build = || self.http.get(url).query(query).header("Accept", "application/json").header("Referer", "https://kaspi.kz/shop/search/");
+        let (status, body) = self.get_text(domain, build).await.map_err(|e| super::net_error("Kaspi Shop", e))?;
+        if status.as_u16() == 429 {
+            return Err(crate::errors::HttpError::new(status, crate::i18n::tr("Kaspi Shop отклонил запрос (429): слишком частые запросы или адрес не из Казахстана. Обход блокировки не применяется")).into());
+        }
+        Ok((status, body))
+    }
+
+    /// The attribute filters of one category (one request, without search words, for the default city).
+    pub async fn shop_filters(&self, domain: &str, category: i64) -> Result<Vec<FilterDef>> {
+        let url = self.endpoint(domain, |p| &p.api_search)?;
+        let q = Query { domain: domain.to_string(), category_id: Some(category), sort: Sort::Relevance, ..Default::default() };
+        let (status, body) = self.shop_get(domain, &url, &params(&q, 0)).await?;
+        if !status.is_success() {
+            return Err(crate::errors::HttpError::new(status, crate::errors::http_message("Kaspi Shop", status, &body)).into());
+        }
+        parse_filters(&body, category)
+    }
+
     /// One page (12 products) with the price checked locally. `offset` is the number of products already read.
     pub(crate) async fn shop_page(&self, q: &Query, offset: u32) -> Result<Page> {
         let page = offset / PAGE_SIZE;
         // the first two pages come from the search endpoint, the rest from the endpoint the site itself scrolls with
         let url = if page < 2 { self.endpoint(&q.domain, |p| &p.api_search)? } else { self.endpoint(&q.domain, |p| &p.api_meta)? };
-        let query = params(q, page);
-        let build = || self.http.get(&url).query(&query).header("Accept", "application/json").header("Referer", "https://kaspi.kz/shop/search/");
-        let (status, body) = self.get_text(&q.domain, build).await.map_err(|e| super::net_error("Kaspi Shop", e))?;
-        if status.as_u16() == 429 {
-            bail!("{}", crate::i18n::tr("Kaspi Shop отклонил запрос (429): слишком частые запросы или адрес не из Казахстана. Обход блокировки не применяется"));
-        }
+        let (status, body) = self.shop_get(&q.domain, &url, &params(q, page)).await?;
         if status.as_u16() == 400 && page > 0 {
             return Ok(Page::default()); // the server has no such page: the results end here
         }
         if !status.is_success() {
-            bail!("{}", crate::errors::http_message("Kaspi Shop", status, &body));
+            return Err(crate::errors::HttpError::new(status, crate::errors::http_message("Kaspi Shop", status, &body)).into());
         }
-        let (mut items, raw) = parse_page(&body)?;
-        items.retain(|l| price_fits(l, q));
-        Ok(Page { items, next: (raw > 0).then_some((page + 1) * PAGE_SIZE) })
+        let mut p = parse_page(&body)?;
+        p.items.retain(|l| price_fits(l, q));
+        p.next = (p.read > 0).then_some((page + 1) * PAGE_SIZE);
+        Ok(p)
     }
 }
 

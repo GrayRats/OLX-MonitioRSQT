@@ -1,0 +1,6 @@
+{"total":9,"offers":[
+ {"merchantName":"Лавка А","price":1000.0,"merchantRating":4.8,"merchantReviewsQuantity":30,"deliveryType":"TO_DOOR","deliveryOptions":{"TO_DOOR":{"deliveryDays":2},"PICKUP":{"deliveryDays":0}}},
+ {"merchantName":"Лавка Б","price":1100.0,"merchantRating":0.0,"deliveryDuration":"TOMORROW"},
+ {"merchantName":"Лавка В","price":1200.0,"deliveryDuration":"TILL_5_DAYS"},
+ {"merchantName":"Без цены"},
+ {"price":5.0}]}
