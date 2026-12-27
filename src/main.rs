@@ -9,24 +9,7 @@ fn data_dir() -> PathBuf {
     })
 }
 
-/// The folder of the previous name of the program, whose data is moved once (see `datadir`).
-fn legacy_dir() -> Option<PathBuf> {
-    if olx_radars_qt::datadir::env_os("HOME").is_some() {
-        return None;
-    }
-    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
-    Some(base.join("olx-radar"))
-}
-
 pub fn build_core() -> anyhow::Result<Arc<Core>> {
-    if let Some(old) = legacy_dir() {
-        match olx_radars_qt::datadir::migrate_legacy(&data_dir(), &old) {
-            Ok(true) => tracing::info!("data moved from {} to {}", old.display(), data_dir().display()),
-            Ok(false) => {}
-            Err(e) => return Err(e.context(format!("moving the data from {}; the old folder is kept", old.display()))),
-        }
-    }
     let _ = olx_radars_qt::core::DATA_DIR.set(data_dir());
     // extra marketplace profiles can be dropped into <data dir>/profiles/*.toml
     olx_radars_qt::olx::profile::init(Some(&data_dir().join("profiles")))?;
