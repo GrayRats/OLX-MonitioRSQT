@@ -57,7 +57,7 @@ First run: Telegram tab → add a bot (token from @BotFather) → send the bot `
 * Read requests to the marketplaces get up to 3 attempts with a growing pause on time-outs, dropped connections and 5xx; 429 is retried only when `Retry-After` is at most 30 s. A failure for one city does not discard the results of the others. A failed page of a search is retried after 30 s, 2 min, 10 min and 1 h, then a *Repeat* button stays; loading continues after a restart.
 * **Completeness** is shown per search: found by the site, loaded, viewed, not viewed, and state (loading, waiting for a retry, complete, limited by the site, failed). OLX returns at most 1000 results per query; beyond that the search is split into price ranges, and where completeness cannot be proven it is shown as *limited*, never as complete.
 * A listing is marked as sent only after `sendMessage` succeeded; failures are retried. Telegram's 429 honours `retry_after`.
-* **Queries:** several phrases separated by commas; each phrase × city × category is one request, 12 at most; the dialog shows what will be applied. Changing the phrases keeps the listings already loaded.
+* **Queries:** several phrases separated by commas; each phrase × city × category is one request, 12 at most; the dialog shows what will be applied. Adding phrases keeps the listings already loaded; removing one loads the list again (the dialog says so).
 * Search history, price drops, exclude words, city + radius, price filter. When a publication period is set, listings without a date are hidden. Input errors (price range, date, radius without a city, unknown city or category) are shown before saving.
 
 ### Marketplaces, categories, filters

@@ -58,7 +58,7 @@ Pierwsze uruchomienie: karta Telegram → dodaj bota (token od @BotFather) → n
 * Nieudana strona wyszukiwania jest ponawiana po 30 s, 2 min, 10 min i 1 h; potem zostaje przycisk „Ponów”. Ładowanie trwa dalej po restarcie.
 * **Kompletność** widać dla każdego wyszukiwania: znalezione przez serwis, wczytane, wyświetlone, niewyświetlone i stan (ładowanie, oczekiwanie na ponowienie, zakończone, ograniczone przez serwis, błąd). OLX zwraca najwyżej 1000 wyników na zapytanie; dalej wyszukiwanie dzieli się na przedziały cen, a tam, gdzie kompletności nie da się udowodnić, jest oznaczone jako *ograniczone*, a nie kompletne.
 * Ogłoszenie jest oznaczane jako wysłane dopiero po udanym `sendMessage`; błędy są ponawiane. 429 z Telegramu uwzględnia `retry_after`.
-* **Zapytania:** kilka fraz oddzielonych przecinkami; każda fraza × miasto × kategoria to jedno zapytanie, najwyżej 12; okno pokazuje, co zostanie zastosowane. Zmiana fraz zachowuje wczytane ogłoszenia.
+* **Zapytania:** kilka fraz oddzielonych przecinkami; każda fraza × miasto × kategoria to jedno zapytanie, najwyżej 12; okno pokazuje, co zostanie zastosowane. Dodanie fraz zachowuje wczytane ogłoszenia; usunięcie frazy wczytuje listę od nowa (okno o tym informuje).
 * Obniżki cen, wyrazy wykluczające, miasto + promień, filtr ceny. Gdy ustawiony jest okres publikacji, ogłoszenia bez daty są ukrywane. Błędy we wpisanych danych (zakres cen, data, promień bez miasta, nieznane miasto lub kategoria) są pokazywane przed zapisem.
 
 ### Serwisy, kategorie, filtry
