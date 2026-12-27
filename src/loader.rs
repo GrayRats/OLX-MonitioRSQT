@@ -394,7 +394,7 @@ impl Core {
                     while !ids.is_empty() {
                         let mut left = vec![];
                         for id in ids {
-                            match me.load_step(id).await {
+                            match crate::retry::in_background(me.load_step(id)).await {
                                 Ok(true) => left.push(id),
                                 Ok(false) => {}
                                 Err(e) => tracing::warn!("loading search {id}: {e}"),

@@ -2565,7 +2565,7 @@ ApplicationWindow {
             phraseF.forceActiveFocus()
         }
 
-        function reset() {
+        function clearForm() {
             formError = ""; removed = []; fitSent = null; support = null; loaded = null
             root.cityResults = []; root.cityQueried = false; root.catAll = []; root.attrDefs = []
             cityQ.text = ""; phraseF.text = ""; attrsAll = false
@@ -2579,7 +2579,7 @@ ApplicationWindow {
             open()
         }
         function openNew() {
-            editId = 0; extraHours = 0; reset()
+            editId = 0; extraHours = 0; clearForm()
             nameF.text = ""; phrases = []; minF.text = ""; maxF.text = ""
             distF.text = ""; exclF.text = ""; intF.value = 5
             domBox.currentIndex = Math.max(0, domains.indexOf("olx.pl"))
@@ -2594,7 +2594,7 @@ ApplicationWindow {
         function openEdit(s) {
             editId = s.id
             const f = s.filters || {}
-            reset()
+            clearForm()
             nameF.text = s.name; phrases = splitPhrases(s.query)
             minF.text = s.min_price === null ? "" : String(s.min_price)
             maxF.text = s.max_price === null ? "" : String(s.max_price)
@@ -3752,7 +3752,7 @@ ApplicationWindow {
                         columnSpacing: 14
                         rowSpacing: 3
                         Label { text: tx("На площадке с"); opacity: 0.7; visible: sinceValue.visible }
-                        CardText { id: sinceValue; visible: !!(card.d && card.d.row.seller_since); text: visible ? card.d.row.seller_since : "" }
+                        CardText { id: sinceValue; visible: !!(card.d && card.d.row.seller_since); text: visible ? root.localDate(card.d.row.seller_since).slice(0, 10) : "" }
                         Label { text: tx("Тип продавца"); opacity: 0.7; visible: typeValue.visible }
                         CardText { id: typeValue; visible: !!(card.d && card.d.row.business !== null); text: !visible ? "" : card.d.row.business ? tx("бизнес") : tx("частное лицо") }
                         Label { text: tx("Просмотров на площадке"); opacity: 0.7; visible: viewsValue.visible }

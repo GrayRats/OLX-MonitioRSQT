@@ -711,8 +711,12 @@ impl Backend {
     fn run_search(&self, id: String) {
         let c = self.core.clone();
         self.spawn_op("run", async move {
-            let n = c.run_search(id.parse()?).await?;
-            Ok(crate::i18n::trf("Проверка завершена, отправлено уведомлений: {0}", &[&n]))
+            let id = id.parse()?;
+            let n = c.run_search(id).await?;
+            let done = crate::i18n::trf("Проверка завершена, отправлено уведомлений: {0}", &[&n]);
+            // the first pages are checked, the rest of the list is still being read
+            let loading = c.store.search(id)?.is_some_and(|s| c.store.load_progress(&s).is_ok_and(|p| p.state == "loading"));
+            Ok(if loading { format!("{done}. {}", crate::i18n::tr("Загрузка продолжается в фоне")) } else { done })
         });
     }
 }

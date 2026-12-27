@@ -54,13 +54,38 @@ pub async fn fetch(base: Duration, build: impl Fn() -> RequestBuilder) -> Result
     }
 }
 
+tokio::task_local! {
+    /// Set around background loading: its requests let everything the user waits for go first.
+    static BACKGROUND: ();
+}
+
+/// Run `f` so that its requests give way to all others, see [`Pace::turn`].
+pub async fn in_background<F: Future>(f: F) -> F::Output {
+    BACKGROUND.scope((), f).await
+}
+
 /// Keeps a minimum gap between requests to one site.
 #[derive(Default)]
 pub struct Pace(Mutex<HashMap<String, Instant>>);
 
 impl Pace {
     /// Wait for this request's turn. The slot is reserved at once, so parallel callers queue up behind each other.
+    /// Background loading reserves nothing: it takes a slot only when one is free right now.
     pub async fn turn(&self, site: &str, gap: Duration) {
+        while BACKGROUND.try_with(|_| ()).is_ok() {
+            let wait = {
+                let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                match m.get(site).map(|last| *last + gap).filter(|at| *at > now) {
+                    Some(at) => at - now,
+                    None => {
+                        m.insert(site.to_string(), now);
+                        return;
+                    }
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
         let wait = {
             let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -124,5 +149,26 @@ mod tests {
         assert!(t.elapsed() < Duration::from_millis(40));
         p.turn("a", Duration::from_millis(60)).await;
         assert!(t.elapsed() >= Duration::from_millis(55));
+    }
+
+    #[tokio::test]
+    async fn background_loading_gives_way() {
+        let p = Pace::default();
+        let gap = Duration::from_millis(200);
+        p.turn("a", gap).await;
+        let t = Instant::now();
+        let order = Mutex::new(vec![]);
+        let step = |name: &'static str| {
+            let (p, order) = (&p, &order);
+            async move {
+                p.turn("a", gap).await;
+                order.lock().unwrap().push((name, t.elapsed()));
+            }
+        };
+        // the background one asks first and still goes last
+        tokio::join!(in_background(step("loader")), step("card"), step("sellers"));
+        let got = order.into_inner().unwrap();
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), ["card", "sellers", "loader"]);
+        assert!(got.windows(2).all(|w| w[1].1 - w[0].1 >= Duration::from_millis(150)), "the gap is kept: {got:?}");
     }
 }
