@@ -2,6 +2,7 @@
 pub mod ai;
 pub mod bot;
 pub mod bulk;
+pub mod cards;
 pub mod core;
 pub mod diag;
 pub mod errors;

@@ -581,9 +581,55 @@ impl Backend {
         self.sync_op("search", r);
     }
     #[qslot]
-    fn load_more(&self, id: String) {
+    fn load_more(&self, id: String, pages: i32) {
         let c = self.core.clone();
-        self.spawn_op("load_more", async move { c.load_more(id.parse()?, 1).await });
+        self.spawn_op("load_more", async move { c.load_more(id.parse()?, pages.into()).await });
+    }
+    /// Counts of listings and reviews of the given searches (JSON list of ids, empty = all).
+    #[qslot]
+    fn figures(&self, ids_json: String) -> String {
+        let ids: Vec<i64> = serde_json::from_str(&ids_json).unwrap_or_default();
+        self.core.figures(&ids).map(|v| v.to_string()).unwrap_or_else(|e| {
+            tracing::warn!("figures: {e}");
+            "{}".into()
+        })
+    }
+    /// The requests a search (as in `save_search`) would make: `{phrases, requests, count, max, error}`.
+    #[qslot]
+    fn search_plan(&self, json: String) -> String {
+        match serde_json::from_str::<SearchInput>(&json) {
+            Ok(i) => self.core.plan(&i).to_string(),
+            Err(e) => serde_json::json!({"phrases": [], "requests": [], "count": 0, "max": crate::filters::MAX_COMBOS, "error": e.to_string()}).to_string(),
+        }
+    }
+    /// The user opened these listings (card or link).
+    #[qslot]
+    fn mark_viewed(&self, keys_json: String) {
+        for key in serde_json::from_str::<Vec<String>>(&keys_json).unwrap_or_default() {
+            if let Err(e) = crate::bulk::parse_key(&key).and_then(|(d, id)| self.core.store.mark_viewed(d, id)) {
+                tracing::warn!("viewed {key}: {e}");
+            }
+        }
+        self.core.notify_changed();
+    }
+    /// Part of a Kaspi Shop card: `what` = product, reviews, offers, more_offers. The answer comes as
+    /// `refs_result(what)` with `{key, …}` or `{key, error}`, so that a card can tell whose answer it is.
+    #[qslot]
+    fn shop_part(&self, key: String, what: String, refresh: bool) {
+        let c = self.core.clone();
+        let kind = match what.as_str() {
+            "product" => "product",
+            "reviews" => "reviews",
+            _ => "offers",
+        };
+        self.spawn_refs(kind, async move {
+            let r = match what.as_str() {
+                "product" => c.product(&key, refresh).await,
+                "reviews" => c.reviews(&key, refresh).await,
+                w => c.offers(&key, w == "more_offers", refresh).await,
+            };
+            Ok(r.unwrap_or_else(|e| serde_json::json!({"key": key, "error": e.to_string()})).to_string())
+        });
     }
     /// Similar listings and the usual price: `refs_result("similar")`.
     #[qslot]

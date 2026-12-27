@@ -410,7 +410,7 @@ ApplicationWindow {
                 glyph: "download"
                 text: tx("Загрузить ещё")
                 tip: tx("Загрузить более старые результаты этого поиска")
-                onClicked: Backend.load_more(String(pane.searchId))
+                onClicked: Backend.load_more(String(pane.searchId), 1)
             }
             Label {
                 visible: pane.search !== null && pane.search.has_more !== true && !!pane.search.seeded_at

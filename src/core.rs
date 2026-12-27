@@ -1130,10 +1130,21 @@ impl Core {
 
     /// Full UI state as JSON (never contains bot tokens).
     pub fn snapshot(&self) -> serde_json::Value {
+        let searches = self.store.searches().unwrap_or_default();
+        // by search id; the requests one by one are only in the figures of a search
+        let loading: serde_json::Map<_, _> = searches
+            .iter()
+            .filter_map(|s| {
+                let mut v = serde_json::to_value(self.store.load_progress(s).ok()?).ok()?;
+                v.as_object_mut()?.remove("requests");
+                Some((s.id.to_string(), v))
+            })
+            .collect();
         json!({
             "bots": self.store.bots().unwrap_or_default(),
             "targets": self.store.targets().unwrap_or_default(),
-            "searches": self.store.searches().unwrap_or_default(),
+            "searches": searches,
+            "loading": loading,
             "domains": crate::olx::domains(),
             "ai": self.ai_state(),
             "checking": self.checking.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect::<Vec<_>>(),

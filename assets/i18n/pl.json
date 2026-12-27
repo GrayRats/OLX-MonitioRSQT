@@ -1088,5 +1088,7 @@
  "слишком много запросов: фразы × города × категории = {0}×{1}×{2} = {3}, максимум {4}": "za dużo zapytań: frazy × miasta × kategorie = {0}×{1}×{2} = {3}, maksimum {4}",
  "нет": "nie",
  "Kaspi Shop: на странице нет данных товара (формат страницы мог измениться)": "Kaspi Shop: na stronie nie ma danych produktu (format strony mógł się zmienić)",
- "Kaspi Shop: это не ссылка на товар": "Kaspi Shop: to nie jest link do produktu"
+ "Kaspi Shop: это не ссылка на товар": "Kaspi Shop: to nie jest link do produktu",
+ "Эти данные есть только у товаров Kaspi Магазина": "Te dane mają tylko produkty Kaspi Sklepu",
+ "Автономный режим: запросы к площадкам отключены": "Tryb offline: zapytania do serwisów są wyłączone"
 }
