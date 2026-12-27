@@ -4,6 +4,7 @@
 //!
 //! Principles: a characteristic counts only when **both** ads state it (a missing one is neither a match nor a mismatch);
 //! a stated contradiction (another model, memory size, area…) limits the result no matter how much text agrees.
+pub mod market;
 mod specs;
 mod words;
 
