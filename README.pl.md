@@ -23,7 +23,7 @@ cargo run --release                  # okno (Qt 6.10+; sprawdzone na 6.12.1)
 cargo run --release -- --headless    # serwer bez okna (sesja graficzna niepotrzebna, zatrzymanie — Ctrl+C)
 cargo test                           # ~220 testów, bez sieci
 ```
-Pierwsze uruchomienie: karta Telegram → dodaj bota (token od @BotFather) → napisz do bota `/start` → zatwierdź czat → „Wyszukiwania” → „Nowe wyszukiwanie” → wybierz odbiorcę. Pierwsze uruchomienie wyszukiwania wczytuje około 50 ogłoszeń i tylko je zapamiętuje.
+Pierwsze uruchomienie: karta Telegram → dodaj bota (token od @BotFather) → napisz do bota `/start` → zatwierdź czat → „Wyszukiwania” → „Nowe wyszukiwanie” → wybierz odbiorcę. Pierwsze uruchomienie wyszukiwania wczytuje do 300 ogłoszeń, zapisując je stronami w tle, i tylko je zapamiętuje.
 
 `cargo build --no-default-features` buduje sam serwer bez Qt. `OLX_RADAR_BOT_TOKEN=123:ABC cargo run -- --headless` rejestruje bota ze środowiska (token nie trafia do argumentów wiersza poleceń).
 
@@ -50,31 +50,37 @@ Pierwsze uruchomienie: karta Telegram → dodaj bota (token od @BotFather) → n
 * Wiadomości są w języku interfejsu.
 
 ### Działanie
-* Pierwsze uruchomienie wyszukiwania wczytuje około 50 ogłoszeń i tylko je zapamiętuje. „Nowe” rozpoznaje się po ID i czasie utworzenia (według zegara OLX, nie Twojego komputera).
-* **„Załaduj więcej”** dodaje starsze strony bez powtórzeń, wiadomości w Telegramie i zadań AI.
+* Pierwsze uruchomienie wyszukiwania wczytuje do 300 ogłoszeń, zapisując je stronami w tle, i tylko je zapamiętuje. „Nowe” rozpoznaje się po ID i czasie utworzenia (według zegara OLX, nie Twojego komputera).
+* **„Załaduj więcej”** dodaje kolejne 50 starszych ogłoszeń bez powtórzeń, wiadomości w Telegramie i zadań AI. Przy okresie publikacji ładowanie trwa, aż okres zostanie pokryty, do 5000 ogłoszeń.
 * Zapytania odczytu do serwisów mają do 3 prób z rosnącą przerwą przy przekroczeniu czasu, zerwanym połączeniu i 5xx; 429 jest ponawiane tylko, gdy `Retry-After` wynosi najwyżej 30 s. Błąd dla jednego miasta nie przekreśla wyników pozostałych.
+* Nieudana strona wyszukiwania jest ponawiana po 30 s, 2 min, 10 min i 1 h; potem zostaje przycisk „Ponów”. Ładowanie trwa dalej po restarcie.
+* **Kompletność** widać dla każdego wyszukiwania: znalezione przez serwis, wczytane, wyświetlone, niewyświetlone i stan (ładowanie, oczekiwanie na ponowienie, zakończone, ograniczone przez serwis, błąd). OLX zwraca najwyżej 1000 wyników na zapytanie; dalej wyszukiwanie dzieli się na przedziały cen, a tam, gdzie kompletności nie da się udowodnić, jest oznaczone jako *ograniczone*, a nie kompletne.
 * Ogłoszenie jest oznaczane jako wysłane dopiero po udanym `sendMessage`; błędy są ponawiane. 429 z Telegramu uwzględnia `retry_after`.
+* **Zapytania:** kilka fraz oddzielonych przecinkami; każda fraza × miasto × kategoria to jedno zapytanie, najwyżej 12; okno pokazuje, co zostanie zastosowane. Zmiana fraz zachowuje wczytane ogłoszenia.
 * Obniżki cen, wyrazy wykluczające, miasto + promień, filtr ceny. Gdy ustawiony jest okres publikacji, ogłoszenia bez daty są ukrywane. Błędy we wpisanych danych (zakres cen, data, promień bez miasta, nieznane miasto lub kategoria) są pokazywane przed zapisem.
 
 ### Serwisy, kategorie, filtry
 * Serwisy to profile TOML (`profiles/*.toml`): olx.pl, olx.ua, olx.ro, olx.bg, olx.pt, olx.kz, olx.uz oraz **kaspi.kz** i **obyavleniya.kaspi.kz** (niżej). Nowy rynek to nowy plik, bez zmian w kodzie. `olx.by` nie istnieje i jest zablokowany; olx.ba i olx.com.br nie są obsługiwane.
-* **Kaspi Shop**: słowa, cena (sprawdzana przez aplikację), 346 miast, stała lista kategorii (w tym smartfony i gadżety), strona po stronie z przerwą 10 s (`Crawl-delay`). Bez cech kategorii i filtra stanu.
+* **Kaspi Shop**: słowa, cena (sprawdzana przez aplikację), 346 miast, stała lista kategorii (w tym smartfony i gadżety), strona po stronie z przerwą 10 s (`Crawl-delay`). Cechy kategorii (marka, pamięć…) są; filtra stanu nie ma.
 * **Kaspi Ogłoszenia**: słowa, 433 miejscowości, kategorie i ich cechy, strona po stronie; wymagane są słowa lub kategoria. Odpowiedź serwisu jest sprawdzana: jeśli miasto, kategoria lub cecha nie zostały zastosowane, wyniki nie są pokazywane. Nowe ogłoszenia są uzupełniane danymi z ich własnej strony. `robots.txt` jest przestrzegany: nie pozwala na zakresy liczbowe ani sortowanie serwisu, więc cena, typ sprzedawcy i data publikacji są sprawdzane lokalnie.
 * Miasta (podpowiedzi, z powiatem), kategorie (poziomy 1–2 jednym zapytaniem, głębsze na żądanie).
-* Filtry: cena, kilka miast + promień, region, kilka kategorii, stan (nowy/używany), typ sprzedawcy, okres publikacji, zamiana, wyrazy wykluczające (bez rozróżniania znaków diakrytycznych).
+* Filtry: cena, kilka miast + promień, region, kilka kategorii, stan (nowy/używany), typ sprzedawcy, okres publikacji, zamiana, wyrazy wykluczające (bez rozróżniania znaków diakrytycznych). Oferowane są tylko filtry, które obsługuje serwis i kategoria; pozostałe są ukryte, a zapisany — zdjęty z powiadomieniem.
 * **Cechy kategorii (v0.5):** marka, model, rok, przebieg, pamięć, pokoje, powierzchnia… Lista pochodzi z publicznego katalogu filtrów samego serwisu, więc dla każdej kategorii i rynku jest inna. Przy listach można wybrać kilka wartości (LUB), dla liczb podaje się zakres; wybór jest sprawdzany przed zapisem, a stare wyszukiwania działają jak dotąd. Filtr stanu jest oferowany tylko tam, gdzie serwis go ma (nie ma go w nieruchomościach). Dowody i analiza luk: [docs/RESEARCH-OLX-KZ.md](docs/RESEARCH-OLX-KZ.md).
 
 ### Tabela ogłoszeń i akcje zbiorcze
-* Jeden wiersz na ogłoszenie (bez duplikatów między wyszukiwaniami), 14 kolumn, sortowanie, kolejność/szerokość/widoczność kolumn, szybkie filtry, statystyki, karta z obrazami (opcjonalnie) i historią ceny.
+* Jeden wiersz na ogłoszenie (bez duplikatów między wyszukiwaniami), 14 kolumn, sortowanie, kolejność/szerokość/widoczność kolumn, szybkie filtry, statystyki po każdym wyszukiwaniu i serwisie, po 50 wierszy na stronę (pierwsza, poprzednia, następna, ostatnia, numer strony), karta z obrazami (opcjonalnie) i historią ceny. Opinie (łącznie, pozytywne 4–5, neutralne 3, negatywne 1–2) są liczone osobno od ogłoszeń.
+* **Karta ogłoszenia:** Kaspi Shop pokazuje opis, cechy, sprzedawców z cenami i opinie na żądanie (autorzy opinii nie są zapisywani); Kaspi Ogłoszenia — sprzedawcę, datę pojawienia się na stronie, wyświetlenia i cechy. Historia ceny to „wg obserwacji aplikacji”.
 * **Zaznaczanie polami wyboru**, które przetrwa sortowanie i filtry, „zaznacz wszystko” dla bieżącego wyboru oraz pasek akcji: eksport, ulubione, status (Nowe / Obserwuję / Skontaktowano się / Odrzucone / Zakończone), kopiowanie i otwieranie linków, **porównanie AI** (2–6 ogłoszeń), **wysyłanie do Telegramu**, **usuwanie** (ukrywa ogłoszenie i wstrzymuje jego odświeżanie przez wyszukiwania; historia zostaje, przywracanie w „Ustawieniach”). Częściowe błędy są pokazywane dla każdego ogłoszenia.
 * Karta dla każdego otwartego wyszukiwania; otwarte karty, bieżąca strona, motyw i język są zapamiętywane.
 
 ### AI (opcjonalnie)
 * Domyślnie wyłączone, monitoring działa bez niego. Dostawcy: **MCP** (polecenie stdio lub HTTP; narzędzie `analyze_listing`, do porównania `compare_listings`), **API zgodne z OpenAI** (LM Studio, llama.cpp, vLLM, OpenAI…), **Ollama**. Klucz API jest czytany ze zmiennej środowiskowej, której nazwę podasz; sam klucz nigdzie nie jest zapisywany.
 * **AI Setup Center**: test połączenia z listą modeli / narzędzi MCP, test modelu, parametry (temperatura, Top P, maks. tokenów, okno kontekstu, odpowiedź strukturalna, tryb rozumowania — tylko jeśli dostawca je obsługuje), limit czasu/powtórzenia/równoległość/częstotliwość, profile konfiguracji, edytor promptu systemowego z przywracaniem, porównanie modeli na jednym ogłoszeniu (jakość, szybkość, koszt przy znanych cenach), statystyki użycia, katalog modeli, kolejka, znaczek „lokalnie” dla w pełni lokalnych konfiguracji.
-* Do modelu wysyłane są: publiczne dane ogłoszenia (tytuł, cena, stan, zamiana, miasto, serwis, opis, historia ceny, parametry ogłoszenia), warunki wyszukiwania (zapytanie, zakres cen, kategorie, miasta, stan, cechy) i dane lokalnego dopasowania; nazwa i typ sprzedawcy oraz data publikacji nie są wysyłane. Ocena (0–100) to rekomendacja modelu, a nie gwarancja. Werdykt zawsze wynika z oceny według stałej tabeli; błędna odpowiedź to błąd zadania, a nie wymyślona ocena. Język odpowiedzi jest taki sam jak język interfejsu.
+* Do modelu wysyłane są: publiczne dane ogłoszenia (tytuł, cena, stan, zamiana, miasto, serwis, opis, historia ceny, parametry ogłoszenia), warunki wyszukiwania (zapytanie, zakres cen, kategorie, miasta, stan, cechy) i dane lokalnego dopasowania; sprzedawca, typ sprzedawcy, data publikacji, dostawa, bonusy, rabaty i zdjęcia nie są wysyłane. Ocena (0–100) to rekomendacja modelu, a nie gwarancja. Werdykt zawsze wynika z oceny według stałej tabeli; błędna odpowiedź to błąd zadania, a nie wymyślona ocena. Język odpowiedzi jest taki sam jak język interfejsu.
 * **Historia**: każde porównanie AI jest zapisywane z linkami, datą, danymi wejściowymi i odpowiedzią; dla tego samego zestawu otwiera się gotowy raport, a nowe zapytanie tylko przyciskiem **„Odśwież analizę AI”**. Wcześniejsze oceny ogłoszenia widać na jego karcie.
+* **Masowa analiza AI** 1–20 ogłoszeń zaznaczonych w tabeli: każde oceniane osobno, błąd w jednym nie zatrzymuje pozostałych; widać postęp, pozostałe zadania można anulować, nieudane ponowić, wcześniejsze wyniki są wykorzystywane ponownie, a praca trwa po restarcie. Cenę rynkową liczy program. Dla nieruchomości ocena jest orientacyjna (miasto i cena za m² nie są uwzględniane), dla odzieży słaba (rozmiar nie jest uwzględniany).
 * **Podobne ogłoszenia** (lokalnie, AI niepotrzebne): dopasowanie po marce, modelu, pamięci, powierzchni i innych cechach, prawdopodobne duplikaty i typowa (mediana) cena; cecha niepodana w jednym z ogłoszeń nie liczy się ani jako zgodność, ani jako różnica. Te dane dostaje także model.
+* **Okno rynku** (liczone przez program z ogłoszeń, nie z transakcji): średnia, mediana, minimum, maksimum, najczęstszy przedział cen, rozkład, modele, najlepsze oferty i podejrzane ceny z przyczyną. Nowe i używane oraz różne waluty nigdy się nie mieszają.
 
 ### Diagnostyka i pomoc
 * **Diagnostyka** zbiera błędy API / MCP / Telegramu: tytuł, przyczynę (także tę podaną przez serwer), kroki naprawy, kod HTTP, endpoint, etap, odpowiedź serwera, czas i licznik powtórzeń; filtr, „Ponów”, kopiowanie raportu. Klucze, tokeny i hasła są wszędzie maskowane (`***`).
@@ -88,5 +94,5 @@ Cztery motywy — White-Blue-Green (domyślny), Gruvbox Light (Sepia), Discord D
 
 ## Rozwój
 * `cargo test` — atrapy serwerów OLX/Telegram/AI, prawdziwe fixture'y; `cargo test -- --ignored live` — prawdziwy OLX (tylko odczyt).
-* Schemat bazy jest wersjonowany (`PRAGMA user_version`); przed aktualizacją powstaje kopia `olx-radar.db.bak-vN`.
+* Schemat bazy jest wersjonowany (`PRAGMA user_version`); przed aktualizacją powstaje kopia `olx-radar.db.bak-vN`. Migracja 012 (ładowanie) wykonuje się sama; jej kopia to `olx-radar.db.bak-v11`.
 * Pomysły i algorytmy z otwartych projektów MIT wymieniono w `NOTICE`: nikuscs/olx-tracker, OLXRadar, olx-monitor, olx-mcp.
