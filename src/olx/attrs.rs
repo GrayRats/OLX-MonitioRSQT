@@ -58,8 +58,8 @@ impl FilterDef {
 
 /// Parse the catalogue body. Generic filters are left out; definitions without categories are skipped.
 pub fn parse_catalog(body: &str) -> anyhow::Result<Vec<FilterDef>> {
-    let v: Value = serde_json::from_str(body).map_err(|e| anyhow::anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)") + &format!(" ({e})")))?;
-    let Some(map) = v["data"].as_object() else { anyhow::bail!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")) };
+    let v: Value = serde_json::from_str(body).map_err(|e| anyhow::anyhow!("{}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)") + &format!(" ({e})")))?;
+    let Some(map) = v["data"].as_object() else { anyhow::bail!("{}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")) };
     let mut out = vec![];
     for (key, defs) in map {
         let kind = match key.as_str() {

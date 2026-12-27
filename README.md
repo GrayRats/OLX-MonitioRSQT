@@ -11,11 +11,13 @@ All screenshots use demo data and a local test server; no real listings, account
 
 | | |
 |---|---|
-| ![Searches](docs/screenshots/searches.png)<br>**Searches** — one card per search; *Results* opens it in its own tab | ![Listings with bulk actions](docs/screenshots/listings-bulk.png)<br>**Listings** — checkboxes, select-all, bulk action bar (export, favorites, status, links, AI comparison, Telegram, delete) |
-| ![Favorites](docs/screenshots/favorites.png)<br>**Favorites** — global, shared by all searches | ![Listing card](docs/screenshots/listing-card.png)<br>**Listing card** — price history, AI score and how it was produced |
+| ![Searches](docs/screenshots/searches.png)<br>**Searches** — one card per search; *Results* opens it in its own tab | ![Listings with bulk actions](docs/screenshots/listings-bulk.png)<br>**Listings** — pages, loading of older results, select-all, bulk action bar (export, favorites, status, links, AI, Telegram, delete) |
+| ![Market](docs/screenshots/market.png)<br>**Market** — average, median, distribution, models, good and suspicious prices; from listings, not from deals | ![Mass analysis](docs/screenshots/mass-analysis.png)<br>**Analysis of up to 20 listings** — price, market price, difference, AI score, verdict and main risk |
+| ![Favorites](docs/screenshots/favorites.png)<br>**Favorites** — global, shared by all searches | ![Listing card](docs/screenshots/listing-card.png)<br>**Listing card** — Kaspi Shop: sellers, description, characteristics, reviews; AI score and how it was produced |
 | ![AI Setup Center](docs/screenshots/ai-setup-center.png)<br>**AI Setup Center** — connection test, model discovery, “local” badge | ![Model test](docs/screenshots/ai-model-test.png)<br>**Model test and parameters** — only the parameters the provider supports |
 | ![Diagnostics](docs/screenshots/diagnostics.png)<br>**Diagnostics** — cause, fix steps and technical details of API / MCP / Telegram errors | ![Help](docs/screenshots/help.png)<br>**Help** — searchable, linked topics behind every “?” |
-| ![Search attributes](docs/screenshots/search-attributes.png)<br>**Category attributes** — brand, model, year, ranges, multi-select | ![Settings](docs/screenshots/settings.png)<br>**Settings** — themes, language, hints, deleted listings |
+| ![Search attributes](docs/screenshots/search-attributes.png)<br>**New search** — several phrases, only the filters the marketplace and category have, and what will be applied | ![Settings](docs/screenshots/settings.png)<br>**Settings** — themes, language, hints, deleted listings |
+| ![Statistics](docs/screenshots/statistics.png)<br>**Statistics** — found, loaded, viewed; progress of every request; reviews counted apart | |
 
 ## Quick start
 ```sh

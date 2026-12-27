@@ -1194,7 +1194,7 @@ ApplicationWindow {
                         Label {
                             Layout.fillWidth: true
                             wrapMode: Text.Wrap
-                            text: modelData.domain + " · «" + modelData.query + "»"
+                            text: modelData.domain + " · " + (modelData.query !== "" ? "«" + modelData.query + "»" : ((modelData.filters || {}).categories || []).map(c => c.name).join(", ") || tx("все категории"))
                                 + (modelData.min_price !== null ? " · " + tx("от") + " " + modelData.min_price : "")
                                 + (modelData.max_price !== null ? " · " + tx("до") + " " + modelData.max_price : "")
                                 + (modelData.city_name ? " · " + modelData.city_name + (modelData.distance ? " +" + modelData.distance + " " + tx("км") : "") : "")
@@ -3776,7 +3776,7 @@ ApplicationWindow {
                     }
                     CardText { visible: card.detailsError !== ""; color: root.th.bad; text: card.detailsError }
                     Label { visible: !card.similarBusy && !adSeller.known && card.detailsError === ""; opacity: 0.6; text: tx("Нет данных") }
-                    IconButton { visible: !card.similarBusy && !adSeller.known; glyph: "refresh"; text: tx("Повторить"); onClicked: card.askSimilar() }
+                    IconButton { visible: !card.similarBusy && (!adSeller.known || card.detailsError !== ""); glyph: "refresh"; text: tx("Повторить"); onClicked: card.askSimilar() }
                     Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.6; text: tx("Отзывов площадка не показывает") }
                 }
 
@@ -3940,9 +3940,9 @@ ApplicationWindow {
                     visible: card.source === "shop"
                     heading: tx("Отзывы")
                     part: card.reviews
-                    readonly property var data: card.reviews ? card.reviews.data : null
-                    readonly property var summary: data ? data.summary : null
-                    empty: data !== null && data.items.length === 0 && (summary === null || summary.total === 0)
+                    readonly property var answer: card.reviews ? card.reviews.data : null
+                    readonly property var summary: answer ? answer.summary : null
+                    empty: answer !== null && answer.items.length === 0 && (summary === null || summary.total === 0)
                     onRefresh: { card.reviewsShown = 5; card.load("reviews", "reviews", true) }
                     onRetry: card.load("reviews", "reviews", true)
                     CardText {
@@ -3981,7 +3981,7 @@ ApplicationWindow {
                         }
                     }
                     Repeater {
-                        model: reviewPart.data ? reviewPart.data.items.slice(0, card.reviewsShown) : []
+                        model: reviewPart.answer ? reviewPart.answer.items.slice(0, card.reviewsShown) : []
                         delegate: Frame {
                             id: reviewRow
                             required property var modelData
@@ -4000,7 +4000,7 @@ ApplicationWindow {
                         }
                     }
                     IconButton {
-                        visible: reviewPart.data !== null && reviewPart.data.items.length > card.reviewsShown
+                        visible: reviewPart.answer !== null && reviewPart.answer.items.length > card.reviewsShown
                         glyph: "chevron-down"
                         text: tx("Показать ещё")
                         onClicked: card.reviewsShown += 5
@@ -4623,7 +4623,7 @@ ApplicationWindow {
                         Layout.rightMargin: 6
                         spacing: 8
                         Label { Layout.fillWidth: true; Layout.minimumWidth: 0; text: tx("Модель"); font.bold: true }
-                        Head { Layout.preferredWidth: 96; text: tx("Объявлений"); key: "count" }
+                        Head { Layout.preferredWidth: 130; text: tx("Объявлений"); key: "count" }
                         Head { Layout.preferredWidth: 116; text: tx("Медиана"); key: "median" }
                         Label { Layout.preferredWidth: 180; text: tx("Мин. – макс."); font.bold: true; horizontalAlignment: Text.AlignRight }
                         Label { Layout.preferredWidth: 76; text: tx("Площадок"); font.bold: true; horizontalAlignment: Text.AlignRight; elide: Text.ElideRight }
@@ -4647,7 +4647,7 @@ ApplicationWindow {
                             contentItem: RowLayout {
                                 spacing: 8
                                 MarketCell { Layout.fillWidth: true; Layout.minimumWidth: 0; text: modelLine.modelData.name }
-                                MarketCell { Layout.preferredWidth: 96; horizontalAlignment: Text.AlignRight; text: modelLine.modelData.count }
+                                MarketCell { Layout.preferredWidth: 130; horizontalAlignment: Text.AlignRight; text: modelLine.modelData.count }
                                 MarketCell { Layout.preferredWidth: 116; horizontalAlignment: Text.AlignRight; color: modelLine.modelData.count >= 5 ? root.th.text : root.th.muted; text: modelLine.modelData.count >= 5 ? marketDlg.money(modelLine.modelData.stats.median, modelLine.modelData.currency) : root.tx("мало данных") }
                                 MarketCell { Layout.preferredWidth: 180; horizontalAlignment: Text.AlignRight; text: Math.round(modelLine.modelData.stats.min).toLocaleString(Qt.locale("ru_RU"), "f", 0) + " – " + marketDlg.money(modelLine.modelData.stats.max, modelLine.modelData.currency) }
                                 MarketCell { Layout.preferredWidth: 76; horizontalAlignment: Text.AlignRight; text: modelLine.modelData.sources }

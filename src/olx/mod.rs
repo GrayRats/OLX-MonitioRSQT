@@ -195,7 +195,7 @@ pub fn parse_response(body: &str) -> Result<Vec<Listing>> {
 
 /// One answer. [`Page::next`] is what the server itself names as the next page; `None` with `links` present is the end.
 fn parse_page(body: &str) -> Result<Page> {
-    let r: Resp = serde_json::from_str(body).with_context(|| crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)"))?;
+    let r: Resp = serde_json::from_str(body).with_context(|| crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)"))?;
     let promoted = r.metadata.promoted;
     let total = r.metadata.total_elements;
     let next = r.links.as_ref().and_then(|l| l.next.as_ref()?.offset());

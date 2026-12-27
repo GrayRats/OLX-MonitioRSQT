@@ -130,8 +130,8 @@ pub fn parse_cards(body: &str) -> Result<Vec<Listing>> {
 
 /// The usable cards of a page; `read` counts all cards it had.
 fn parse_page(body: &str) -> Result<Page> {
-    let v: Value = serde_json::from_str(body).map_err(|e| anyhow!("{}: {e}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
-    let cards = v["data"]["cards"].as_array().or_else(|| v["data"].as_array()).ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
+    let v: Value = serde_json::from_str(body).map_err(|e| anyhow!("{}: {e}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")))?;
+    let cards = v["data"]["cards"].as_array().or_else(|| v["data"].as_array()).ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")))?;
     let items: Vec<Listing> = cards
         .iter()
         .filter_map(|c| {

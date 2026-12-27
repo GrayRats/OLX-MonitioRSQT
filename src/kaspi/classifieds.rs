@@ -25,9 +25,9 @@ const KEY_PREFIX: &str = "filter_enum_k";
 
 /// The `window.__NUXT__` literal of an HTML page, evaluated safely (no JavaScript is run).
 pub fn extract_state(html: &str) -> Result<Value> {
-    let start = html.find("window.__NUXT__=").ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
+    let start = html.find("window.__NUXT__=").ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")))?;
     let end = html[start..].find("</script>").map_or(html.len(), |e| start + e);
-    nuxt::parse_nuxt(&html[start..end]).map_err(|e| anyhow!("{}: {e}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))
+    nuxt::parse_nuxt(&html[start..end]).map_err(|e| anyhow!("{}: {e}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")))
 }
 
 /// Category tree from the home page state (`pinia.category.categoriesByLevel`).
@@ -390,7 +390,7 @@ impl OlxClient {
     pub async fn classifieds_ad(&self, domain: &str, url: &str) -> Result<AdDetails> {
         let path = url.split_once("/a/").map(|(_, p)| format!("/a/{}/", p.trim_end_matches('/'))).unwrap_or_default();
         let html = self.kaspi_page(domain, &path).await?;
-        parse_ad(&extract_state(&html)?).ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))
+        parse_ad(&extract_state(&html)?).ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ площадки (её формат мог измениться)")))
     }
 
     /// One page of results (24 adverts); city, category, attributes and words are applied by the site, the price here.

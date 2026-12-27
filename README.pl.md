@@ -11,11 +11,13 @@ Wszystkie zrzuty pokazują dane demonstracyjne i lokalny serwer testowy: żadnyc
 
 | | |
 |---|---|
-| ![Wyszukiwania](docs/screenshots/searches.png)<br>**Wyszukiwania** — karta dla każdego wyszukiwania; „Wyniki” otwiera je we własnej karcie | ![Ogłoszenia i akcje zbiorcze](docs/screenshots/listings-bulk.png)<br>**Ogłoszenia** — pola wyboru, „zaznacz wszystko”, pasek akcji (eksport, ulubione, status, linki, porównanie AI, Telegram, usuwanie) |
-| ![Ulubione](docs/screenshots/favorites.png)<br>**Ulubione** — wspólne dla wszystkich wyszukiwań | ![Karta ogłoszenia](docs/screenshots/listing-card.png)<br>**Karta** — historia ceny, ocena AI i sposób jej uzyskania |
+| ![Wyszukiwania](docs/screenshots/searches.png)<br>**Wyszukiwania** — karta dla każdego wyszukiwania; „Wyniki” otwiera je we własnej karcie | ![Ogłoszenia i akcje zbiorcze](docs/screenshots/listings-bulk.png)<br>**Ogłoszenia** — strony, wczytywanie starszych wyników, „zaznacz wszystko”, pasek akcji (eksport, ulubione, status, linki, AI, Telegram, usuwanie) |
+| ![Rynek](docs/screenshots/market.png)<br>**Rynek** — średnia, mediana, rozkład, modele, korzystne i podejrzane ceny; na podstawie ogłoszeń, nie transakcji | ![Analiza zbiorcza](docs/screenshots/mass-analysis.png)<br>**Analiza do 20 ogłoszeń** — cena, cena rynkowa, różnica, ocena AI, werdykt i główne ryzyko |
+| ![Ulubione](docs/screenshots/favorites.png)<br>**Ulubione** — wspólne dla wszystkich wyszukiwań | ![Karta ogłoszenia](docs/screenshots/listing-card.png)<br>**Karta** — Kaspi Shop: sprzedawcy, opis, cechy, opinie; ocena AI i sposób jej uzyskania |
 | ![AI Setup Center](docs/screenshots/ai-setup-center.png)<br>**AI Setup Center** — test połączenia, lista modeli, znaczek „lokalnie” | ![Test modelu](docs/screenshots/ai-model-test.png)<br>**Test modelu i parametry** — tylko te, które obsługuje dostawca |
 | ![Diagnostyka](docs/screenshots/diagnostics.png)<br>**Diagnostyka** — przyczyna, kroki naprawy i szczegóły techniczne błędów API / MCP / Telegram | ![Pomoc](docs/screenshots/help.png)<br>**Pomoc** — tematy z wyszukiwarką i odnośnikami za każdym „?” |
-| ![Cechy kategorii](docs/screenshots/search-attributes.png)<br>**Cechy kategorii** — marka, model, rok, zakresy, wybór wielu wartości | ![Ustawienia](docs/screenshots/settings.png)<br>**Ustawienia** — motywy, język, podpowiedzi, usunięte ogłoszenia |
+| ![Cechy kategorii](docs/screenshots/search-attributes.png)<br>**Nowe wyszukiwanie** — kilka fraz, tylko filtry dostępne w serwisie i kategorii oraz podsumowanie | ![Ustawienia](docs/screenshots/settings.png)<br>**Ustawienia** — motywy, język, podpowiedzi, usunięte ogłoszenia |
+| ![Statystyka](docs/screenshots/statistics.png)<br>**Statystyka** — znalezione, wczytane, obejrzane; postęp każdego zapytania; opinie liczone osobno | |
 
 ## Szybki start
 ```sh

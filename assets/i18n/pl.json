@@ -191,7 +191,6 @@
  "В избранное": "Do ulubionych",
  "Анализ заново": "Analizuj ponownie",
  "Анализ": "Analiza",
- "неожиданный ответ OLX (формат API мог измениться)": "nieoczekiwana odpowiedź OLX (format API mógł się zmienić)",
  "неверный адрес прокси: {0}": "nieprawidłowy adres proxy: {0}",
  "незакрытая «{» в шаблоне «{0}»": "niezamknięte „{” w szablonie „{0}”",
  "неизвестный placeholder {0}": "nieznany placeholder {0}",
@@ -1266,5 +1265,6 @@
  "вся страна": "cały kraj",
  "все объявления": "wszystkie ogłoszenia",
  "Список будет загружен заново": "Lista zostanie wczytana od nowa",
- "Загруженные объявления сохранятся": "Wczytane ogłoszenia zostaną zachowane"
+ "Загруженные объявления сохранятся": "Wczytane ogłoszenia zostaną zachowane",
+ "неожиданный ответ площадки (её формат мог измениться)": "nieoczekiwana odpowiedź serwisu (jego format mógł się zmienić)"
 }
