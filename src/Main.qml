@@ -1022,7 +1022,6 @@ ApplicationWindow {
     property var catAll: []
     property bool catBusy: false
     property var attrDefs: []
-    property bool attrState: true      // does the chosen category have a condition (new / used)?
     property bool attrBusy: false
     property string attrError: ""
     Connections {
@@ -1033,11 +1032,9 @@ ApplicationWindow {
                 root.cityResults = ok ? JSON.parse(json) : []
                 if (!ok) { root.statusOk = false; root.status = json }
             } else if (kind === "attributes") {
-                root.attrBusy = false
-                const o = ok ? JSON.parse(json) : { attrs: [], state: true }
-                root.attrDefs = o.attrs
-                root.attrState = o.state
-                root.attrError = ok ? "" : json
+                searchDlg.optionsAnswer(ok, json)
+            } else if (kind === "fit_filters") {
+                searchDlg.fitAnswer(ok, json)
             } else if (kind === "categories") {
                 root.catBusy = false
                 root.catAll = ok ? JSON.parse(json) : []
@@ -2371,13 +2368,12 @@ ApplicationWindow {
         parent: Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(640, root.width - 40)
-        height: Math.min(640, root.height - 40)
+        height: Math.min(720, root.height - 40)
 
         property int editId: 0
         property var selCities: []     // [{id, name}]
         readonly property bool kaspi: domBox.currentText.indexOf("kaspi") >= 0
         readonly property bool classifieds: domBox.currentText === "obyavleniya.kaspi.kz"
-        readonly property bool shopOnly: kaspi && !classifieds
         property var selCats: []       // [{id, name}]
         property var region: null      // {id, name} | null
         property string formError: ""
@@ -2385,6 +2381,18 @@ ApplicationWindow {
         // fixed while the dialog is open: a state change must not reset the chosen site and recipient
         property var domains: []
         property var recipients: []    // [{id, text}]
+        property var phrases: []       // the query as chips; text still in the input counts too
+        // which filters the marketplace and the categories have: the answer of load_attributes, null = not known
+        property var support: null
+        property int optWanted: 0      // the latest request for them
+        property int optSent: 0        // the one in flight (the answer does not say what it was for)
+        property bool optRefresh: false
+        property string lastDomain: ""
+        property string catKey: ""
+        property var fitSent: null     // the filters given to fit_filters
+        property var removed: []       // names of what a change of marketplace or category took away
+        property var loaded: null      // the search being edited, as stored
+        property var plan: ({ requests: [], count: 0, max: 12, error: "" })
         function loadLists() {
             domains = appState.domains.slice()
             recipients = approvedTargets().map(t => ({ id: t.id, text: root.targetText(t) }))
@@ -2396,6 +2404,16 @@ ApplicationWindow {
         property var attrFrom: ({})
         property var attrTo: ({})
         property bool attrsAll: false
+        property var attrCat: ({})      // key -> category the choice was made for
+        property var attrOrder: []      // keys as stored: another order would read as another search
+        property var attrPinned: []     // chosen when opened: shown even beyond the first rows
+        readonly property var attrShown: attrsAll ? attrGroups.slice(0, 200) : attrGroups.filter((g, i) => i < 8 || attrPinned.indexOf(g.key) >= 0)
+        // chosen attributes that have no row: they must stay visible until removed
+        readonly property var orphanKeys: {
+            if (root.attrBusy) return []
+            const shown = attrGroups.map(g => g.key)
+            return setKeys().filter(k => shown.indexOf(k) < 0)
+        }
         // definitions of one key (one per sub-category) merged into one row
         readonly property var attrGroups: {
             const by = {}, order = []
@@ -2406,54 +2424,182 @@ ApplicationWindow {
             }
             return order.map(k => by[k])
         }
-        function reloadAttrs() {
+        function idsKey(list) { return list.map(c => c.id).sort().join(",") }
+        function loadOptions(refresh) {
+            optWanted++
+            optRefresh = optRefresh || refresh
             root.attrError = ""
-            if (selCats.length === 0 || shopOnly || (classifieds && selCats.length !== 1)) { root.attrDefs = []; root.attrState = true; return }
             root.attrBusy = true
-            Backend.load_attributes(domBox.currentText, JSON.stringify(selCats.map(c => c.id)), false)
+            if (optSent === 0) sendOptions()
         }
-        function setAttr(key, values) { const m = Object.assign({}, attrVals); if (values.length) m[key] = values; else delete m[key]; attrVals = m }
-        function setRange(map, key, text) { const m = Object.assign({}, map); if (text.trim() !== "") m[key] = text; else delete m[key]; return m }
+        function sendOptions() {
+            optSent = optWanted
+            const refresh = optRefresh
+            optRefresh = false
+            Backend.load_attributes(domBox.currentText, JSON.stringify(selCats.map(c => c.id)), refresh)
+        }
+        function optionsAnswer(ok, json) {
+            const sent = optSent
+            optSent = 0
+            if (sent !== optWanted) { sendOptions(); return }   // asked for another selection
+            root.attrBusy = false
+            const o = ok ? JSON.parse(json) : null
+            support = o
+            root.attrDefs = o ? o.attrs : []
+            root.attrError = ok ? "" : json
+        }
+        function offered(name) { return support !== null && support[name] === true }
+        function unsupported(name, isSet) { return isSet && support !== null && support[name] !== true }
+        function fitFilters() {
+            const f = buildInput().filters
+            const any = f.states.length || f.exchange !== null || f.seller !== null || f.region_id !== null || f.published_within_h !== null || f.published_from !== null || f.published_to !== null || f.attrs.length
+            fitSent = any ? f : null
+            if (any) Backend.fit_filters(domBox.currentText, JSON.stringify(f))
+        }
+        // only removals are applied: whatever was changed meanwhile stays
+        function fitAnswer(ok, json) {
+            if (!visible || fitSent === null) return
+            if (!ok) { formError = json; return }
+            const r = JSON.parse(json), f = r.filters, sent = fitSent
+            if (r.domain !== domBox.currentText || idsKey(f.categories) !== idsKey(selCats)) return
+            fitSent = null
+            if (sent.states.length && !f.states.length) { newBox.checked = false; usedBox.checked = false }
+            if (sent.exchange !== null && f.exchange === null) exchBox.currentIndex = 0
+            if (sent.seller !== null && f.seller === null) sellerBox.currentIndex = 0
+            if (sent.region_id !== null && f.region_id === null) region = null
+            const period = x => x.published_within_h !== null || x.published_from !== null || x.published_to !== null
+            if (period(sent) && !period(f)) { pubBox.currentIndex = 0; pubFromF.text = ""; pubToF.text = "" }
+            for (const a of sent.attrs) {
+                const kept = f.attrs.find(x => x.key === a.key)
+                if (!kept) dropAttr(a.key)
+                else if (kept.values.length < a.values.length) setAttr(a.key, (attrVals[a.key] || []).filter(v => kept.values.indexOf(v) >= 0))
+            }
+            removed = removed.concat(r.removed)
+        }
+        function categoriesChanged() {
+            const key = idsKey(selCats)
+            if (key === catKey) { if (root.attrError !== "") loadOptions(false); return }
+            catKey = key
+            removed = []
+            root.attrDefs = []
+            fitFilters()
+            loadOptions(false)
+        }
+        function setKeys() {
+            const set = new Set(Object.keys(attrVals).concat(Object.keys(attrFrom), Object.keys(attrTo)))
+            return attrOrder.filter(k => set.has(k)).concat(Array.from(set).filter(k => attrOrder.indexOf(k) < 0))
+        }
+        // a choice made or changed now belongs to the category chosen now
+        function bindAttr(key, changed) {
+            const cat = selCats.length === 1 ? selCats[0].id : null
+            if (cat !== null && (changed || attrCat[key] === undefined)) attrCat = Object.assign({}, attrCat, { [key]: cat })
+        }
+        function setAttr(key, values) {
+            bindAttr(key, JSON.stringify(attrVals[key] || []) !== JSON.stringify(values))
+            const m = Object.assign({}, attrVals)
+            if (values.length) m[key] = values; else delete m[key]
+            attrVals = m
+        }
+        function setRange(map, key, text) {
+            bindAttr(key, (map[key] || "") !== text)
+            const m = Object.assign({}, map)
+            if (text.trim() !== "") m[key] = text; else delete m[key]
+            return m
+        }
+        function dropAttr(key) {
+            const without = map => { const m = Object.assign({}, map); delete m[key]; return m }
+            attrVals = without(attrVals); attrFrom = without(attrFrom); attrTo = without(attrTo); attrCat = without(attrCat)
+        }
         function valueLabel(g, v) { for (const x of g.values) if (x.value === v) return x.label; return v }
         function attrsForSave() {
-            const out = [], cat = selCats.length === 1 ? selCats[0].id : null
-            const keys = new Set(Object.keys(attrVals).concat(Object.keys(attrFrom), Object.keys(attrTo)))
-            keys.forEach(k => out.push({ key: k, values: attrVals[k] || [], from: attrFrom[k] !== undefined ? num(attrFrom[k]) : null, to: attrTo[k] !== undefined ? num(attrTo[k]) : null, category_id: cat }))
-            return out
+            return setKeys().map(k => ({ key: k, values: attrVals[k] || [], from: attrFrom[k] !== undefined ? num(attrFrom[k]) : null, to: attrTo[k] !== undefined ? num(attrTo[k]) : null, category_id: attrCat[k] !== undefined ? attrCat[k] : null }))
+                .filter(a => a.values.length || a.from !== null || a.to !== null)
         }
         function attrsLoad(list) {
-            const v = {}, f = {}, t = {}
+            const v = {}, f = {}, t = {}, c = {}
             for (const a of (list || [])) {
                 if (a.values && a.values.length) v[a.key] = a.values
                 if (a.from !== null && a.from !== undefined) f[a.key] = String(a.from)
                 if (a.to !== null && a.to !== undefined) t[a.key] = String(a.to)
+                if (a.category_id !== null && a.category_id !== undefined) c[a.key] = a.category_id
             }
-            attrVals = v; attrFrom = f; attrTo = t
+            attrVals = v; attrFrom = f; attrTo = t; attrCat = c
+            attrOrder = (list || []).map(a => a.key)
+            attrPinned = attrOrder.slice()
         }
-        function domainChanged() { selCities = []; selCats = []; region = null; root.cityResults = []; root.cityQueried = false; root.catAll = []; attrVals = ({}); attrFrom = ({}); attrTo = ({}); root.attrDefs = [] }
+        function domainChanged() {
+            if (domBox.currentText === lastDomain) return
+            lastDomain = domBox.currentText
+            // cities, categories, regions and attributes are each marketplace's own
+            const gone = []
+            if (selCities.length) gone.push(tx("Города"))
+            if (region !== null) gone.push(tx("весь регион"))
+            if (selCats.length) gone.push(tx("Категории"))
+            if (setKeys().length) gone.push(tx("Характеристики"))
+            if (kaspi && distF.text !== "") { gone.push(tx("Радиус, км")); distF.text = "" }   // not one of Filters: fit_filters does not see it
+            selCities = []; selCats = []; region = null; catKey = ""
+            root.cityResults = []; root.cityQueried = false; root.catAll = []; root.attrDefs = []
+            attrsLoad([]); attrsAll = false
+            removed = gone
+            fitFilters()
+            loadOptions(false)
+        }
+
+        // ---- phrases
+        function splitPhrases(text) { return addPhrases([], text) }
+        function addPhrases(list, text) {
+            const out = list.slice(), seen = out.map(p => p.toLowerCase())
+            for (const part of text.split(",")) {
+                const p = part.split(/\s+/).filter(w => w !== "").join(" ")
+                if (p !== "" && seen.indexOf(p.toLowerCase()) < 0) { out.push(p); seen.push(p.toLowerCase()) }
+            }
+            return out
+        }
+        function commitPhrase() { const t = phraseF.text; phraseF.text = ""; phrases = addPhrases(phrases, t) }
+        function removePhrase(i) { const a = phrases.slice(); a.splice(i, 1); phrases = a; phraseF.forceActiveFocus() }
+        function editPhrase(i) {
+            const p = phrases[i]
+            const a = phrases.slice(); a.splice(i, 1)
+            phrases = addPhrases(a, phraseF.text)
+            phraseF.text = p
+            phraseF.forceActiveFocus()
+        }
+
+        function reset() {
+            formError = ""; removed = []; fitSent = null; support = null; loaded = null
+            root.cityResults = []; root.cityQueried = false; root.catAll = []; root.attrDefs = []
+            cityQ.text = ""; phraseF.text = ""; attrsAll = false
+            loadLists()
+        }
+        function opened_() {
+            lastDomain = domBox.currentText
+            catKey = idsKey(selCats)
+            loadOptions(false)
+            updatePlan()
+            open()
+        }
         function openNew() {
-            editId = 0
-            formError = ""; extraHours = 0; loadLists()
-            nameF.text = ""; queryF.text = ""; minF.text = ""; maxF.text = ""
-            distF.text = ""; exclF.text = ""; intF.value = 5; cityQ.text = ""
+            editId = 0; extraHours = 0; reset()
+            nameF.text = ""; phrases = []; minF.text = ""; maxF.text = ""
+            distF.text = ""; exclF.text = ""; intF.value = 5
             domBox.currentIndex = Math.max(0, domains.indexOf("olx.pl"))
             sortBox.currentIndex = 0; dropsBox.checked = true
             newBox.checked = false; usedBox.checked = false
             sellerBox.currentIndex = 0; exchBox.currentIndex = 0; pubBox.currentIndex = 0; pubFromF.text = ""; pubToF.text = ""
-            selCities = []; selCats = []; region = null; root.cityResults = []; root.cityQueried = false; root.catAll = []
-            attrVals = ({}); attrFrom = ({}); attrTo = ({}); root.attrDefs = []; attrsAll = false
+            selCities = []; selCats = []; region = null
+            attrsLoad([])
             tgtBox.currentIndex = recipients.length > 0 ? 1 : 0
-            open()
+            opened_()
         }
         function openEdit(s) {
             editId = s.id
             const f = s.filters || {}
-            formError = ""; loadLists()
-            nameF.text = s.name; queryF.text = s.query
+            reset()
+            nameF.text = s.name; phrases = splitPhrases(s.query)
             minF.text = s.min_price === null ? "" : String(s.min_price)
             maxF.text = s.max_price === null ? "" : String(s.max_price)
             distF.text = s.distance ? String(s.distance) : ""
-            exclF.text = s.exclude; intF.value = Math.round(s.interval_s / 60); cityQ.text = ""
+            exclF.text = s.exclude; intF.value = Math.round(s.interval_s / 60)
             domBox.currentIndex = Math.max(0, domains.indexOf(s.domain))
             sortBox.currentIndex = Math.max(0, sortKeys.indexOf(s.sort))
             dropsBox.checked = s.notify_drops
@@ -2470,13 +2616,12 @@ ApplicationWindow {
             selCities = (f.cities && f.cities.length) ? f.cities : (s.city_id ? [{ id: s.city_id, name: s.city_name }] : [])
             selCats = (f.categories && f.categories.length) ? f.categories : (s.category_id ? [{ id: s.category_id, name: "#" + s.category_id }] : [])
             region = f.region_id ? { id: f.region_id, name: f.region_name || ("#" + f.region_id) } : null
-            root.cityResults = []; root.cityQueried = false; root.catAll = []
             let i = 0
             recipients.forEach((t, k) => { if (t.id === s.target_id) i = k + 1 })
             tgtBox.currentIndex = i
-            attrsLoad(f.attrs); attrsAll = false; root.attrDefs = []
-            reloadAttrs()
-            open()
+            attrsLoad(f.attrs)
+            loaded = s
+            opened_()
         }
         function num(t) { const v = parseFloat(t.replace(",", ".")); return isNaN(v) ? null : v }
         // a date as the core reads it (ДД/ММ/ГГГГ, ДД/ММ/ГГ, ГГГГ-ММ-ДД) → timestamp, null if unreadable
@@ -2494,7 +2639,7 @@ ApplicationWindow {
         function problem() {
             const lo = num(minF.text), hi = num(maxF.text)
             if (lo !== null && hi !== null && lo > hi) return tx("Цена «от» больше цены «до»")
-            if (shopOnly || pubBox.currentIndex !== 4) return ""
+            if (pubBox.currentIndex !== 4) return ""
             const days = []
             for (const text of [pubFromF.text.trim(), pubToF.text.trim()]) {
                 const day = text === "" ? null : parseDay(text)
@@ -2503,50 +2648,169 @@ ApplicationWindow {
             }
             return days[0] !== null && days[1] !== null && days[0] > days[1] ? tx("Дата публикации «от» позже даты «до»") : ""
         }
+        // values that were stored keep their order, new ones follow
+        function inStoredOrder(list, stored, id) {
+            const at = x => { const i = (stored || []).findIndex(y => id(y) === id(x)); return i < 0 ? 1e9 : i }
+            return list.slice().sort((a, b) => at(a) - at(b))
+        }
+        // the search as typed: what save_search and search_plan take
+        function buildInput() {
+            const f = loaded && loaded.filters ? loaded.filters : {}
+            const states = []
+            if (newBox.checked) states.push("new")
+            if (usedBox.checked) states.push("used")
+            const range = pubBox.currentIndex === 4
+            const to = tgtBox.currentIndex > 0 ? recipients[tgtBox.currentIndex - 1] : undefined
+            return {
+                id: editId, name: nameF.text, domain: domBox.currentText, query: addPhrases(phrases, phraseF.text).join(", "),
+                min_price: num(minF.text), max_price: num(maxF.text),
+                distance: distF.text && !isNaN(parseInt(distF.text)) ? parseInt(distF.text) : null,
+                sort: sortKeys[sortBox.currentIndex] || "newest",
+                exclude: exclF.text, interval_s: intF.value * 60, notify_drops: dropsBox.checked,
+                target_id: to ? to.id : null,
+                filters: {
+                    cities: inStoredOrder(selCities, f.cities, c => c.id), categories: inStoredOrder(selCats, f.categories, c => c.id),
+                    states: inStoredOrder(states, f.states, x => x),
+                    region_id: region ? region.id : null, region_name: region ? region.name : null,
+                    seller: [null, "private", "business"][sellerBox.currentIndex] || null,
+                    exchange: exchBox.currentIndex === 1 ? true : exchBox.currentIndex === 2 ? false : null,
+                    published_within_h: [null, 168, 720, 2160, null, extraHours][pubBox.currentIndex] || null,
+                    published_from: range ? (pubFromF.text.trim() || null) : null,
+                    published_to: range ? (pubToF.text.trim() || null) : null,
+                    attrs: attrsForSave()
+                }
+            }
+        }
+        // ---- "what will be applied"
+        readonly property string inputJson: JSON.stringify(buildInput())
+        onInputJsonChanged: { formError = ""; planTimer.restart() }
+        Timer { id: planTimer; interval: 300; onTriggered: searchDlg.updatePlan() }
+        function updatePlan() { planTimer.stop(); plan = JSON.parse(Backend.search_plan(JSON.stringify(buildInput()))) }
+        readonly property string planError: problem() || plan.error || ""
+        function facts() {
+            const i = JSON.parse(inputJson), f = i.filters, out = [i.domain]
+            if (i.query !== "") out.push(i.query)
+            out.push(f.categories.length ? f.categories.map(c => c.name).join(", ") : tx("все категории"))
+            out.push(f.cities.length ? f.cities.map(c => c.name).join(", ") : f.region_id !== null ? tx("регион ") + f.region_name : tx("вся страна"))
+            if (i.min_price !== null || i.max_price !== null)
+                out.push(tx("Цена") + (i.min_price !== null ? " " + tx("от") + " " + i.min_price : "") + (i.max_price !== null ? " " + tx("до") + " " + i.max_price : ""))
+            const set = []
+            if (f.states.length) set.push(f.states.map(x => x === "new" ? tx("Новый") : tx("Б.У.")).join(" / "))
+            if (f.seller !== null) set.push(sellerBox.currentText)
+            if (f.exchange !== null) set.push(exchBox.currentText)
+            if (f.published_within_h !== null || f.published_from !== null || f.published_to !== null) set.push(tx("Опубликовано"))
+            if (i.distance !== null) set.push(tx("Радиус, км") + ": " + i.distance)
+            if (f.attrs.length) set.push(tx("Характеристики") + ": " + f.attrs.length)
+            if (i.exclude.trim() !== "") set.push(tx("Исключить слова"))
+            return out.concat(set).join(" · ")
+        }
+        function requestList() {
+            const r = plan.requests.slice(0, 20).map((x, n) => (n + 1) + ". " + (x || tx("все объявления")))
+            return r.join("\n") + (plan.requests.length > 20 ? "\n…" : "")
+        }
+        // ---- does saving start the search over? (mirrors what the store compares)
+        function fetched(o, f) {
+            return JSON.stringify([o.domain, o.min_price, o.max_price, o.city_id || null, o.category_id || null, o.distance || null, o.exclude,
+                (f.cities || []).map(c => [c.id, c.name]), f.region_id || null, f.region_name || null, (f.categories || []).map(c => [c.id, c.name]),
+                f.states || [], f.exchange === undefined ? null : f.exchange, f.seller || null, f.published_within_h || null, f.published_from || null, f.published_to || null,
+                (f.attrs || []).map(a => [a.key, a.values || [], a.from === undefined ? null : a.from, a.to === undefined ? null : a.to, a.category_id === undefined ? null : a.category_id])])
+        }
+        readonly property string changeNote: {
+            if (editId <= 0 || loaded === null) return ""
+            const i = JSON.parse(inputJson), f = i.filters
+            // as the core stores it: a source never keeps what it cannot apply
+            if (i.domain.indexOf("kaspi") >= 0) { f.region_id = null; f.region_name = null; f.states = []; f.exchange = null; i.distance = null }
+            if (i.domain === "kaspi.kz") { f.seller = null; f.published_within_h = null; f.published_from = null; f.published_to = null }
+            if (f.cities.length) { f.region_id = null; f.region_name = null }
+            if (!(i.distance > 0)) i.distance = null
+            const before = splitPhrases(loaded.query), now = splitPhrases(i.query)
+            const kept = i.query === loaded.query || (before.length > 0 && before.every(p => now.indexOf(p) >= 0))
+            if (!kept || fetched(i, f) !== fetched(loaded, loaded.filters || {})) return tx("Список будет загружен заново")
+            return now.some(p => before.indexOf(p) < 0) ? tx("Загруженные объявления сохранятся") : ""
+        }
         function save() {
             formError = problem()
             if (formError !== "") return
-            const states = []
-            // real estate, services and the like have no condition: the site would refuse the filter
-            if (!kaspi && root.attrState && newBox.checked) states.push("new")
-            if (!kaspi && root.attrState && usedBox.checked) states.push("used")
-            const range = !shopOnly && pubBox.currentIndex === 4
-            const reg = kaspi ? null : region
-            Backend.save_search(JSON.stringify({
-                id: editId, name: nameF.text, domain: domBox.currentText, query: queryF.text,
-                min_price: num(minF.text), max_price: num(maxF.text),
-                distance: !kaspi && distF.text ? parseInt(distF.text) : null,
-                sort: sortKeys[sortBox.currentIndex],
-                exclude: exclF.text, interval_s: intF.value * 60, notify_drops: dropsBox.checked,
-                target_id: tgtBox.currentIndex > 0 ? recipients[tgtBox.currentIndex - 1].id : null,
-                filters: {
-                    cities: selCities, categories: selCats, states: states,
-                    region_id: reg ? reg.id : null, region_name: reg ? reg.name : null,
-                    seller: shopOnly ? null : [null, "private", "business"][sellerBox.currentIndex],
-                    exchange: kaspi ? null : [null, true, false][exchBox.currentIndex],
-                    published_within_h: shopOnly ? null : [null, 168, 720, 2160, null, extraHours][pubBox.currentIndex],
-                    published_from: range ? (pubFromF.text.trim() || null) : null,
-                    published_to: range ? (pubToF.text.trim() || null) : null,
-                    attrs: shopOnly || (classifieds && selCats.length !== 1) ? [] : attrsForSave()
-                }
-            }))
+            updatePlan()
+            if (plan.error) return
+            Backend.save_search(JSON.stringify(buildInput()))
+        }
+        onOpened: phraseF.forceActiveFocus()
+
+        // a set filter the source or the category does not have
+        component OffNote: RowLayout {
+            id: off
+            signal removeFilter()
+            Layout.fillWidth: true
+            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.warn; font.pixelSize: 12; text: root.tx("не поддерживается этой категорией") }
+            IconButton { glyph: "x"; iconSize: 14; implicitHeight: 28; tip: root.tx("Убрать фильтр"); Accessible.name: tip; onClicked: off.removeFilter() }
         }
 
         footer: DialogButtonBox {
-            IconButton { highlighted: true; glyph: "save"; text: tx("Сохранить"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: searchDlg.save() }
+            IconButton { highlighted: true; glyph: "save"; text: tx("Сохранить"); enabled: searchDlg.planError === ""; DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: searchDlg.save() }
             IconButton { glyph: "x"; text: tx("Отмена"); DialogButtonBox.buttonRole: DialogButtonBox.RejectRole; onClicked: searchDlg.close() }
         }
 
-        Label {
-            id: formErrorLabel
+        // ---- what will be applied
+        ColumnLayout {
+            id: summary
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
-            visible: searchDlg.formError !== ""
-            height: visible ? implicitHeight : 0
-            wrapMode: Text.Wrap
-            color: root.th.bad
-            text: "⚠ " + searchDlg.formError
+            spacing: 2
+            Rectangle { Layout.fillWidth: true; Layout.topMargin: 4; implicitHeight: 1; color: root.th.mid }
+            Label {
+                Layout.fillWidth: true
+                visible: searchDlg.removed.length > 0
+                wrapMode: Text.Wrap
+                color: root.th.warn
+                text: tx("Убрано, так как не поддерживается") + ": " + searchDlg.removed.join(", ")
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: text !== ""
+                wrapMode: Text.Wrap
+                color: root.th.info
+                text: searchDlg.changeNote
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Label { text: tx("Будет применено"); font.bold: true }
+                Label {
+                    id: factsLabel
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    text: searchDlg.facts()
+                    HoverHandler { id: factsHover }
+                    ToolTip.visible: factsHover.hovered && truncated
+                    ToolTip.text: text
+                }
+                Label {
+                    activeFocusOnTab: true
+                    color: searchDlg.plan.count > searchDlg.plan.max ? root.th.warn : root.th.muted
+                    font.underline: activeFocus
+                    text: tx("Запросов") + ": " + searchDlg.plan.count + " " + tx("из") + " " + searchDlg.plan.max
+                    Accessible.name: text + ". " + searchDlg.requestList()
+                    HoverHandler { id: countHover }
+                    ToolTip.visible: (countHover.hovered || activeFocus) && searchDlg.plan.requests.length > 0
+                    ToolTip.text: searchDlg.requestList()
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: text !== ""
+                wrapMode: Text.Wrap
+                color: root.th.warn
+                text: searchDlg.planError ? "⚠ " + searchDlg.planError : ""
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: searchDlg.formError !== "" && searchDlg.formError !== searchDlg.planError
+                wrapMode: Text.Wrap
+                color: root.th.bad
+                text: "⚠ " + searchDlg.formError
+            }
         }
 
         ScrollView {
@@ -2554,7 +2818,7 @@ ApplicationWindow {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.bottom: formErrorLabel.top
+            anchors.bottom: summary.top
             contentWidth: availableWidth
             clip: true
 
@@ -2572,14 +2836,85 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     onActivated: searchDlg.domainChanged()
                 }
-                Label { text: tx("Запрос") }
-                TextField { implicitHeight: 36; id: queryF; Layout.fillWidth: true; placeholderText: tx("например: iphone 12 128gb") }
-                Item { visible: root.hintsOn; implicitWidth: 1; implicitHeight: 1 }
-                Hint { text: tx("что искать: слова из объявления") }
+                Label { text: tx("Запрос"); Layout.alignment: Qt.AlignTop; topPadding: 9 }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Flow {
+                        id: chipFlow
+                        Layout.fillWidth: true
+                        visible: searchDlg.phrases.length > 0
+                        spacing: 6
+                        Repeater {
+                            model: searchDlg.phrases
+                            delegate: Rectangle {
+                                id: chip
+                                required property string modelData
+                                required property int index
+                                width: chipRow.implicitWidth
+                                height: 32
+                                radius: 16
+                                color: root.th.button
+                                border.width: chipText.activeFocus || chipX.activeFocus ? 2 : 1
+                                border.color: chipText.activeFocus || chipX.activeFocus ? root.th.highlight : root.th.mid
+                                Row {
+                                    id: chipRow
+                                    height: parent.height
+                                    AbstractButton {
+                                        id: chipText
+                                        height: parent.height
+                                        leftPadding: 12
+                                        rightPadding: 6
+                                        focusPolicy: Qt.StrongFocus
+                                        Accessible.name: tx("Изменить фразу") + ": " + chip.modelData
+                                        contentItem: Label {
+                                            text: chip.modelData
+                                            elide: Text.ElideRight
+                                            verticalAlignment: Text.AlignVCenter
+                                            width: Math.min(implicitWidth, chipFlow.width - 70)
+                                        }
+                                        ToolTip.visible: hovered
+                                        ToolTip.delay: 400
+                                        ToolTip.text: tx("Изменить фразу")
+                                        onClicked: searchDlg.editPhrase(chip.index)
+                                        Keys.onReturnPressed: clicked()
+                                        Keys.onDeletePressed: searchDlg.removePhrase(chip.index)
+                                    }
+                                    AbstractButton {
+                                        id: chipX
+                                        height: parent.height
+                                        width: 28
+                                        focusPolicy: Qt.StrongFocus
+                                        Accessible.name: tx("Убрать фразу") + ": " + chip.modelData
+                                        contentItem: Item { SvgIcon { anchors.centerIn: parent; name: "x"; size: 14; color: chipX.hovered ? root.th.bad : root.th.muted } }
+                                        onClicked: searchDlg.removePhrase(chip.index)
+                                        Keys.onReturnPressed: clicked()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TextField {
+                        id: phraseF
+                        implicitHeight: 36
+                        Layout.fillWidth: true
+                        placeholderText: searchDlg.phrases.length ? tx("ещё фраза") : tx("например: iphone 12 128gb")
+                        Accessible.name: tx("Запрос")
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: tx("Что искать. Enter или запятая добавляет фразу, Backspace в пустом поле возвращает последнюю. Без слов тоже можно, если выбрана категория.")
+                        onTextChanged: if (text.indexOf(",") >= 0) searchDlg.commitPhrase()
+                        onAccepted: searchDlg.commitPhrase()
+                        Keys.onPressed: event => {
+                            if (event.key === Qt.Key_Backspace && text === "" && searchDlg.phrases.length > 0) {
+                                searchDlg.editPhrase(searchDlg.phrases.length - 1)
+                                event.accepted = true
+                            }
+                        }
+                    }
+                }
                 Label { text: tx("Название поиска") }
-                TextField { implicitHeight: 36; id: nameF; Layout.fillWidth: true; placeholderText: tx("как у запроса, если пусто") }
-                Item { visible: root.hintsOn; implicitWidth: 1; implicitHeight: 1 }
-                Hint { text: tx("для списка и вкладки, на результаты не влияет") }
+                TextField { implicitHeight: 36; id: nameF; Layout.fillWidth: true; placeholderText: tx("как у запроса, если пусто"); ToolTip.visible: hovered; ToolTip.delay: 600; ToolTip.text: tx("для списка и вкладки, на результаты не влияет") }
                 Label { text: tx("Цена от / до") }
                 RowLayout {
                     TextField { implicitHeight: 36; id: minF; Layout.fillWidth: true; placeholderText: tx("мин") }
@@ -2593,7 +2928,7 @@ ApplicationWindow {
 
                     Label { text: tx("Выбрано для поиска:"); font.bold: true }
                     Label {
-                        visible: searchDlg.selCities.length === 0 && (searchDlg.region === null || searchDlg.kaspi)
+                        visible: searchDlg.selCities.length === 0 && searchDlg.region === null
                         text: tx("вся страна (ничего не выбрано)")
                         opacity: 0.6
                     }
@@ -2614,7 +2949,7 @@ ApplicationWindow {
                             }
                         }
                         IconButton {
-                            visible: searchDlg.region !== null && !searchDlg.kaspi
+                            visible: searchDlg.region !== null
                             glyph: "x"
                             iconSize: 14
                             implicitHeight: 32
@@ -2624,12 +2959,14 @@ ApplicationWindow {
                         }
                     }
 
+                    OffNote { visible: searchDlg.unsupported("region", searchDlg.region !== null); onRemoveFilter: searchDlg.region = null }
+
                     RowLayout {
                         TextField {
                             implicitHeight: 36
                             id: cityQ
                             Layout.fillWidth: true
-                            placeholderText: searchDlg.classifieds ? tx("введите название города") : tx("введите название города или региона")
+                            placeholderText: searchDlg.offered("region") ? tx("введите название города или региона") : tx("введите название города")
                             onAccepted: if (text.length > 1) Backend.find_cities(domBox.currentText, text)
                             onTextChanged: if (text.length === 0) { root.cityResults = []; root.cityQueried = false }
                         }
@@ -2668,7 +3005,7 @@ ApplicationWindow {
                                         }
                                     }
                                     IconButton { glyph: "pin";
-                                        visible: !searchDlg.kaspi && !!modelData.region_id
+                                        visible: searchDlg.offered("region") && !!modelData.region_id
                                         text: tx("весь регион")
                                         onClicked: {
                                             searchDlg.region = { id: modelData.region_id, name: modelData.region }
@@ -2685,8 +3022,10 @@ ApplicationWindow {
                         }
                     }
                 }
-                Label { text: tx("Радиус, км"); visible: !searchDlg.kaspi }
-                TextField { visible: !searchDlg.kaspi; implicitHeight: 36; id: distF; Layout.fillWidth: true; placeholderText: tx("для выбранных городов") }
+                Label { text: tx("Радиус, км"); visible: distF.visible }
+                TextField { visible: searchDlg.offered("radius") || text !== ""; implicitHeight: 36; id: distF; Layout.fillWidth: true; placeholderText: tx("для выбранных городов") }
+                Item { visible: radiusOff.visible; implicitWidth: 1; implicitHeight: 1 }
+                OffNote { id: radiusOff; visible: searchDlg.unsupported("radius", distF.text !== ""); onRemoveFilter: distF.text = "" }
 
                 Label { text: tx("Категории") }
                 RowLayout {
@@ -2696,26 +3035,51 @@ ApplicationWindow {
                         elide: Text.ElideRight
                         text: searchDlg.selCats.length ? searchDlg.selCats.map(c => c.name).join(", ") : tx("все категории")
                     }
+                    // its place is kept while nothing loads: the form does not jump
+                    BusyIndicator { running: root.attrBusy; opacity: running ? 1 : 0; implicitWidth: 22; implicitHeight: 22 }
                     IconButton { glyph: "list"; text: tx("Выбрать…"); onClicked: catDlg.openFor(domBox.currentText) }
                 }
-                Item { visible: searchDlg.classifieds; implicitWidth: 1; implicitHeight: 1 }
-                Label { visible: searchDlg.classifieds; Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.65; text: tx("Нужны слова в запросе или категория. Характеристики появятся после выбора ровно одной категории.") }
+                Item { visible: optFailed.visible; implicitWidth: 1; implicitHeight: 1 }
+                RowLayout {
+                    id: optFailed
+                    visible: root.attrError !== ""
+                    Layout.fillWidth: true
+                    Label { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.bad; text: tx("Фильтры не загрузились") + ": " + root.attrError }
+                    IconButton { glyph: "refresh"; text: tx("Повторить"); onClicked: searchDlg.loadOptions(false) }
+                }
 
-                Label { text: tx("Характеристики"); Layout.alignment: Qt.AlignTop; visible: !searchDlg.shopOnly }
+                Label { text: tx("Характеристики"); Layout.alignment: Qt.AlignTop }
                 ColumnLayout {
-                    visible: !searchDlg.shopOnly
                     Layout.fillWidth: true
                     spacing: 6
                     RowLayout {
                         HelpButton { topic: "search_attrs" }
-                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.65; visible: searchDlg.selCats.length !== 1; text: tx("Выберите ровно одну категорию (чем точнее, тем лучше): для неё появятся характеристики — марка, модель, год, память и другие") }
-                        BusyIndicator { running: root.attrBusy; visible: root.attrBusy; implicitWidth: 22; implicitHeight: 22 }
-                        IconButton { glyph: "refresh"; text: ""; visible: searchDlg.selCats.length === 1; tip: tx("Обновить список характеристик с сайта"); onClicked: { root.attrBusy = true; Backend.load_attributes(domBox.currentText, JSON.stringify([searchDlg.selCats[0].id]), true) } }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            opacity: 0.65
+                            visible: searchDlg.selCats.length !== 1
+                            text: tx("Нужна ровно одна категория")
+                            HoverHandler { id: oneCatHover }
+                            ToolTip.visible: oneCatHover.hovered
+                            ToolTip.text: tx("Выберите ровно одну категорию (чем точнее, тем лучше): для неё появятся характеристики — марка, модель, год, память и другие")
+                        }
+                        IconButton { glyph: "refresh"; text: ""; visible: searchDlg.selCats.length === 1; tip: tx("Обновить список характеристик с сайта"); onClicked: searchDlg.loadOptions(true) }
                     }
-                    Label { visible: root.attrError !== ""; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.bad; text: root.attrError }
                     Label { visible: searchDlg.selCats.length === 1 && !root.attrBusy && root.attrError === "" && searchDlg.attrGroups.length === 0; opacity: 0.65; Layout.fillWidth: true; wrapMode: Text.Wrap; text: tx("Для этой категории нет дополнительных характеристик: выберите более точную подкатегорию") }
+                    RowLayout {
+                        visible: searchDlg.orphanKeys.length > 0
+                        Layout.fillWidth: true
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            color: root.th.warn
+                            text: tx("Заданные характеристики") + ": " + searchDlg.orphanKeys.length + (searchDlg.selCats.length === 1 && searchDlg.support !== null ? " — " + tx("не поддерживается этой категорией") : "")
+                        }
+                        IconButton { glyph: "x"; iconSize: 14; implicitHeight: 28; tip: tx("Убрать фильтр"); Accessible.name: tip; onClicked: searchDlg.orphanKeys.slice().forEach(k => searchDlg.dropAttr(k)) }
+                    }
                     Repeater {
-                        model: searchDlg.attrGroups.slice(0, searchDlg.attrsAll ? 200 : 8)
+                        model: searchDlg.attrShown
                         delegate: RowLayout {
                             id: arow
                             required property var modelData
@@ -2733,8 +3097,8 @@ ApplicationWindow {
                             }
                             IconButton { visible: arow.modelData.kind === "enum" && (searchDlg.attrVals[arow.modelData.key] || []).length > 0; glyph: "x"; iconSize: 14; text: ""; tip: tx("Сбросить"); onClicked: searchDlg.setAttr(arow.modelData.key, []) }
                             // numeric range
-                            TextField { visible: arow.modelData.kind === "float"; implicitHeight: 36; Layout.preferredWidth: 110; placeholderText: tx("от"); text: searchDlg.attrFrom[arow.modelData.key] || ""; onEditingFinished: searchDlg.attrFrom = searchDlg.setRange(searchDlg.attrFrom, arow.modelData.key, text) }
-                            TextField { visible: arow.modelData.kind === "float"; implicitHeight: 36; Layout.preferredWidth: 110; placeholderText: tx("до"); text: searchDlg.attrTo[arow.modelData.key] || ""; onEditingFinished: searchDlg.attrTo = searchDlg.setRange(searchDlg.attrTo, arow.modelData.key, text) }
+                            TextField { visible: arow.modelData.kind === "float"; implicitHeight: 36; Layout.preferredWidth: 110; placeholderText: tx("от"); text: searchDlg.attrFrom[arow.modelData.key] || ""; onTextEdited: searchDlg.attrFrom = searchDlg.setRange(searchDlg.attrFrom, arow.modelData.key, text) }
+                            TextField { visible: arow.modelData.kind === "float"; implicitHeight: 36; Layout.preferredWidth: 110; placeholderText: tx("до"); text: searchDlg.attrTo[arow.modelData.key] || ""; onTextEdited: searchDlg.attrTo = searchDlg.setRange(searchDlg.attrTo, arow.modelData.key, text) }
                             Item { visible: arow.modelData.kind === "float"; Layout.fillWidth: true }
                             TCheck { visible: arow.modelData.kind === "bool"; checked: (searchDlg.attrVals[arow.modelData.key] || [""])[0] === "1"; text: tx("да"); onToggled: searchDlg.setAttr(arow.modelData.key, checked ? ["1"] : []) }
                             Item { visible: arow.modelData.kind === "bool"; Layout.fillWidth: true }
@@ -2743,24 +3107,33 @@ ApplicationWindow {
                     IconButton { visible: searchDlg.attrGroups.length > 8; glyph: searchDlg.attrsAll ? "chevron-up" : "chevron-down"; text: searchDlg.attrsAll ? tx("Свернуть") : tx("Показать все") + " (" + searchDlg.attrGroups.length + ")"; onClicked: searchDlg.attrsAll = !searchDlg.attrsAll }
                 }
 
-                Label { text: tx("Состояние"); visible: root.attrState && !searchDlg.kaspi }
+                Label { text: tx("Состояние"); visible: stateRow.visible }
                 RowLayout {
-                    visible: root.attrState && !searchDlg.kaspi
+                    id: stateRow
+                    visible: searchDlg.offered("state") || newBox.checked || usedBox.checked
                     TCheck { id: newBox; text: tx("Новый") }
-                    TCheck { id: usedBox; text: tx("Б.У.") }
+                    TCheck { id: usedBox; text: tx("Б.У."); ToolTip.visible: hovered; ToolTip.delay: 400; ToolTip.text: tx("Бывшее в употреблении") }
                 }
-                Label { text: tx("Продавец"); visible: !searchDlg.shopOnly }
-                ComboBox { visible: !searchDlg.shopOnly; implicitHeight: 36; id: sellerBox; Layout.fillWidth: true; model: [tx("любой"), tx("частное лицо"), tx("компания")] }
-                Label { text: tx("Обмен"); visible: !searchDlg.kaspi }
-                ComboBox { visible: !searchDlg.kaspi; implicitHeight: 36; id: exchBox; Layout.fillWidth: true; model: [tx("не важно"), tx("только обмен"), tx("скрыть обмен")] }
-                Label { text: tx("Опубликовано"); visible: !searchDlg.shopOnly }
-                ComboBox { visible: !searchDlg.shopOnly; implicitHeight: 36; id: pubBox; Layout.fillWidth: true; model: [tx("за всё время"), tx("за 7 дней"), tx("за 30 дней"), tx("за 3 месяца"), tx("от") + " – " + tx("до")].concat(searchDlg.extraHours > 0 ? [tx("за") + " " + searchDlg.extraHours + " " + tx("ч")] : []) }
+                Item { visible: stateOff.visible; implicitWidth: 1; implicitHeight: 1 }
+                OffNote { id: stateOff; visible: searchDlg.unsupported("state", newBox.checked || usedBox.checked); onRemoveFilter: { newBox.checked = false; usedBox.checked = false } }
+                Label { text: tx("Продавец"); visible: sellerBox.visible }
+                ComboBox { visible: searchDlg.offered("seller") || currentIndex > 0; implicitHeight: 36; id: sellerBox; Layout.fillWidth: true; model: [tx("любой"), tx("частное лицо"), tx("компания")] }
+                Item { visible: sellerOff.visible; implicitWidth: 1; implicitHeight: 1 }
+                OffNote { id: sellerOff; visible: searchDlg.unsupported("seller", sellerBox.currentIndex > 0); onRemoveFilter: sellerBox.currentIndex = 0 }
+                Label { text: tx("Обмен"); visible: exchBox.visible }
+                ComboBox { visible: searchDlg.offered("exchange") || currentIndex > 0; implicitHeight: 36; id: exchBox; Layout.fillWidth: true; model: [tx("не важно"), tx("только обмен"), tx("скрыть обмен")] }
+                Item { visible: exchOff.visible; implicitWidth: 1; implicitHeight: 1 }
+                OffNote { id: exchOff; visible: searchDlg.unsupported("exchange", exchBox.currentIndex > 0); onRemoveFilter: exchBox.currentIndex = 0 }
+                Label { text: tx("Опубликовано"); visible: pubBox.visible }
+                ComboBox { visible: searchDlg.offered("period") || currentIndex > 0; implicitHeight: 36; id: pubBox; Layout.fillWidth: true; model: [tx("за всё время"), tx("за 7 дней"), tx("за 30 дней"), tx("за 3 месяца"), tx("от") + " – " + tx("до")].concat(searchDlg.extraHours > 0 ? [tx("за") + " " + searchDlg.extraHours + " " + tx("ч")] : []) }
                 RowLayout {
-                    visible: !searchDlg.shopOnly && pubBox.currentIndex === 4
+                    visible: pubBox.currentIndex === 4
                     Layout.columnSpan: 2
                     TextField { implicitHeight: 36; id: pubFromF; Layout.preferredWidth: 140; placeholderText: tx("от") + " DD/MM/YY" }
                     TextField { implicitHeight: 36; id: pubToF; Layout.preferredWidth: 140; placeholderText: tx("до") + " DD/MM/YY" }
                 }
+                Item { visible: pubOff.visible; implicitWidth: 1; implicitHeight: 1 }
+                OffNote { id: pubOff; visible: searchDlg.unsupported("period", pubBox.currentIndex > 0); onRemoveFilter: { pubBox.currentIndex = 0; pubFromF.text = ""; pubToF.text = "" } }
                 Label { text: tx("Исключить слова") }
                 TextField { implicitHeight: 36; id: exclF; Layout.fillWidth: true; placeholderText: tx("через запятую: etui, case") }
                 Label { text: tx("Сортировка"); visible: !searchDlg.classifieds }
@@ -2799,7 +3172,7 @@ ApplicationWindow {
             if (root.catAll.length === 0) { root.catBusy = true; Backend.load_categories(d, false) }
             open()
         }
-        onClosed: searchDlg.reloadAttrs()
+        onClosed: searchDlg.categoriesChanged()
         function isSel(id) { return searchDlg.selCats.some(c => c.id === id) }
         function toggle(c, on) {
             const rest = searchDlg.selCats.filter(x => x.id !== c.id)
