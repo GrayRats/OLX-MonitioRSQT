@@ -132,8 +132,8 @@ impl Core {
             }
         });
         // Offline mode (tests, GUI scenarios, demos): never touch OLX or Telegram on our own.
-        if std::env::var_os("OLX_RADAR_OFFLINE").is_some() {
-            tracing::warn!("OLX_RADAR_OFFLINE is set: scheduler and bot pollers are disabled");
+        if crate::datadir::env_os("OFFLINE").is_some() {
+            tracing::warn!("OLX_RADARS_QT_OFFLINE is set: scheduler and bot pollers are disabled");
             return;
         }
         let me = self.clone();
@@ -345,7 +345,7 @@ impl Core {
     /// Read the own page of one stored listing (`domain:id`). `Ok(true)` when something was read.
     pub async fn enrich(&self, key: &str) -> Result<bool> {
         let Some((domain, id)) = key.rsplit_once(':').and_then(|(d, i)| Some((d, i.parse::<i64>().ok()?))) else { return Ok(false) };
-        if std::env::var_os("OLX_RADAR_OFFLINE").is_some() || self.olx.kind_of(domain) != SourceKind::KaspiClassifieds || !self.store.needs_details(domain, id)? {
+        if crate::datadir::env_os("OFFLINE").is_some() || self.olx.kind_of(domain) != SourceKind::KaspiClassifieds || !self.store.needs_details(domain, id)? {
             return Ok(false);
         }
         let Some(row) = self.store.listing_row(domain, id)? else { return Ok(false) };
@@ -710,7 +710,7 @@ impl Core {
     pub async fn test_target(&self, target_id: i64) -> Result<()> {
         let t = self.store.target_by_id(target_id)?.ok_or_else(|| anyhow!("{}", crate::i18n::tr("чат не найден")))?;
         let token = self.store.bot_token(t.bot_id)?.ok_or_else(|| anyhow!("{}", crate::i18n::tr("бот не найден")))?;
-        self.tg.send(&token, t.chat_id, &format!("✅ <b>OLX Radar</b>: {}", crate::i18n::tr("тестовое сообщение"))).await.map_err(|e: SendError| anyhow!("{e}"))
+        self.tg.send(&token, t.chat_id, &format!("✅ <b>OLX-RadaRS-QT</b>: {}", crate::i18n::tr("тестовое сообщение"))).await.map_err(|e: SendError| anyhow!("{e}"))
     }
 
     pub async fn save_search(&self, i: SearchInput) -> Result<i64> {
@@ -2333,7 +2333,7 @@ mod paging_tests {
         assert!(l.attrs.iter().any(|a| a.0 == "Диагональ") && l.attrs.iter().any(|a| a.0 == "Категория"));
         // one stored listing on request
         // in offline mode nothing is read on request
-        let online = std::env::var_os("OLX_RADAR_OFFLINE").is_none();
+        let online = crate::datadir::env_os("OFFLINE").is_none();
         assert_eq!(core.enrich(&format!("{KL}:1")).await.unwrap(), online);
         assert!(!core.enrich(&format!("{KL}:1")).await.unwrap());
         assert!(!core.enrich("olx.pl:1").await.unwrap());

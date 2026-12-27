@@ -1,6 +1,6 @@
 //! MCP client provider: the app is an MCP *client* that calls an analysis tool on a user-configured
 //! MCP server (spawned over stdio, or reached over streamable HTTP). The server decides which model
-//! to use; it receives only the listing data collected by OLX Radar plus our prompt and schema.
+//! to use; it receives only the listing data collected by OLX-RadaRS-QT plus our prompt and schema.
 use super::{provider::AiProvider, AiSettings, AnalysisRequest};
 use crate::diag::{self, Category, Failure};
 use anyhow::{anyhow, Result};
@@ -232,7 +232,7 @@ mod tests {
 
     #[derive(Deserialize, JsonSchema)]
     struct Args {
-        /// Listing data collected by OLX Radar.
+        /// Listing data collected by OLX-RadaRS-QT.
         listing: Value,
         /// System instructions.
         instructions: String,
@@ -329,7 +329,7 @@ mod tests {
         let s = AiSettings { provider: "mcp".into(), ..Default::default() };
         let p = McpProvider::new(&s).unwrap();
         assert!(p.analyze(&req()).await.unwrap_err().to_string().contains("настройки MCP"));
-        let s = AiSettings { provider: "mcp".into(), mcp_command: "/nonexistent/olx-radar-test-server".into(), timeout_s: 10, ..Default::default() };
+        let s = AiSettings { provider: "mcp".into(), mcp_command: "/nonexistent/olx-radars-qt-test-server".into(), timeout_s: 10, ..Default::default() };
         assert!(McpProvider::new(&s).unwrap().analyze(&req()).await.is_err());
     }
 }

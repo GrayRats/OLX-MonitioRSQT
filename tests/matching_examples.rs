@@ -1,8 +1,8 @@
 //! Independent expectations for local matching (sml::compare) and Telegram message building (notify::Note).
 //! Expectations were written from the ad texts alone, before reading the program's output.
-use olx_radar::listings::Row;
-use olx_radar::notify::{Note, NotifySettings, split_message, visible_len};
-use olx_radar::sml::{Kind, compare};
+use olx_radars_qt::listings::Row;
+use olx_radars_qt::notify::{Note, NotifySettings, split_message, visible_len};
+use olx_radars_qt::sml::{Kind, compare};
 
 const SAME: Kind = Kind::SameItem;
 const MODEL: Kind = Kind::SameModel;
@@ -142,8 +142,8 @@ fn pending_note(title: &str, price: f64, cur: &str, city: Option<&str>, attrs: V
     }
 }
 
-fn ai(score: i64, pros: Vec<&str>, risks: Vec<&str>) -> olx_radar::listings::Ai {
-    olx_radar::listings::Ai {
+fn ai(score: i64, pros: Vec<&str>, risks: Vec<&str>) -> olx_radars_qt::listings::Ai {
+    olx_radars_qt::listings::Ai {
         score,
         verdict: String::new(),
         summary: "Честная цена, но есть нюансы с батареей и гарантией.".into(),

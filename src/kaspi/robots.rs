@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn the_real_kaspi_rules_allow_category_pages_and_forbid_api_and_queries() {
-        let r = Robots::parse(KASPI, "olx-radar");
+        let r = Robots::parse(KASPI, "olx-radars-qt");
         for ok in ["/", "/elektronika/computery/noutbuki/", "/a/123785051", "/_nuxt/abc.js", "/static/site.css"] {
             assert!(r.allowed(ok), "{ok}");
         }
@@ -135,7 +135,7 @@ mod tests {
         assert!(Robots::parse("", "a").allowed("/anything?x=1"));
         assert!(Robots::parse("User-agent: *\nDisallow:\n", "a").allowed("/anything"));
         // a group that names us beats `*`
-        let r = Robots::parse("User-agent: *\nDisallow: /\n\nUser-agent: olx-radar\nAllow: /\n", "olx-radar/0.6");
+        let r = Robots::parse("User-agent: *\nDisallow: /\n\nUser-agent: olx-radars-qt\nAllow: /\n", "olx-radars-qt/0.6");
         assert!(r.allowed("/page"));
         // comments and blank lines are ignored
         assert!(!Robots::parse("# c\nUser-agent: *\nDisallow: /a # note\n", "z").allowed("/a/b"));

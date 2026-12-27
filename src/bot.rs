@@ -11,7 +11,7 @@ use crate::telegram::{escape_html, Incoming};
 fn help() -> String {
     let t = crate::i18n::tr;
     format!(
-        "<b>OLX Radar</b>\n/add [{}] {} | {} | {} | {} — {}\n  {}: <code>/add pl iphone 12 | 100-500 | Warszawa,30</code>\n/list — {}\n/search [{}] {} | {} | {} | {} — {}\n/pause ID · /resume ID · /del ID\n/favorites — {} · /fav <code>pl:123</code> — {}\n/top [N] — {}\n/ai <code>pl:123</code> — {}\n/price <code>pl:123</code> — {}\n/export [csv|xlsx] [all|rated|ai] — {}\n/id — {}\n<i>{}</i>",
+        "<b>OLX-RadaRS-QT</b>\n/add [{}] {} | {} | {} | {} — {}\n  {}: <code>/add pl iphone 12 | 100-500 | Warszawa,30</code>\n/list — {}\n/search [{}] {} | {} | {} | {} — {}\n/pause ID · /resume ID · /del ID\n/favorites — {} · /fav <code>pl:123</code> — {}\n/top [N] — {}\n/ai <code>pl:123</code> — {}\n/price <code>pl:123</code> — {}\n/export [csv|xlsx] [all|rated|ai] — {}\n/id — {}\n<i>{}</i>",
         t("домен"), t("запрос"), t("мин-макс"), t("город,км"), t("категория"), t("добавить отслеживание"), t("пример"), t("ваши поиски"),
         t("домен"), t("запрос"), t("мин-макс"), t("город,км"), t("категория"), t("разовый поиск"), t("избранное"), t("добавить/убрать"), t("лучшие по AI-оценке"),
         t("AI-анализ объявления"), t("история цены"), t("файл с объявлениями"), t("ID этого чата"),
@@ -155,7 +155,7 @@ async fn handle_text(core: &Core, bot_id: i64, u: &Incoming) -> Option<String> {
         if cmd == "/start" {
             let _ = core.store.add_target(bot_id, u.chat_id, &u.chat_title, false);
             core.notify_changed();
-            return Some(crate::i18n::trf("⏳ Чат <code>{0}</code> ожидает подтверждения в приложении OLX Radar.", &[&u.chat_id]));
+            return Some(crate::i18n::trf("⏳ Чат <code>{0}</code> ожидает подтверждения в приложении OLX-RadaRS-QT.", &[&u.chat_id]));
         }
         return None;
     };
@@ -375,7 +375,7 @@ async fn extra_command(core: &Core, t: &Target, cmd: &str, args: &str) -> Option
             match built {
                 Ok(Ok((n, bytes))) => {
                     let ext = if fmt == crate::export::Format::Csv { "csv" } else { "xlsx" };
-                    Some(vec![Out::Document { name: format!("olx-radar-{}.{ext}", chrono::Local::now().format("%Y-%m-%d")), bytes, caption: crate::i18n::trf("Экспорт: {0} объявл.", &[&n]) }])
+                    Some(vec![Out::Document { name: format!("olx-radars-qt-{}.{ext}", chrono::Local::now().format("%Y-%m-%d")), bytes, caption: crate::i18n::trf("Экспорт: {0} объявл.", &[&n]) }])
                 }
                 Ok(Err(e)) => text(format!("❌ {}", escape_html(&e.to_string()))),
                 Err(e) => text(format!("❌ {}", escape_html(&e.to_string()))),

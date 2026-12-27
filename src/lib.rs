@@ -1,9 +1,10 @@
-//! OLX Radar core: OLX provider, SQLite store, scheduler, Telegram.
+//! OLX-RadaRS-QT core: OLX provider, SQLite store, scheduler, Telegram.
 pub mod ai;
 pub mod bot;
 pub mod bulk;
 pub mod cards;
 pub mod core;
+pub mod datadir;
 pub mod diag;
 pub mod errors;
 pub mod export;

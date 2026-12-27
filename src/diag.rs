@@ -176,7 +176,7 @@ const KINDS: &[Kind] = &[
     Kind { id: "tg_too_long", title: "Сообщение слишком длинное", cause: "Текст превысил лимит Telegram.", fix: "Сообщение делится на части автоматически; если ошибка повторяется, отправьте отчёт." },
     Kind { id: "tg_photo", title: "Telegram не принял изображение", cause: "Telegram не смог загрузить картинку по ссылке или формат не поддерживается.", fix: "Отключите изображения в уведомлениях (Настройки → Изображения) — текст будет приходить без них.\nКартинка может быть недоступна извне или слишком большой." },
     Kind { id: "tg_bad_request", title: "Telegram отклонил запрос (400)", cause: "Запрос содержит некорректные данные.", fix: "Посмотрите ответ Telegram в технических подробностях." },
-    Kind { id: "tg_conflict", title: "Конфликт опроса (409)", cause: "Этот токен одновременно использует другая программа или копия приложения.", fix: "Остановите другую копию OLX Radar или другую программу, использующую токен.\nПри необходимости получите новый токен у @BotFather." },
+    Kind { id: "tg_conflict", title: "Конфликт опроса (409)", cause: "Этот токен одновременно использует другая программа или копия приложения.", fix: "Остановите другую копию OLX-RadaRS-QT или другую программу, использующую токен.\nПри необходимости получите новый токен у @BotFather." },
     Kind { id: "tg_server", title: "Ошибка на стороне Telegram (5xx)", cause: "Серверы Telegram временно недоступны.", fix: "Подождите и повторите." },
     Kind { id: "tg_api", title: "Ошибка Telegram API", cause: "Telegram вернул ошибку, для которой нет отдельного объяснения.", fix: "Посмотрите ответ Telegram в технических подробностях." },
     Kind { id: "tg_not_approved", title: "Чат не подтверждён", cause: "Уведомления отправляются только в подтверждённые чаты.", fix: "Откройте вкладку Telegram и нажмите «Подтвердить» у этого чата." },
@@ -452,7 +452,7 @@ impl Store {
 
 /// A plain-text report for the support request: no secrets, no personal data besides what the user sees.
 pub fn report_text(events: &[Event]) -> String {
-    let mut out = format!("OLX Radar {} — {}\n", env!("CARGO_PKG_VERSION"), tr("диагностический отчёт"));
+    let mut out = format!("OLX-RadaRS-QT {} — {}\n", env!("CARGO_PKG_VERSION"), tr("диагностический отчёт"));
     out += &format!("{}: {}\n\n", tr("Создан"), chrono::Utc::now().to_rfc3339());
     for e in events {
         out += &format!("[{}] {} ({})\n", e.category.to_uppercase(), e.title, e.kind);
