@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="OLX-RadaRS-QT: a radar for marketplace listings" width="100%">
+</p>
+
 # OLX-RadaRS-QT
 
-**Never miss a good listing again.**
+**A radar for marketplace listings.**
 
 Set up a search once — OLX, Kaspi Shop or Kaspi Classifieds — and the program watches it for you. New listings land in Telegram within minutes; the desktop window shows everything else: tables, statistics, market prices and an optional AI opinion on each ad.
 
