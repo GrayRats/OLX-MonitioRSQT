@@ -602,6 +602,48 @@ impl Backend {
             Err(e) => serde_json::json!({"phrases": [], "requests": [], "count": 0, "max": crate::filters::MAX_COMBOS, "error": e.to_string()}).to_string(),
         }
     }
+    // ---- analysis of up to 20 listings ----
+    /// `refs_result("batch_started")` with `{"id": …}`.
+    #[qslot]
+    fn batch_start(&self, keys_json: String, force: bool) {
+        let c = self.core.clone();
+        self.spawn_refs("batch_started", async move {
+            let id = c.store.batch_start(&serde_json::from_str::<Vec<String>>(&keys_json)?, "", force)?;
+            c.ai.wake();
+            Ok(serde_json::json!({"id": id}).to_string())
+        });
+    }
+    /// Progress and results: `refs_result("batch")`, see [`crate::ai::batch`].
+    #[qslot]
+    fn batch_status(&self, id: String) {
+        let store = self.core.store.clone();
+        self.spawn_refs("batch", async move {
+            let id = id.parse()?;
+            Ok(tokio::task::spawn_blocking(move || store.batch_status(id)).await??.to_string())
+        });
+    }
+    /// `what` = cancel, retry or delete.
+    #[qslot]
+    fn batch_action(&mut self, id: String, what: String) {
+        let store = &self.core.store;
+        let r = id.parse::<i64>().map_err(anyhow::Error::from).and_then(|id| match what.as_str() {
+            "cancel" => store.batch_cancel(id).map(|_| ()),
+            "retry" => store.batch_retry_failed(id).map(|_| ()),
+            "delete" => store.batch_delete(id).map(|_| ()),
+            w => {
+                tracing::warn!("batch: unknown action {w}");
+                Ok(())
+            }
+        });
+        self.core.ai.wake();
+        self.sync_op("batch", r);
+    }
+    /// The latest batches, JSON list.
+    #[qslot]
+    fn batches(&self) -> String {
+        serde_json::to_string(&self.core.store.batches(30).unwrap_or_default()).unwrap_or_default()
+    }
+
     /// Prices of the chosen listings (`{"keys": […]}`) or of whole searches (`{"searches": […]}`, empty = all):
     /// `refs_result("market")` with [`crate::sml::market::Overview`].
     #[qslot]

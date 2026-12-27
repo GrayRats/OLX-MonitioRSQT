@@ -414,9 +414,19 @@ fn median(sorted: &[f64]) -> f64 {
 
 /// Similar listings among `others`, best first, and the usual price of such things.
 pub fn report(row: &Row, others: &[Row]) -> Report {
+    report_among(row, &others.iter().map(|o| (o, features(o))).collect::<Vec<_>>())
+}
+
+/// [`report`] for several listings: `others` are read only once.
+pub fn reports(rows: &[Row], others: &[Row]) -> Vec<Report> {
+    let others: Vec<_> = others.iter().map(|o| (o, features(o))).collect();
+    rows.iter().map(|r| report_among(r, &others)).collect()
+}
+
+fn report_among(row: &Row, others: &[(&Row, Features)]) -> Report {
     let f = features(row);
     let mut found: Vec<(&Row, Match)> =
-        others.iter().filter(|o| o.key() != row.key()).map(|o| (o, compare_features(row, &f, o, &features(o)))).filter(|(_, m)| m.kind != Kind::Different).collect();
+        others.iter().filter(|(o, _)| o.key() != row.key()).map(|(o, fo)| (*o, compare_features(row, &f, o, fo))).filter(|(_, m)| m.kind != Kind::Different).collect();
     found.sort_by(|x, y| (y.1.kind == Kind::SameItem).cmp(&(x.1.kind == Kind::SameItem)).then(y.1.score.cmp(&x.1.score)).then(x.0.key().cmp(&y.0.key())));
     // the same currency and condition, good matches only; the ad published twice counts once
     let mut prices: Vec<f64> = found
@@ -440,6 +450,12 @@ pub fn report(row: &Row, others: &[Row]) -> Report {
 /// Similar listings among the newest ones in the database.
 pub fn similar(store: &Store, row: &Row) -> Result<Report> {
     Ok(report(row, &store.newest_listings(CANDIDATES)?))
+}
+
+/// Is a characteristic about the item itself? Delivery, bonuses, discounts and the seller are nobody's concern but the user's.
+pub(crate) fn about_the_item(name: &str) -> bool {
+    let n = crate::text::fold(name);
+    !NOT_THE_ITEM.iter().any(|w| n.contains(w))
 }
 
 /// Prepared data for the AI: what the program itself read and compared. Nothing about the seller, region or dates.

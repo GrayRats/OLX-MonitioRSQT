@@ -1094,5 +1094,10 @@
  "{0}: список характеристик не получен (формат ответа мог измениться)": "{0}: the attribute list was not received (the response format may have changed)",
  "цена на {0} % ниже обычной: проверьте состояние, комплектность и продавца": "price is {0}% below usual: check the condition, what is included and the seller",
  "цена на {0} % выше обычной": "price is {0}% above usual",
- "цена на {0} % ниже медианы, объявлений для сравнения: {1}": "price is {0}% below the median, listings compared: {1}"
+ "цена на {0} % ниже медианы, объявлений для сравнения: {1}": "price is {0}% below the median, listings compared: {1}",
+ "Пакет анализа не найден": "Analysis batch not found",
+ "Для анализа пакетом выберите от 1 до {0} объявлений, выбрано: {1}": "For a batch analysis select 1 to {0} listings; selected: {1}",
+ "Анализ объявлений: {0}": "Listing analysis: {0}",
+ "Анализ отменён": "Analysis cancelled",
+ "Анализ не выполнен: задание убрано из очереди": "Not analysed: the job was removed from the queue"
 }

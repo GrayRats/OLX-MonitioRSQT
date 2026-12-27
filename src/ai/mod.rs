@@ -1,6 +1,7 @@
 //! AI analysis of listings found by the monitor (never searches by itself).
 //! Optional: with AI disabled nothing here runs and monitoring is unaffected.
 pub mod analyzer;
+pub mod batch;
 pub mod compare;
 pub mod history;
 pub mod mcp;
@@ -250,6 +251,7 @@ pub fn search_context(store: &Store, search_id: i64) -> Option<Value> {
                 "to": a.to,
             })
         })
+        .filter(|v| v["name"].as_str().is_some_and(crate::sml::about_the_item))
         .collect();
     put("attributes", json!(attrs));
     (!c.is_empty()).then_some(Value::Object(c))
@@ -276,7 +278,7 @@ pub fn listing_payload(r: &Row, history: &[(String, Option<f64>)]) -> Value {
     }
     // the ad's own parameters: rooms, area, floor, brand, memory… (only when the source gave any)
     if !r.attrs.is_empty() {
-        p["attributes"] = json!(r.attrs.iter().map(|(n, v)| json!({"name": n, "value": v})).collect::<Vec<_>>());
+        p["attributes"] = json!(r.attrs.iter().filter(|(n, _)| crate::sml::about_the_item(n)).map(|(n, v)| json!({"name": n, "value": v})).collect::<Vec<_>>());
     }
     p
 }
@@ -455,6 +457,22 @@ mod tests {
         // an ad without parameters and a search without criteria add nothing
         assert!(listing_payload(&Row::default(), &[]).get("attributes").is_none());
         assert!(with_search_context(json!({"a": 1}), None).get("search_context").is_none());
+    }
+
+    #[test]
+    fn delivery_bonuses_and_the_seller_never_leave_the_program_even_as_characteristics() {
+        let a = |n: &str| (n.to_string(), "СЕКРЕТ".to_string());
+        let r = Row {
+            title: "Ноутбук".into(),
+            seller: Some("СЕКРЕТ".into()),
+            seller_since: Some("СЕКРЕТ".into()),
+            views: Some(777_777),
+            refreshed: Some("СЕКРЕТ".into()),
+            attrs: vec![a("Доставка"), a("Цена с бонусами"), a("Тип продавца"), a("Доставка по городу"), ("Память".into(), "16 ГБ".into())],
+            ..Default::default()
+        };
+        let sent = listing_payload(&r, &[]).to_string();
+        assert!(sent.contains("16 ГБ") && !sent.contains("СЕКРЕТ") && !sent.contains("777777"), "{sent}");
     }
 
     #[test]

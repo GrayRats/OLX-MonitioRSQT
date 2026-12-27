@@ -1094,5 +1094,10 @@
  "{0}: список характеристик не получен (формат ответа мог измениться)": "{0}: nie udało się pobrać listy cech (format odpowiedzi mógł się zmienić)",
  "цена на {0} % ниже обычной: проверьте состояние, комплектность и продавца": "cena o {0}% niższa niż zwykle: sprawdź stan, zestaw i sprzedawcę",
  "цена на {0} % выше обычной": "cena o {0}% wyższa niż zwykle",
- "цена на {0} % ниже медианы, объявлений для сравнения: {1}": "cena o {0}% niższa od mediany, ogłoszeń do porównania: {1}"
+ "цена на {0} % ниже медианы, объявлений для сравнения: {1}": "cena o {0}% niższa od mediany, ogłoszeń do porównania: {1}",
+ "Пакет анализа не найден": "Nie znaleziono pakietu analizy",
+ "Для анализа пакетом выберите от 1 до {0} объявлений, выбрано: {1}": "Do analizy pakietowej wybierz od 1 do {0} ogłoszeń, wybrano: {1}",
+ "Анализ объявлений: {0}": "Analiza ogłoszeń: {0}",
+ "Анализ отменён": "Analiza anulowana",
+ "Анализ не выполнен: задание убрано из очереди": "Nie wykonano analizy: zadanie usunięto z kolejki"
 }
