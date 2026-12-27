@@ -38,8 +38,6 @@ Pierwsze uruchomienie: karta Telegram → dodaj bota (token od @BotFather) → n
 | `QT_SCALE_FACTOR` | skala interfejsu (ma pierwszeństwo przed ustawieniem w aplikacji) |
 | `RUST_LOG` | poziom logów, domyślnie `olx_radars_qt=info` |
 
-Dawne nazwy `OLX_RADAR_*` nadal działają, gdy nowe nie są ustawione.
-
 **Licencja nie została wybrana**: nie ma pliku LICENSE, a w `Cargo.toml` jest `publish = false`. Przed publikacją wybierz licencję.
 
 ## Funkcje

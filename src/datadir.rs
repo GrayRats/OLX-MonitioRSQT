@@ -6,10 +6,9 @@ use rusqlite::{Connection, OpenFlags};
 use std::fs;
 use std::path::Path;
 
-/// The value of an environment setting: `OLX_RADARS_QT_<name>`, or the same name of the previous program
-/// (`OLX_RADAR_<name>`) when only that is set. Both names keep working.
+/// The value of an environment setting `OLX_RADARS_QT_<name>`.
 pub fn env_os(name: &str) -> Option<std::ffi::OsString> {
-    std::env::var_os(format!("OLX_RADARS_QT_{name}")).or_else(|| std::env::var_os(format!("OLX_RADAR_{name}")))
+    std::env::var_os(format!("OLX_RADARS_QT_{name}"))
 }
 
 /// [`env_os`] as text; values that are not valid text are ignored.
@@ -105,25 +104,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_previous_names_of_settings_still_work() {
-        // unique names: other tests of the process do not touch them
-        let (new, old) = ("OLX_RADARS_QT_TEST_FALLBACK_A", "OLX_RADAR_TEST_FALLBACK_A");
-        // SAFETY: these names are used by this test only
+    fn only_the_new_names_of_settings_are_read() {
+        // unique name: other tests of the process do not touch it
+        // SAFETY: this name is used by this test only
+        unsafe { std::env::set_var("OLX_RADAR_TEST_OLD_NAME_B", "old") };
+        assert_eq!(env("TEST_OLD_NAME_B"), None, "the previous name is not read");
         unsafe {
-            std::env::remove_var(new);
-            std::env::set_var(old, "old");
+            std::env::set_var("OLX_RADARS_QT_TEST_OLD_NAME_B", "new");
+            std::env::remove_var("OLX_RADAR_TEST_OLD_NAME_B");
         }
-        assert_eq!(env("TEST_FALLBACK_A").as_deref(), Some("old"));
-        unsafe { std::env::set_var(new, "new") };
-        assert_eq!(env("TEST_FALLBACK_A").as_deref(), Some("new"), "the new name wins");
-        unsafe {
-            std::env::remove_var(new);
-            std::env::remove_var(old);
-        }
-        assert_eq!(env("TEST_FALLBACK_A"), None);
+        assert_eq!(env("TEST_OLD_NAME_B").as_deref(), Some("new"));
+        unsafe { std::env::remove_var("OLX_RADARS_QT_TEST_OLD_NAME_B") };
     }
 
-    fn legacy_with_data(dir: &Path) {
+    fn legacy_with_data(dir: &std::path::Path) {
         let db = Connection::open(dir.join(OLD_DB_FILE)).unwrap();
         db.pragma_update(None, "journal_mode", "WAL").unwrap();
         db.execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (41), (42);").unwrap();
