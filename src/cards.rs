@@ -164,8 +164,9 @@ impl Core {
             None => Offers::default(),
         };
         let Some(row) = self.store.listing_row(domain, id)? else { bail!("{}", crate::i18n::tr("Объявление не найдено")) };
-        let page = self.olx.shop_offers(domain, id, self.shop_city(row.search_id), (all.items.len() / 5) as u32).await?;
+        let page = self.olx.shop_offers(domain, id, self.shop_city(row.search_id), all.pages).await?;
         all.total = page.total.or(all.total);
+        all.pages += 1;
         for o in page.items {
             if !all.items.iter().any(|x| x.merchant == o.merchant) {
                 all.items.push(o);
@@ -260,7 +261,7 @@ impl Core {
 mod tests {
     use super::*;
     use crate::{olx::{Listing, OlxClient}, telegram::Telegram};
-    use wiremock::{matchers::{method, path}, Mock, MockServer, ResponseTemplate};
+    use wiremock::{matchers::{body_partial_json, method, path}, Mock, MockServer, ResponseTemplate};
 
     const SHOP: &str = "kaspi.kz";
 
@@ -309,7 +310,8 @@ mod tests {
         let ok = |b: &str| ResponseTemplate::new(200).set_body_string(b);
         Mock::given(method("GET")).and(path("/shop/p/x-7/")).respond_with(ok(include_str!("../fixtures/kaspi-product.html"))).expect(1).mount(&srv).await;
         Mock::given(method("GET")).and(path("/yml/review-view/api/v1/reviews/product/7")).respond_with(ok(include_str!("../fixtures/kaspi-reviews.json"))).expect(2).mount(&srv).await;
-        Mock::given(method("POST")).and(path("/yml/offer-view/offers/7")).respond_with(ok(include_str!("../fixtures/kaspi-offers.json"))).expect(1).mount(&srv).await;
+        Mock::given(method("POST")).and(path("/yml/offer-view/offers/7")).and(body_partial_json(json!({"page": 0}))).respond_with(ok(include_str!("../fixtures/kaspi-offers.json"))).expect(1).mount(&srv).await;
+        Mock::given(method("POST")).and(path("/yml/offer-view/offers/7")).and(body_partial_json(json!({"page": 1}))).respond_with(ok(r#"{"total":9,"offers":[{"merchantName":"Лавка А","price":1000},{"merchantName":"Лавка Г","price":1300}]}"#)).expect(1).mount(&srv).await;
         let core = Core::new(Store::memory().unwrap(), OlxClient::new(None, Some(srv.uri())).unwrap(), Telegram::new(None).unwrap());
         add(&core, SHOP, "чайник", &[7], None);
         let key = "kaspi.kz:7";
@@ -319,6 +321,9 @@ mod tests {
             core.reviews(key, false).await.unwrap();
         }
         core.reviews(key, true).await.unwrap(); // asked to refresh
+        // the first page had only 3 usable sellers of 5: the next request still asks for the second page
+        let more = core.offers(key, true, false).await.unwrap()["offers"].clone();
+        assert_eq!((more["items"].as_array().unwrap().len(), more["pages"].as_i64()), (4, Some(2)));
         let row = core.store.listing_row(SHOP, 7).unwrap().unwrap();
         assert!(row.description.contains("Чайник") && row.attrs.iter().any(|a| a.0 == "Цвет"), "usable for matching and the AI");
         assert!(row.seller.is_none(), "the seller stays in the card");

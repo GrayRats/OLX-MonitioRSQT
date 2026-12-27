@@ -47,6 +47,9 @@ pub struct Reviews {
 pub struct Offers {
     pub total: Option<u64>,
     pub items: Vec<Offer>,
+    /// Pages read so far. Not derived from `items`: sellers without a name or a price and repeats are left out of those.
+    #[serde(default)]
+    pub pages: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -150,7 +153,7 @@ fn offer(o: &Value) -> Option<Offer> {
 pub fn parse_offers(body: &str) -> Result<Offers> {
     let v: Value = serde_json::from_str(body).map_err(unexpected)?;
     let list = v["offers"].as_array().ok_or_else(|| unexpected("offers"))?;
-    Ok(Offers { total: v["total"].as_u64().or_else(|| v["offersCount"].as_u64()), items: list.iter().take(MAX_ITEMS).filter_map(offer).collect() })
+    Ok(Offers { total: v["total"].as_u64().or_else(|| v["offersCount"].as_u64()), items: list.iter().take(MAX_ITEMS).filter_map(offer).collect(), pages: 0 })
 }
 
 /// The body of a successful answer; refusals and failures become explained errors.

@@ -356,15 +356,18 @@ impl Core {
 
     /// Similar listings from the database (see [`crate::sml`]) for the listing card. The ad's own page is read first if it has not been.
     pub async fn similar(&self, key: &str) -> Result<serde_json::Value> {
-        let details = self.enrich(key).await.unwrap_or_else(|e| {
-            tracing::warn!("details of {key}: {e}");
-            false
-        });
+        let (details, details_error) = match self.enrich(key).await {
+            Ok(read) => (read, None),
+            Err(e) => {
+                tracing::warn!("details of {key}: {e}");
+                (false, Some(e.to_string()))
+            }
+        };
         let (domain, id) = crate::bulk::parse_key(key)?;
         let Some(row) = self.store.listing_row(domain, id)? else { bail!("{}", crate::i18n::tr("Объявление не найдено")) };
         let store = self.store.clone();
         let report = tokio::task::spawn_blocking(move || crate::sml::similar(&store, &row)).await??;
-        Ok(json!({"key": key, "items": report.items, "market": report.market, "details": details}))
+        Ok(json!({"key": key, "items": report.items, "market": report.market, "details": details, "details_error": details_error}))
     }
 
     fn set_checking(&self, id: i64, on: bool) {

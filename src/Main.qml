@@ -724,6 +724,7 @@ ApplicationWindow {
                 root.catAll = ok ? JSON.parse(json) : []
                 if (!ok) { root.statusOk = false; root.status = json }
             } else if (kind === "similar") card.showSimilar(ok, json)
+            else if (kind === "product" || kind === "reviews" || kind === "offers") card.showPart(kind, ok, json)
         }
     }
     Component.onCompleted: {
@@ -2780,17 +2781,65 @@ ApplicationWindow {
         modal: true
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(780, root.width - 40)
-        height: Math.min(700, root.height - 40)
+        width: Math.min(820, root.width - 40)
+        height: Math.min(860, root.height - 40)
         property var d: null
         property var pane: null
         property string listingKey: ""
         property var similar: null        // answer of Backend.similar for listingKey
+        property bool similarBusy: false
+        property string similarError: ""
+        property string detailsError: ""  // the own page of a Kaspi ad was not read
+        // parts of a Kaspi Shop card: null = not asked, else {busy, data, at, error}
+        property var product: null
+        property var offers: null
+        property var reviews: null
+        property bool offersPending: false  // sellers are asked for once the product has answered (one request per 10 s)
+        property string offersAsked: "offers"
+        property bool offersExhausted: false
         property bool oldShown: false
+        property bool descOpen: false
+        property bool specsOpen: false
+        property int reviewsShown: 5
         readonly property var older: d && d.ai_history ? d.ai_history : []
         readonly property var similarItems: similar && similar.items ? similar.items.slice(0, 5) : []
         readonly property var market: similar && similar.market ? similar.market : null
+        readonly property string source: !d ? "" : d.row.domain === "kaspi.kz" ? "shop" : d.row.domain === "obyavleniya.kaspi.kz" ? "ads" : "olx"
+        readonly property var history: d && d.history.length > 1 ? d.history : []
+        readonly property var sellers: offers && offers.data ? offers.data.items : []
+        readonly property real bestPrice: sellers.length ? Math.min.apply(null, sellers.map(o => o.price)) : 0
+        readonly property string descText: product && product.data && product.data.description ? product.data.description : d ? d.description_text : ""
+        readonly property var specRows: {
+            const out = []
+            if (!d) return out
+            const specs = product && product.data ? product.data.specs : []
+            if (specs.length) {
+                let group = ""
+                for (const s of specs) {
+                    if (s.group !== group && s.group !== "") out.push({ head: s.group })
+                    group = s.group
+                    out.push({ name: s.name, value: s.value })
+                }
+            } else {
+                // rating and reviews of a shop product have their own section
+                for (const a of d.row.attrs)
+                    if (source !== "shop" || (a[0] !== "Рейтинг" && a[0] !== "Отзывов")) out.push({ name: tx(a[0]), value: tx(a[1]) })
+            }
+            return out
+        }
         function kindText(k) { return k === "same_item" ? tx("тот же товар") : k === "same_model" ? tx("та же модель") : tx("похожее") }
+        function fill(s, a, b) { return tx(s).replace("{0}", () => a).replace("{1}", () => b) }
+        function attr(name) { const a = d ? d.row.attrs.find(x => x[0] === name) : undefined; return a ? a[1] : "" }
+        function moment(s) { return new Date(String(s).replace(" ", "T").replace(/\.\d+/, "")).getTime() }
+        function renewed() { return !!(d && d.row.refreshed && d.row.created && Math.abs(moment(d.row.refreshed) - moment(d.row.created)) > 3600000) }
+        function delivery(days) { return days === 0 ? tx("доставка сегодня") : days === 1 ? tx("доставка завтра") : fill("доставка, дней: {0}", days) }
+        function sellerFigures(o) {
+            const v = []
+            if (o.rating !== null) v.push("★ " + o.rating.toFixed(1))
+            if (o.reviews !== null) v.push(fill("отзывов о продавце: {0}", o.reviews))
+            if (o.delivery_days !== null) v.push(delivery(o.delivery_days))
+            return v.join("  ·  ")
+        }
         title: d ? d.row.title : ""
         readonly property var meta: { try { return d && d.row.ai && d.row.ai.meta ? JSON.parse(d.row.ai.meta) : null } catch (e) { return null } }
 
@@ -2801,22 +2850,153 @@ ApplicationWindow {
             d = JSON.parse(j)
             listingKey = key
             similar = null
+            similarError = ""
+            product = null
+            offers = null
+            reviews = null
+            offersPending = false
+            offersExhausted = false
             oldShown = false
+            descOpen = false
+            specsOpen = false
+            reviewsShown = 5
             cardScroll.ScrollBar.vertical.position = 0
             open()
-            Backend.similar(key)
+            Backend.mark_viewed(JSON.stringify([key]))
+            askSimilar()
+            if (source === "shop") {
+                offers = { busy: true, data: null, at: "", error: "" }
+                offersPending = true
+                load("product", "product", false)
+            }
         }
-        function showSimilar(ok, json) {
+        function askSimilar() {
+            similarBusy = true
+            similarError = ""
+            detailsError = ""
+            Backend.similar(listingKey)
+        }
+        // `name` is the property (product, offers, reviews), `what` the request; what is already shown stays
+        function load(name, what, refresh) {
+            const old = card[name]
+            card[name] = { busy: true, data: old ? old.data : null, at: old ? old.at : "", error: "" }
+            if (name === "offers") {
+                offersAsked = what
+                if (what === "offers") offersExhausted = false
+            }
+            Backend.shop_part(listingKey, what, refresh)
+        }
+        function showPart(kind, ok, json) {
             if (!ok || !visible) return
             const o = JSON.parse(json)
             if (o.key !== listingKey) return
+            const old = card[kind] || { data: null, at: "" }
+            const failed = o.error !== undefined
+            if (kind === "offers" && !failed && offersAsked === "more_offers" && old.data && o.offers.items.length <= old.data.items.length) offersExhausted = true
+            card[kind] = failed ? { busy: false, data: old.data, at: old.at, error: o.error } : { busy: false, data: o[kind], at: o.fetched_at, error: "" }
+            if (kind !== "product") return
+            // the description and characteristics are now stored with the listing
+            if (!failed) reread()
+            if (offersPending) {
+                offersPending = false
+                load("offers", "offers", false)
+            }
+        }
+        function reread() {
+            const j = pane.listingModel.details(listingKey)
+            if (j !== "") d = JSON.parse(j)
+        }
+        function showSimilar(ok, json) {
+            if (!visible) return
+            // a failure is a bare message: it can only belong to the request that is waiting
+            if (!ok) {
+                if (similarBusy) { similarBusy = false; similarError = json }
+                return
+            }
+            const o = JSON.parse(json)
+            if (o.key !== listingKey) return
+            similarBusy = false
             // the ad's own page has just been read: show what it added
-            if (o.details) { const j = pane.listingModel.details(listingKey); if (j !== "") d = JSON.parse(j) }
+            if (o.details) reread()
             similar = o
+            detailsError = o.details_error || ""
+        }
+
+        // selectable text; titles, descriptions and names come from outside, so plain text only
+        component CardText: TextEdit {
+            readOnly: true
+            selectByMouse: true
+            textFormat: TextEdit.PlainText
+            wrapMode: TextEdit.Wrap
+            color: root.th.text
+            selectionColor: root.th.highlight
+            selectedTextColor: root.th.hlText
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+        }
+        component CardHead: Label {
+            Layout.fillWidth: true
+            Layout.topMargin: 6
+            wrapMode: Text.Wrap
+            font.bold: true
+            font.pixelSize: 15
+        }
+        component MoreButton: IconButton {
+            property bool expanded: false
+            glyph: expanded ? "chevron-up" : "chevron-down"
+            text: expanded ? tx("Свернуть") : tx("Показать полностью")
+        }
+        // a block that is read on request: heading, content, then its own waiting / error / no data state
+        component CardPart: ColumnLayout {
+            id: cp
+            property string heading: ""
+            property var part: null
+            property bool empty: false
+            default property alias content: body.data
+            signal refresh()
+            signal retry()
+            Layout.fillWidth: true
+            spacing: 6
+            RowLayout {
+                Layout.fillWidth: true
+                CardHead { text: cp.heading }
+                IconButton {
+                    visible: cp.part !== null && cp.part.data !== null
+                    enabled: cp.part !== null && !cp.part.busy
+                    glyph: "refresh"
+                    Accessible.name: tx("Обновить")
+                    tip: cp.part && cp.part.at !== "" ? tx("Обновить") + " · " + card.fill("получено {0}", root.localDate(cp.part.at)) : tx("Обновить")
+                    onClicked: cp.refresh()
+                }
+            }
+            ColumnLayout {
+                id: body
+                Layout.fillWidth: true
+                spacing: 6
+            }
+            RowLayout {
+                visible: cp.part !== null && cp.part.busy
+                Layout.fillWidth: true
+                spacing: 8
+                BusyIndicator { running: parent.visible; implicitWidth: 28; implicitHeight: 28 }
+                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.7; text: tx("Загружается, до 10–20 секунд") }
+            }
+            CardText { visible: cp.part !== null && !cp.part.busy && cp.part.error !== ""; color: root.th.bad; text: cp.part ? cp.part.error : "" }
+            IconButton { visible: cp.part !== null && !cp.part.busy && cp.part.error !== ""; glyph: "refresh"; text: tx("Повторить"); onClicked: cp.retry() }
+            Label { visible: cp.part !== null && !cp.part.busy && cp.part.error === "" && cp.part.data !== null && cp.empty; opacity: 0.6; text: tx("Нет данных") }
+        }
+
+        // the title is the seller's text: an own header, because the standard one reads rich text
+        header: CardText {
+            padding: 14
+            bottomPadding: 6
+            font.bold: true
+            font.pixelSize: 17
+            text: card.title.substring(0, 300)
         }
         footer: DialogButtonBox {
             IconButton { glyph: "sparkle"; text: card.d && card.d.row.ai ? tx("Обновить AI-анализ") : tx("Анализировать (AI)"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: Backend.analyze_keys(JSON.stringify([card.d.row.domain + ":" + card.d.row.listing_id])) }
-            IconButton { glyph: "external"; text: tx("Открыть на OLX"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: Qt.openUrlExternally(card.d.row.url) }
+            IconButton { glyph: "external"; text: card.source === "olx" ? tx("Открыть на OLX") : tx("Открыть на Kaspi"); DialogButtonBox.buttonRole: DialogButtonBox.ActionRole; onClicked: { Backend.mark_viewed(JSON.stringify([card.listingKey])); Qt.openUrlExternally(card.d.row.url) } }
             IconButton { glyph: "x"; text: tx("Закрыть"); DialogButtonBox.buttonRole: DialogButtonBox.RejectRole; onClicked: card.close() }
         }
 
@@ -2826,9 +3006,84 @@ ApplicationWindow {
             contentWidth: availableWidth
             clip: true
             ColumnLayout {
-                width: cardScroll.availableWidth
+                width: cardScroll.availableWidth - 8
                 spacing: 8
                 visible: card.d !== null
+
+                CardText {
+                    font.pixelSize: 22
+                    font.bold: true
+                    text: card.d ? root.priceText(card.d.row.price, card.d.row.currency) : ""
+                }
+                CardText {
+                    visible: text !== ""
+                    opacity: 0.7
+                    text: !card.d || !card.d.row.created ? "" : tx("Создано") + ": " + root.localDate(card.d.row.created)
+                        + (card.renewed() ? "  ·  " + tx("обновлено") + ": " + root.localDate(card.d.row.refreshed) : "")
+                }
+                GridLayout {
+                    Layout.fillWidth: true
+                    columns: 2
+                    columnSpacing: 14
+                    rowSpacing: 3
+                    Label { text: tx("Состояние"); opacity: 0.7; visible: stateValue.visible }
+                    CardText { id: stateValue; visible: card.source === "olx" || (!!card.d && !!card.d.row.state); text: card.d ? root.stateRu(card.d.row.state) : "" }
+                    Label { text: tx("Статус"); opacity: 0.7 }
+                    CardText { text: card.d ? tx(({ new: "Новое", watch: "Наблюдаю", contacted: "Связался", rejected: "Отклонено", done: "Завершено" })[card.d.row.status] || "Новое") : "" }
+                    Label { text: tx("Обмен"); opacity: 0.7; visible: exchangeValue.visible }
+                    CardText { id: exchangeValue; visible: card.source === "olx" || (!!card.d && card.d.row.exchange !== null); text: card.d ? (card.d.row.exchange === true ? tx("Да") : card.d.row.exchange === false ? tx("Нет") : tx("Неизвестно")) : "" }
+                    Label { text: tx("Продавец"); opacity: 0.7; visible: card.source === "olx" }
+                    CardText { visible: card.source === "olx"; text: card.d ? ((card.d.row.seller || "—") + (card.d.row.business === true ? tx(" (компания)") : "")) : "" }
+                    Label { text: tx("Город"); opacity: 0.7; visible: cityValue.visible }
+                    CardText { id: cityValue; visible: card.source === "olx" || text !== ""; text: card.d ? [card.d.row.city, card.d.address].filter(x => !!x).join(", ") || (card.source === "olx" ? "—" : "") : "" }
+                    Label { text: tx("Источник"); opacity: 0.7 }
+                    CardText { text: card.d ? card.d.row.domain : "" }
+                    Label { text: tx("Ссылка"); opacity: 0.7; Layout.alignment: Qt.AlignTop }
+                    CardText { wrapMode: TextEdit.WrapAnywhere; text: card.d ? card.d.row.url : "" }
+                }
+
+                // seller of a Kaspi classified ad: what its own page told
+                ColumnLayout {
+                    visible: card.source === "ads"
+                    Layout.fillWidth: true
+                    spacing: 4
+                    readonly property bool known: !!(card.d && (card.d.row.seller || card.d.row.seller_since || card.d.row.business !== null || card.d.row.views !== null))
+                    id: adSeller
+                    CardHead { text: tx("Продавец") }
+                    CardText { visible: text !== ""; text: card.d && card.d.row.seller ? card.d.row.seller : "" }
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: 2
+                        columnSpacing: 14
+                        rowSpacing: 3
+                        Label { text: tx("На площадке с"); opacity: 0.7; visible: sinceValue.visible }
+                        CardText { id: sinceValue; visible: !!(card.d && card.d.row.seller_since); text: visible ? card.d.row.seller_since : "" }
+                        Label { text: tx("Тип продавца"); opacity: 0.7; visible: typeValue.visible }
+                        CardText { id: typeValue; visible: !!(card.d && card.d.row.business !== null); text: !visible ? "" : card.d.row.business ? tx("бизнес") : tx("частное лицо") }
+                        Label { text: tx("Просмотров на площадке"); opacity: 0.7; visible: viewsValue.visible }
+                        RowLayout {
+                            id: viewsValue
+                            visible: !!(card.d && card.d.row.views !== null)
+                            spacing: 6
+                            CardText { Layout.fillWidth: false; text: card.d && card.d.row.views !== null ? String(card.d.row.views) : "" }
+                            SvgIcon { name: "info"; size: 14; color: root.th.muted }
+                            HoverHandler { id: viewsHover }
+                            ToolTip.visible: viewsHover.hovered
+                            ToolTip.text: tx("Просмотры — это не продажи и не спрос")
+                            Item { Layout.fillWidth: true }
+                        }
+                    }
+                    RowLayout {
+                        visible: card.similarBusy && !adSeller.known
+                        spacing: 8
+                        BusyIndicator { running: parent.visible; implicitWidth: 28; implicitHeight: 28 }
+                        Label { opacity: 0.7; text: tx("Загружается, до 10–20 секунд") }
+                    }
+                    CardText { visible: card.detailsError !== ""; color: root.th.bad; text: card.detailsError }
+                    Label { visible: !card.similarBusy && !adSeller.known && card.detailsError === ""; opacity: 0.6; text: tx("Нет данных") }
+                    IconButton { visible: !card.similarBusy && !adSeller.known; glyph: "refresh"; text: tx("Повторить"); onClicked: card.askSimilar() }
+                    Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.6; text: tx("Отзывов площадка не показывает") }
+                }
 
                 ColumnLayout {
                     id: imageStrip
@@ -2900,39 +3155,176 @@ ApplicationWindow {
                         }
                     }
                 }
-                Label {
-                    font.pixelSize: 22
-                    font.bold: true
-                    text: card.d && card.d.row.price !== null ? card.d.row.price.toLocaleString(Qt.locale("ru_RU"), "f", card.d.row.price % 1 === 0 ? 0 : 2) + " " + (card.d.row.currency || "") : tx("цена не указана")
+                // sellers of a Kaspi Shop product: the first one is the best price
+                CardPart {
+                    visible: card.source === "shop"
+                    heading: tx("Продавец (лучшая цена)")
+                    part: card.offers
+                    empty: card.sellers.length === 0
+                    onRefresh: card.load("offers", "offers", true)
+                    onRetry: card.load("offers", card.offersAsked, card.offersAsked === "offers")
+                    Repeater {
+                        model: card.sellers
+                        delegate: ColumnLayout {
+                            id: sellerRow
+                            required property var modelData
+                            required property int index
+                            readonly property real over: modelData.price - card.bestPrice
+                            Layout.fillWidth: true
+                            spacing: 1
+                            CardHead { visible: sellerRow.index === 1; text: tx("Другие продавцы") }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                CardText { font.bold: sellerRow.index === 0; text: sellerRow.modelData.merchant }
+                                CardText { Layout.fillWidth: false; font.bold: true; text: root.priceText(sellerRow.modelData.price, "KZT") }
+                                Label { visible: sellerRow.index > 0; Layout.preferredWidth: 100; horizontalAlignment: Text.AlignRight; opacity: 0.7; text: sellerRow.over > 0 ? "+" + sellerRow.over.toLocaleString(Qt.locale("ru_RU"), "f", 0) : "=" }
+                            }
+                            CardText { visible: text !== ""; opacity: 0.7; font.pixelSize: 12; text: card.sellerFigures(sellerRow.modelData) }
+                        }
+                    }
+                    RowLayout {
+                        visible: card.sellers.length > 0
+                        Layout.fillWidth: true
+                        spacing: 10
+                        readonly property var total: card.offers && card.offers.data ? card.offers.data.total : null
+                        id: sellerCount
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.7; text: sellerCount.total === null ? card.fill("Показано продавцов: {0}", card.sellers.length) : card.fill("Показано продавцов: {0} из {1}", card.sellers.length, sellerCount.total) }
+                        IconButton {
+                            visible: card.offers !== null && card.offers.data !== null && (sellerCount.total === null ? !card.offersExhausted && card.sellers.length % 5 === 0 : card.offers.data.pages * 5 < sellerCount.total)
+                            enabled: card.offers !== null && !card.offers.busy
+                            glyph: "plus"
+                            text: tx("Ещё продавцы")
+                            onClicked: card.load("offers", "more_offers", false)
+                        }
+                    }
                 }
-                GridLayout {
+
+                CardPart {
+                    heading: tx("Описание и характеристики")
+                    part: card.source === "shop" ? card.product : null
+                    empty: card.descText === "" && card.specRows.length === 0
+                    onRefresh: card.load("product", "product", true)
+                    onRetry: card.load("product", "product", true)
+                    Label { visible: card.descText !== ""; font.bold: true; text: tx("Описание") }
+                    Item {
+                        visible: card.descText !== ""
+                        Layout.fillWidth: true
+                        implicitHeight: descLabel.lineCount > 12 && !card.descOpen ? Math.floor(descLabel.contentHeight / descLabel.lineCount * 12) : descLabel.contentHeight
+                        clip: true
+                        CardText { id: descLabel; width: parent.width; text: card.descText }
+                    }
+                    MoreButton { visible: card.descText !== "" && descLabel.lineCount > 12; expanded: card.descOpen; onClicked: card.descOpen = !card.descOpen }
+                    Label { visible: card.descText === "" && (card.source === "shop" ? !!(card.product && card.product.data) && card.specRows.length > 0 : !card.similarBusy || card.source !== "ads"); opacity: 0.6; text: tx("Описание отсутствует") }
+                    Label { visible: card.specRows.length > 0; Layout.topMargin: 4; font.bold: true; text: tx("Характеристики") }
+                    Repeater {
+                        model: card.specsOpen || card.specRows.length <= 14 ? card.specRows : card.specRows.slice(0, 12)
+                        delegate: RowLayout {
+                            id: specRow
+                            required property var modelData
+                            readonly property bool isHead: modelData.head !== undefined
+                            Layout.fillWidth: true
+                            spacing: 12
+                            CardText {
+                                Layout.fillWidth: specRow.isHead
+                                Layout.preferredWidth: specRow.isHead ? -1 : Math.min(240, cardScroll.availableWidth * 0.36)
+                                Layout.maximumWidth: specRow.isHead ? Number.POSITIVE_INFINITY : Math.min(240, cardScroll.availableWidth * 0.36)
+                                Layout.alignment: Qt.AlignTop
+                                opacity: specRow.isHead ? 1 : 0.7
+                                font.italic: specRow.isHead
+                                text: specRow.isHead ? specRow.modelData.head : specRow.modelData.name
+                            }
+                            CardText { visible: !specRow.isHead; Layout.alignment: Qt.AlignTop; text: specRow.isHead ? "" : specRow.modelData.value }
+                        }
+                    }
+                    MoreButton { visible: card.specRows.length > 14; expanded: card.specsOpen; onClicked: card.specsOpen = !card.specsOpen }
+                }
+
+                CardPart {
+                    id: reviewPart
+                    visible: card.source === "shop"
+                    heading: tx("Отзывы")
+                    part: card.reviews
+                    readonly property var data: card.reviews ? card.reviews.data : null
+                    readonly property var summary: data ? data.summary : null
+                    empty: data !== null && data.items.length === 0 && (summary === null || summary.total === 0)
+                    onRefresh: { card.reviewsShown = 5; card.load("reviews", "reviews", true) }
+                    onRetry: card.load("reviews", "reviews", true)
+                    CardText {
+                        visible: text !== ""
+                        text: [card.attr("Рейтинг") !== "" ? "★ " + card.attr("Рейтинг") : "", card.attr("Отзывов") !== "" ? card.fill("отзывов: {0}", card.attr("Отзывов")) : ""].filter(x => x !== "").join("  ·  ")
+                    }
+                    IconButton { visible: card.reviews === null; glyph: "chat"; text: tx("Загрузить отзывы"); onClicked: card.load("reviews", "reviews", false) }
+                    ColumnLayout {
+                        visible: reviewPart.summary !== null && reviewPart.summary.total > 0
+                        Layout.fillWidth: true
+                        spacing: 3
+                        CardText {
+                            readonly property var s: reviewPart.summary
+                            text: !s ? "" : (s.average !== null ? tx("Средняя оценка") + ": " + s.average.toFixed(1) + "  ·  " : "")
+                                + tx("положительных (4–5)") + ": " + s.positive + "  ·  " + tx("нейтральных (3)") + ": " + s.neutral
+                                + "  ·  " + tx("отрицательных (1–2)") + ": " + s.negative + "  ·  " + tx("всего") + ": " + s.total
+                        }
+                        Repeater {
+                            model: reviewPart.summary ? [5, 4, 3, 2, 1] : []
+                            delegate: RowLayout {
+                                id: starRow
+                                required property int modelData
+                                readonly property real count: reviewPart.summary ? reviewPart.summary.by_rating[modelData - 1] : 0
+                                spacing: 8
+                                Label { Layout.preferredWidth: 30; text: starRow.modelData + " ★" }
+                                Rectangle {
+                                    Layout.preferredWidth: 220
+                                    Layout.preferredHeight: 8
+                                    radius: 4
+                                    color: root.th.alt
+                                    border.color: root.th.mid
+                                    Rectangle { height: parent.height; radius: 4; color: root.th.highlight; width: reviewPart.summary && reviewPart.summary.total > 0 ? parent.width * starRow.count / reviewPart.summary.total : 0 }
+                                }
+                                Label { opacity: 0.7; text: starRow.count }
+                            }
+                        }
+                    }
+                    Repeater {
+                        model: reviewPart.data ? reviewPart.data.items.slice(0, card.reviewsShown) : []
+                        delegate: Frame {
+                            id: reviewRow
+                            required property var modelData
+                            Layout.fillWidth: true
+                            ColumnLayout {
+                                anchors.fill: parent
+                                spacing: 3
+                                CardText {
+                                    font.bold: true
+                                    text: [reviewRow.modelData.rating !== null ? "★ " + reviewRow.modelData.rating : "", reviewRow.modelData.date || ""].filter(x => x !== "").join("  ·  ")
+                                }
+                                CardText { visible: !!reviewRow.modelData.plus; text: tx("Плюсы") + ": " + (reviewRow.modelData.plus || "") }
+                                CardText { visible: !!reviewRow.modelData.minus; text: tx("Минусы") + ": " + (reviewRow.modelData.minus || "") }
+                                CardText { visible: !!reviewRow.modelData.text; text: reviewRow.modelData.text || "" }
+                            }
+                        }
+                    }
+                    IconButton {
+                        visible: reviewPart.data !== null && reviewPart.data.items.length > card.reviewsShown
+                        glyph: "chevron-down"
+                        text: tx("Показать ещё")
+                        onClicked: card.reviewsShown += 5
+                    }
+                }
+
+                ColumnLayout {
+                    visible: card.history.length > 0
                     Layout.fillWidth: true
-                    columns: 2
-                    columnSpacing: 14
-                    Label { text: tx("Состояние"); opacity: 0.7 }
-                    Label { text: card.d ? root.stateRu(card.d.row.state) : "" }
-                    Label { text: tx("Статус"); opacity: 0.7 }
-                    Label { text: card.d ? tx(({ new: "Новое", watch: "Наблюдаю", contacted: "Связался", rejected: "Отклонено", done: "Завершено" })[card.d.row.status] || "Новое") : "" }
-                    Label { text: tx("Обмен"); opacity: 0.7 }
-                    Label { text: card.d ? (card.d.row.exchange === true ? tx("Да") : card.d.row.exchange === false ? tx("Нет") : tx("Неизвестно")) : "" }
-                    Label { text: tx("Продавец"); opacity: 0.7 }
-                    Label { text: card.d ? ((card.d.row.seller || "—") + (card.d.row.business === true ? tx(" (компания)") : "")) : "" }
-                    Label { text: tx("Город"); opacity: 0.7 }
-                    Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d ? [card.d.row.city, card.d.address].filter(x => !!x).join(", ") || "—" : "" }
-                    Label { text: tx("Источник"); opacity: 0.7 }
-                    Label { text: card.d ? card.d.row.domain : "" }
-                    Label { text: tx("Ссылка"); opacity: 0.7 }
-                    Label { Layout.fillWidth: true; elide: Text.ElideMiddle; text: card.d ? card.d.row.url : "" }
+                    spacing: 2
+                    CardHead { text: tx("История цены") }
+                    Label { opacity: 0.6; font.pixelSize: 12; text: tx("по наблюдениям приложения") }
+                    Repeater {
+                        model: card.history
+                        delegate: CardText { required property var modelData; text: root.localDate(modelData[0]) + "   " + (modelData[1] === null ? "—" : root.priceText(modelData[1], card.d ? card.d.row.currency : "")) }
+                    }
                 }
 
-                Label { text: tx("История цены"); font.bold: true }
-                Label { visible: card.d && card.d.history.length <= 1; opacity: 0.6; text: tx("Цена не менялась") }
-                Repeater {
-                    model: card.d && card.d.history.length > 1 ? card.d.history : []
-                    delegate: Label { required property var modelData; text: modelData[0].substring(0, 16).replace("T", " ") + "   " + (modelData[1] === null ? "—" : modelData[1]) }
-                }
-
-                Label { text: tx("AI-анализ"); font.bold: true }
+                CardHead { text: tx("AI-анализ") }
                 Label { visible: card.d && card.d.row.ai === null; opacity: 0.6; text: tx("Объявление ещё не анализировалось") }
                 Frame {
                     Layout.fillWidth: true
@@ -2946,14 +3338,14 @@ ApplicationWindow {
                             color: card.d && card.d.row.ai ? (card.d.row.ai.score >= 80 ? root.toneColor("good") : card.d.row.ai.score >= 60 ? root.toneColor("info") : root.toneColor("bad")) : palette.text
                             text: card.d && card.d.row.ai ? card.d.row.ai.score + " / 100 — " + root.verdictRu(card.d.row.ai.score) : ""
                         }
-                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.row.ai ? card.d.row.ai.summary : "" }
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText; text: card.d && card.d.row.ai ? card.d.row.ai.summary : "" }
                         Label { visible: card.d && card.d.row.ai && card.d.row.ai.pros.length > 0; font.bold: true; text: tx("Преимущества") }
-                        Label { visible: card.d && card.d.row.ai && card.d.row.ai.pros.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.row.ai ? "• " + card.d.row.ai.pros.join("\n• ") : "" }
+                        Label { visible: card.d && card.d.row.ai && card.d.row.ai.pros.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText; text: card.d && card.d.row.ai ? "• " + card.d.row.ai.pros.join("\n• ") : "" }
                         Label { visible: card.d && card.d.row.ai && card.d.row.ai.risks.length > 0; font.bold: true; text: tx("Риски") }
-                        Label { visible: card.d && card.d.row.ai && card.d.row.ai.risks.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.row.ai ? "• " + card.d.row.ai.risks.join("\n• ") : "" }
+                        Label { visible: card.d && card.d.row.ai && card.d.row.ai.risks.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText; text: card.d && card.d.row.ai ? "• " + card.d.row.ai.risks.join("\n• ") : "" }
                         Label { font.bold: true; text: card.d && card.d.row.ai ? tx("Скрытые затраты: ") + root.costRu(card.d.row.ai.cost_level) : "" }
-                        Label { visible: card.d && card.d.row.ai && card.d.row.ai.hidden_costs.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.row.ai ? "• " + card.d.row.ai.hidden_costs.join("\n• ") : "" }
-                        Label { opacity: 0.6; text: card.d && card.d.row.ai ? tx("Уверенность модели: ") + Math.round(card.d.row.ai.confidence * 100) + "%  ·  " + card.d.row.ai.model : "" }
+                        Label { visible: card.d && card.d.row.ai && card.d.row.ai.hidden_costs.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText; text: card.d && card.d.row.ai ? "• " + card.d.row.ai.hidden_costs.join("\n• ") : "" }
+                        Label { opacity: 0.6; textFormat: Text.PlainText; text: card.d && card.d.row.ai ? tx("Уверенность модели: ") + Math.round(card.d.row.ai.confidence * 100) + "%  ·  " + card.d.row.ai.model : "" }
                         Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.6; font.pixelSize: 12; text: tx("Оценка AI — рекомендация модели по тексту объявления, а не гарантия качества товара или честности продавца.") }
                         RowLayout {
                             visible: card.meta !== null
@@ -2968,9 +3360,9 @@ ApplicationWindow {
                             Label { opacity: 0.7; text: tx("Провайдер") }
                             Label { text: card.meta ? ({ mcp: "MCP", openai: "OpenAI-compatible", ollama: "Ollama" })[card.meta.provider] + (card.meta.local ? " · " + tx("локально") : "") : "" }
                             Label { opacity: 0.7; visible: card.meta && card.meta.profile !== ""; text: tx("Профиль") }
-                            Label { visible: card.meta && card.meta.profile !== ""; text: card.meta ? card.meta.profile : "" }
+                            Label { visible: card.meta && card.meta.profile !== ""; textFormat: Text.PlainText; text: card.meta ? card.meta.profile : "" }
                             Label { opacity: 0.7; text: tx("Модель") }
-                            Label { text: card.meta ? card.meta.model : "" }
+                            Label { textFormat: Text.PlainText; text: card.meta ? card.meta.model : "" }
                             Label { opacity: 0.7; text: tx("Время анализа") }
                             Label { text: card.meta ? card.meta.ms + " " + tx("мс") + " · " + card.d.row.ai.analyzed_at.substring(0, 19).replace("T", " ") + " UTC" : "" }
                             Label { opacity: 0.7; visible: card.meta && card.meta.temperature !== undefined; text: tx("Параметры запроса") }
@@ -2994,17 +3386,19 @@ ApplicationWindow {
                         required property var modelData
                         Layout.fillWidth: true
                         spacing: 2
-                        Label { font.bold: true; text: root.localDate(modelData.analyzed_at) + "  ·  " + modelData.score + " / 100  ·  " + modelData.model }
-                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.8; text: modelData.summary }
+                        Label { font.bold: true; textFormat: Text.PlainText; text: root.localDate(modelData.analyzed_at) + "  ·  " + modelData.score + " / 100  ·  " + modelData.model }
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.8; textFormat: Text.PlainText; text: modelData.summary }
                     }
                 }
 
-                Label { text: tx("Похожие объявления"); font.bold: true; visible: similarBlock.visible }
+                CardHead { text: tx("Похожие объявления"); visible: similarBlock.visible }
                 ColumnLayout {
                     id: similarBlock
-                    visible: card.market !== null || card.similarItems.length > 0
+                    visible: card.market !== null || card.similarItems.length > 0 || card.similarError !== ""
                     Layout.fillWidth: true
                     spacing: 4
+                    CardText { visible: card.similarError !== ""; color: root.th.bad; text: card.similarError }
+                    IconButton { visible: card.similarError !== ""; glyph: "refresh"; text: tx("Повторить"); onClicked: card.askSimilar() }
                     Label {
                         visible: card.market !== null
                         Layout.fillWidth: true
@@ -3022,41 +3416,19 @@ ApplicationWindow {
                             Accessible.name: modelData.title
                             ToolTip.visible: hovered && (modelData.reasons || []).length > 0
                             ToolTip.delay: 400
-                            ToolTip.text: (modelData.reasons || []).join("\n")
+                            // a tooltip reads rich text: no tag can start
+                            ToolTip.text: (modelData.reasons || []).join("\n").replace(/</g, "‹")
                             onClicked: card.openFor(card.pane, modelData.key)
                             contentItem: RowLayout {
                                 spacing: 10
                                 Label { Layout.preferredWidth: 44; font.bold: true; text: simRow.modelData.score + "%" }
                                 Label { Layout.preferredWidth: 100; elide: Text.ElideRight; opacity: 0.7; text: card.kindText(simRow.modelData.kind) }
-                                Label { Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight; color: root.th.info; text: simRow.modelData.title + (simRow.modelData.city ? " · " + simRow.modelData.city : "") }
+                                Label { Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight; color: root.th.info; textFormat: Text.PlainText; text: simRow.modelData.title + (simRow.modelData.city ? " · " + simRow.modelData.city : "") }
                                 Label { text: root.priceText(simRow.modelData.price, simRow.modelData.currency) }
                             }
                         }
                     }
                 }
-
-                Label { text: tx("Параметры"); font.bold: true; visible: card.d && card.d.row.attrs.length > 0 }
-                GridLayout {
-                    visible: card.d && card.d.row.attrs.length > 0
-                    Layout.fillWidth: true
-                    columns: 2
-                    columnSpacing: 12
-                    rowSpacing: 2
-                    Repeater {
-                        model: card.d ? card.d.row.attrs : []
-                        delegate: Item {
-                            required property var modelData
-                            Layout.columnSpan: 2
-                            Layout.fillWidth: true
-                            implicitHeight: pv.implicitHeight
-                            Label { id: pk; width: Math.min(220, parent.width * 0.4); elide: Text.ElideRight; opacity: 0.7; text: tx(modelData[0]) }
-                            Label { id: pv; x: pk.width + 12; width: parent.width - x; wrapMode: Text.Wrap; text: tx(modelData[1]) }
-                        }
-                    }
-                }
-
-                Label { text: tx("Описание"); font.bold: true }
-                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: card.d && card.d.description_text !== "" ? card.d.description_text : tx("Описание отсутствует") }
             }
         }
     }
