@@ -84,6 +84,8 @@ pub struct Progress {
     pub found: Option<i64>,
     /// The site says "at least": it does not count further.
     pub found_is_minimum: bool,
+    /// Several phrases: a listing found by two of them is counted twice.
+    pub found_is_maximum: bool,
     pub scanned: i64,
     pub oldest: Option<String>,
     pub retry_at: Option<String>,
@@ -187,6 +189,7 @@ impl Store {
             target: s.load_target,
             found: if loads.is_empty() { None } else { whole().map(|l| l.total).sum() },
             found_is_minimum: whole().any(|l| capped(&s.domain, l.total)),
+            found_is_maximum: crate::text::split_phrases(&s.query).len() > 1,
             scanned: loads.iter().map(|l| l.scanned).sum(),
             oldest: loads.iter().filter_map(|l| l.oldest.clone()).min(),
             retry_at: loads.iter().filter(|l| l.status == "waiting").filter_map(|l| l.retry_at.clone()).min(),

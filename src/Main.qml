@@ -111,14 +111,16 @@ ApplicationWindow {
         readonly property color fg: !enabled ? Qt.alpha(highlighted ? palette.highlightedText : palette.buttonText, 0.6) : highlighted ? palette.highlightedText : danger ? root.th.bad : palette.buttonText
         implicitHeight: 36
         implicitWidth: Math.max(36, contentItem.implicitWidth + leftPadding + rightPadding)
+        Accessible.role: Accessible.Button
+        Accessible.name: text !== "" ? text : tip
         // own background: Fusion tints "highlighted" buttons so lightly that light themes lose them
         background: Rectangle {
             readonly property color base: ib.highlighted ? root.th.highlight : root.th.button
             radius: 4
             opacity: ib.enabled ? 1 : 0.55
             color: ib.down ? Qt.darker(base, 1.15) : ib.hovered ? Qt.lighter(base, 1.08) : base
-            border.width: 1
-            border.color: ib.highlighted ? Qt.darker(root.th.highlight, 1.25) : root.th.mid
+            border.width: ib.visualFocus ? 2 : 1
+            border.color: ib.visualFocus ? (ib.highlighted ? root.th.text : root.th.highlight) : ib.highlighted ? Qt.darker(root.th.highlight, 1.25) : root.th.mid
         }
         leftPadding: 12
         rightPadding: text === "" ? 12 : 16
@@ -135,7 +137,13 @@ ApplicationWindow {
     // CheckBox with an indicator that stays visible on every theme (Fusion's disappears on black)
     component TCheck: CheckBox {
         id: tc
+        /// name and tooltip of a box without a label
+        property string tip: ""
         spacing: 8
+        Accessible.name: text !== "" ? text : tip
+        ToolTip.visible: hovered && tip !== ""
+        ToolTip.delay: 400
+        ToolTip.text: tip
         indicator: Rectangle {
             implicitWidth: 20
             implicitHeight: 20
@@ -144,7 +152,7 @@ ApplicationWindow {
             radius: 4
             color: tc.checkState !== Qt.Unchecked ? root.th.highlight : root.th.base
             border.width: 2
-            border.color: tc.checkState !== Qt.Unchecked ? root.th.highlight : root.th.muted
+            border.color: tc.visualFocus ? root.th.text : tc.checkState !== Qt.Unchecked ? root.th.highlight : root.th.muted
             opacity: tc.enabled ? 1 : 0.5
             SvgIcon { visible: tc.checkState === Qt.Checked; anchors.centerIn: parent; name: "check"; size: 14; color: root.th.hlText }
             Rectangle { visible: tc.checkState === Qt.PartiallyChecked; anchors.centerIn: parent; width: 10; height: 2; radius: 1; color: root.th.hlText }
@@ -163,10 +171,13 @@ ApplicationWindow {
         property string tip: ""
         implicitHeight: 46
         width: root.iconTabWidth
+        Accessible.role: Accessible.PageTab
+        Accessible.name: text !== "" ? text : tip
         ToolTip.visible: hovered && tip !== ""
         ToolTip.delay: 300
         ToolTip.text: tip
         contentItem: Item {
+            Rectangle { anchors.fill: parent; visible: it.visualFocus; radius: 4; color: "transparent"; border.width: 2; border.color: root.th.highlight }
             SvgIcon { anchors.centerIn: parent; name: it.glyph; size: 22; color: it.checked ? it.palette.buttonText : Qt.alpha(it.palette.buttonText, 0.65) }
         }
     }
@@ -175,12 +186,15 @@ ApplicationWindow {
     component HelpButton: ToolButton {
         id: hb
         property string topic: "start"
+        readonly property var topicInfo: root.helpTopics.find(t => t.id === topic) || null
         visible: root.hintsOn
+        Accessible.role: Accessible.Button
+        Accessible.name: topicInfo && root.lang !== "" ? root.tx(topicInfo.title) : root.tx("Справка: нажмите, чтобы открыть подробное описание")
         implicitWidth: 26
         implicitHeight: 26
         padding: 0
         contentItem: Label { text: "?"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; font.bold: true; color: root.th.highlight }
-        background: Rectangle { radius: 13; color: hb.hovered ? Qt.alpha(root.th.highlight, 0.18) : "transparent"; border.color: root.th.highlight; border.width: 1 }
+        background: Rectangle { radius: 13; color: hb.hovered ? Qt.alpha(root.th.highlight, 0.18) : "transparent"; border.color: hb.visualFocus ? root.th.text : root.th.highlight; border.width: hb.visualFocus ? 2 : 1 }
         ToolTip.visible: hovered
         ToolTip.delay: 300
         ToolTip.text: root.tx("Справка: нажмите, чтобы открыть подробное описание")
@@ -213,16 +227,37 @@ ApplicationWindow {
         property int viewTotal: 0
         property int viewChecked: 0
         property var ctxKeys: []
-        readonly property var search: searchId > 0 ? (root.appState.searches.find(x => x.id === searchId) || null) : null
+        /// the search picked in the filter bar (the combo box forgets it when the list of searches is rebuilt)
+        property int filterSearchId: 0
+        /// the one search on screen, 0 when there are several
+        readonly property int shownId: searchId > 0 ? searchId : favoritesOnly ? 0 : filterSearchId > 0 ? filterSearchId
+            : root.appState.searches.length === 1 ? root.appState.searches[0].id : 0
+        readonly property var shownSearch: shownId > 0 ? (root.appState.searches.find(x => x.id === shownId) || null) : null
+        /// loading state of that search (from the snapshot)
+        readonly property var load: shownSearch ? ((root.appState.loading || {})[String(shownId)] || null) : null
+        /// answer of Backend.figures for the searches on screen
+        property var fig: null
+        /// page number -> scroll position it was left at
+        property var pageScroll: ({})
         spacing: 6
         function tx(s) { return root.tx(s) }
-        onVisibleChanged: if (visible) { refreshKeepingScroll(); recount() }
+        function txf(s) {
+            let r = tx(s)
+            for (let i = 1; i < arguments.length; ++i) r = r.replace("{" + (i - 1) + "}", arguments[i])
+            return r
+        }
+        onVisibleChanged: if (visible) { refreshKeepingScroll(); recount(); refreshFigures() }
 
         ListingsModel { id: lm }
         // not Qt.callLater: a timer dies with its pane, a queued call would outlive a closed tab
         Timer { id: refreshTimer; interval: 0; onTriggered: pane.refreshKeepingScroll() }
 
-        Connections { target: Backend; function onState_changed() { if (pane.visible) refreshTimer.restart() } }
+        // the figures cost more than the table: at most once a second, however often the state changes
+        Timer { id: figTimer; interval: 1000; onTriggered: if (pane.visible) pane.refreshFigures() }
+
+        Connections { target: Backend; function onState_changed() { if (pane.visible) { refreshTimer.restart(); if (!figTimer.running) figTimer.start() } } }
+        Connections { target: lm; function onSort_changed() { pane.firstPageTop() } }
+        Connections { target: lm; function onPage_changed() { if (!pageBox.activeFocus) pageBox.text = String(lm.page) } }
         Connections { target: lm; function onColumns_changed() { pane.cols = JSON.parse(lm.columns_json); Qt.callLater(table.forceLayout) } }
         Connections { target: lm; function onStats_changed() { Qt.callLater(pane.recount) } }
         Connections { target: lm; function onModelReset() { Qt.callLater(pane.recount) } }
@@ -240,6 +275,27 @@ ApplicationWindow {
             table.contentX = x
             table.contentY = Math.max(0, Math.min(y, table.contentHeight - table.height))
         }
+
+        // ---- pages (all local: the model holds everything that matches)
+        function goPage(n) {
+            const target = Math.max(1, Math.min(n, lm.pages))
+            if (target === lm.page) return
+            pageScroll[lm.page] = table.contentY
+            lm.go_to_page(target)
+            pageBox.text = String(target)
+            table.forceLayout()
+            table.contentY = Math.max(0, Math.min(pageScroll[target] || 0, table.contentHeight - table.height))
+        }
+        /// another filter or order: the model is back on page 1, nothing remembered still applies
+        function firstPageTop() { pageScroll = ({}); table.contentY = 0 }
+
+        // ---- figures and loading
+        function refreshFigures() {
+            const ids = searchId > 0 ? [searchId] : filterSearchId > 0 ? [filterSearchId] : []
+            try { fig = JSON.parse(Backend.figures(JSON.stringify(ids))) } catch (e) { fig = null }
+        }
+        function figure(v, minimum, maximum) { return v === null || v === undefined ? tx("нет данных") : minimum && maximum ? "≈ " + v : maximum ? "≤ " + v : v + (minimum ? "+" : "") }
+        function dayText(s) { return s ? root.localDate(s).slice(0, 10) : tx("нет данных") }
 
         // ---- selection
         function keys() { return Object.keys(checked) }
@@ -281,9 +337,12 @@ ApplicationWindow {
         // ---- filter
         function num(t) { const v = parseFloat(t.replace(",", ".")); return isNaN(v) ? null : v }
         function applyNow() {
+            const picked = searchBox.currentIndex > 0 ? root.appState.searches[searchBox.currentIndex - 1].id : 0
+            const otherSearch = picked !== filterSearchId
+            filterSearchId = picked
             lm.apply_filter(JSON.stringify({
                 text: textF.text,
-                search_id: pane.searchId > 0 ? pane.searchId : (searchBox.currentIndex > 0 ? root.appState.searches[searchBox.currentIndex - 1].id : null),
+                search_id: pane.searchId > 0 ? pane.searchId : (picked > 0 ? picked : null),
                 min_ai: [null, 60, 70, 80, 90][minAiBox.currentIndex],
                 verdict: verdictKeys[verdictBox.currentIndex],
                 status: [null, "new", "watch", "contacted", "rejected", "done"][statusBox.currentIndex],
@@ -295,6 +354,8 @@ ApplicationWindow {
                 favorites_only: pane.favoritesOnly || favBox.checked,
                 min_price: num(minP.text), max_price: num(maxP.text)
             }))
+            firstPageTop()
+            if (otherSearch) refreshFigures()
             Qt.callLater(pane.recount)
         }
         function resetFilters() {
@@ -303,7 +364,7 @@ ApplicationWindow {
             exchOnlyBox.checked = false; riskBox.checked = false; favBox.checked = false; minP.text = ""; maxP.text = ""
             applyNow()
         }
-        Component.onCompleted: { if (searchId > 0 || favoritesOnly) applyNow(); recount() }
+        Component.onCompleted: { if (searchId > 0 || favoritesOnly) applyNow(); recount(); if (visible) refreshFigures() }
         Timer { id: debounce; interval: 300; onTriggered: pane.applyNow() }
 
         // ---- bulk actions
@@ -325,7 +386,7 @@ ApplicationWindow {
             Layout.fillWidth: true
             Layout.margins: 8
             spacing: 8
-            ComboBox { implicitHeight: 36; id: searchBox; visible: pane.searchId === 0; implicitWidth: 170; model: [tx("Все поиски")].concat(root.appState.searches.map(s => "#" + s.id + " " + s.name)); onActivated: pane.applyNow() }
+            ComboBox { implicitHeight: 36; id: searchBox; visible: pane.searchId === 0; implicitWidth: 170; model: [tx("Все поиски")].concat(root.appState.searches.map(s => "#" + s.id + " " + s.name)); onActivated: pane.applyNow(); onModelChanged: { const i = root.appState.searches.findIndex(s => s.id === pane.filterSearchId); currentIndex = i + 1; if (i < 0 && pane.filterSearchId > 0) pane.applyNow() } }
             TextField { implicitHeight: 36; id: textF; implicitWidth: 260; placeholderText: tx("Поиск по названию, описанию, городу"); onTextChanged: debounce.restart() }
             ComboBox { implicitHeight: 36; id: minAiBox; implicitWidth: 130; model: [tx("AI: любой"), tx("AI от 60"), tx("AI от 70"), tx("AI от 80"), tx("AI от 90")]; onActivated: pane.applyNow() }
             ComboBox { implicitHeight: 36; id: verdictBox; implicitWidth: 210; model: [tx("Любой вердикт"), tx("Очень выгодное"), tx("Выгодное"), tx("Потенциально интересное"), tx("Нейтральное"), tx("Сомнительное"), tx("Высокий риск")]; onActivated: pane.applyNow() }
@@ -388,38 +449,176 @@ ApplicationWindow {
             }
         }
 
-        Flow {
+        // statistics: one strip, the details in a popup
+        AbstractButton {
+            id: statsStrip
+            readonly property var st: pane.fig && pane.fig["this"] ? pane.fig["this"].listings : null
+            readonly property var items: [
+                [pane.tx("Найдено"), pane.figure(st ? st.found : null, st ? st.found_is_minimum : false, st ? st.found_is_maximum : false), pane.tx("Сколько объявлений сообщает площадка; «+» — не меньше указанного, «≤» — не больше: объявление может найтись по нескольким фразам")],
+                [pane.tx("Загружено"), pane.figure(st ? st.loaded : null), pane.tx("Объявления, сохранённые в программе (удалённые не считаются)")],
+                [pane.tx("Просмотрено"), pane.figure(st ? st.viewed : null), pane.tx("Объявления, карточку или ссылку которых вы открывали")],
+                [pane.tx("Не просмотрено"), pane.figure(st ? st.unviewed : null), pane.tx("Загруженные объявления, которые вы ещё не открывали")]
+            ]
             Layout.fillWidth: true
             Layout.leftMargin: 8
             Layout.rightMargin: 8
-            spacing: 12
-            Label {
-                height: pane.search ? 36 : undefined
-                verticalAlignment: Text.AlignVCenter
-                text: tx("Всего объявлений: ") + lm.total + "   ·   " + tx("Оценено AI: ") + lm.analyzed + "   ·   "
-                    + tx("Шорт-лист (AI ≥ 80): ") + lm.shortlist + "   ·   " + tx("Высокий риск затрат: ") + lm.high_risk
-                font.bold: true
+            padding: 7
+            leftPadding: 12
+            rightPadding: 12
+            focusPolicy: Qt.StrongFocus
+            Accessible.role: Accessible.Button
+            Accessible.name: pane.tx("Статистика") + ": " + items.map(i => i[0] + " " + i[1]).join(", ")
+            Keys.onReturnPressed: clicked()
+            Keys.onEnterPressed: clicked()
+            onClicked: statsDlg.open()
+            background: Rectangle {
+                radius: 4
+                color: statsStrip.hovered ? root.th.button : root.th.alt
+                border.width: statsStrip.visualFocus ? 2 : 1
+                border.color: statsStrip.visualFocus ? root.th.highlight : root.th.mid
             }
-            Label {
-                visible: pane.search !== null
-                height: 36
-                verticalAlignment: Text.AlignVCenter
-                text: tx("загружено") + " " + (pane.search ? pane.search.total_listings : 0)
+            contentItem: Flow {
+                spacing: 24
+                Repeater {
+                    model: statsStrip.items
+                    delegate: Row {
+                        id: stat
+                        required property var modelData
+                        spacing: 6
+                        Label { text: stat.modelData[0]; color: root.th.muted }
+                        Label { text: stat.modelData[1]; font.bold: true }
+                        HoverHandler { id: statHover }
+                        ToolTip.visible: statHover.hovered
+                        ToolTip.delay: 400
+                        ToolTip.text: stat.modelData[2]
+                    }
+                }
+                SvgIcon { name: "info"; size: 16; color: root.th.highlight }
             }
-            IconButton {
-                visible: pane.search !== null && pane.search.has_more === true
-                enabled: (root.appState.checking || []).indexOf(pane.searchId) < 0
-                glyph: "download"
-                text: tx("Загрузить ещё")
-                tip: tx("Загрузить более старые результаты этого поиска")
-                onClicked: Backend.load_more(String(pane.searchId), 1)
+        }
+
+        Dialog {
+            id: statsDlg
+            title: pane.tx("Статистика")
+            modal: true
+            parent: Overlay.overlay
+            anchors.centerIn: parent
+            width: Math.min(720, root.width - 40)
+            height: Math.min(600, root.height - 60)
+            onAboutToShow: pane.refreshFigures()
+            readonly property var sources: pane.fig && pane.fig.sources ? pane.fig.sources : []
+            readonly property var total: pane.fig ? (sources.length > 1 ? pane.fig.all_sources : pane.fig["this"]) || null : null
+            readonly property var reviews: total ? total.reviews : null
+            readonly property var requests: pane.fig && pane.fig.loading ? pane.fig.loading.requests || [] : []
+            // table cells, five in a row
+            readonly property var cells: {
+                const out = [pane.tx("Источник"), pane.tx("Найдено"), pane.tx("Загружено"), pane.tx("Просмотрено"), pane.tx("Не просмотрено")].map(t => ({ t: t, head: true }))
+                const row = (name, l, bold) => [name, pane.figure(l ? l.found : null, l ? l.found_is_minimum : false, l ? l.found_is_maximum : false), pane.figure(l ? l.loaded : null), pane.figure(l ? l.viewed : null), pane.figure(l ? l.unviewed : null)]
+                    .forEach(t => out.push({ t: t, bold: bold }))
+                if (sources.length > 1) sources.forEach(x => row(x.domain, x.listings, false))
+                row(pane.tx("Всего"), total ? total.listings : null, true)
+                return out
             }
-            Label {
-                visible: pane.search !== null && pane.search.has_more !== true && !!pane.search.seeded_at
-                height: 36
-                verticalAlignment: Text.AlignVCenter
-                color: root.th.muted
-                text: tx("все результаты загружены")
+            readonly property var reviewRows: {
+                const r = reviews
+                if (!r || !r.available) return []
+                const known = v => r.known_for > 0 ? String(v) : "—"
+                return [[pane.tx("Всего отзывов"), String(r.total)], [pane.tx("Положительные"), known(r.positive)], [pane.tx("Нейтральные"), known(r.neutral)],
+                        [pane.tx("Отрицательные"), known(r.negative)], [pane.tx("Объявлений с отзывами"), String(r.with_reviews)]]
+            }
+            function statusText(s) {
+                return s === "open" ? pane.tx("прочитано не всё") : s === "waiting" ? pane.tx("ждёт повтора") : s === "complete" ? pane.tx("прочитано всё")
+                     : s === "limited" ? pane.tx("площадка показала не всё") : s === "failed" ? pane.tx("ошибка") : s
+            }
+            footer: DialogButtonBox {
+                IconButton { glyph: "check"; highlighted: true; text: pane.tx("Закрыть"); DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole; onClicked: statsDlg.close() }
+            }
+            contentItem: Flickable {
+                id: statsFlick
+                clip: true
+                contentHeight: statsBody.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar {}
+                ColumnLayout {
+                    id: statsBody
+                    width: statsFlick.width - 14
+                    spacing: 8
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: 5
+                        columnSpacing: 16
+                        rowSpacing: 4
+                        Repeater {
+                            model: statsDlg.cells
+                            delegate: Label {
+                                required property var modelData
+                                required property int index
+                                Layout.fillWidth: index % 5 === 0
+                                Layout.alignment: index % 5 === 0 ? Qt.AlignLeft : Qt.AlignRight
+                                text: modelData.t
+                                color: modelData.head ? root.th.muted : root.th.text
+                                font.bold: modelData.bold === true
+                            }
+                        }
+                    }
+                    Label { Layout.topMargin: 8; text: pane.tx("AI (объявления в таблице)"); font.bold: true }
+                    GridLayout {
+                        columns: 2
+                        columnSpacing: 16
+                        rowSpacing: 4
+                        Label { text: pane.tx("Всего объявлений: ") }
+                        Label { text: lm.total; font.bold: true }
+                        Label { text: pane.tx("Оценено AI: ") }
+                        Label { text: lm.analyzed; font.bold: true }
+                        Label { text: pane.tx("Шорт-лист (AI ≥ 80): ") }
+                        Label { text: lm.shortlist; font.bold: true }
+                        Label { text: pane.tx("Высокий риск затрат: ") }
+                        Label { text: lm.high_risk; font.bold: true }
+                    }
+                    Label { Layout.topMargin: 8; text: pane.tx("Отзывы"); font.bold: true }
+                    Label { visible: statsDlg.reviewRows.length === 0; text: pane.tx("нет данных"); color: root.th.muted }
+                    GridLayout {
+                        visible: statsDlg.reviewRows.length > 0
+                        columns: 2
+                        columnSpacing: 16
+                        rowSpacing: 4
+                        Repeater {
+                            model: [].concat(...statsDlg.reviewRows)
+                            delegate: Label {
+                                required property string modelData
+                                required property int index
+                                text: modelData
+                                font.bold: index % 2 === 1
+                            }
+                        }
+                    }
+                    Label {
+                        visible: statsDlg.reviewRows.length > 0
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        color: root.th.muted
+                        text: visible ? pane.txf("Положительные и отрицательные: известно для {0} из {1}", statsDlg.reviews.known_for, statsDlg.reviews.with_reviews) : ""
+                    }
+                    Label { visible: statsDlg.requests.length > 0; Layout.topMargin: 8; text: pane.tx("Загрузка"); font.bold: true }
+                    Repeater {
+                        model: statsDlg.requests
+                        delegate: ColumnLayout {
+                            id: req
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: req.modelData.label || (pane.shownSearch ? pane.shownSearch.name : "") }
+                            Label {
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                color: root.th.muted
+                                text: pane.txf("прочитано {0} из {1}", req.modelData.scanned, pane.figure(req.modelData.total)) + "  ·  " + statsDlg.statusText(req.modelData.status)
+                                    + "  ·  " + pane.txf("самое старое: {0}", pane.dayText(req.modelData.oldest))
+                            }
+                            Label { visible: !!req.modelData.error; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.bad; text: req.modelData.error || "" }
+                        }
+                    }
+                }
             }
         }
 
@@ -449,9 +648,7 @@ ApplicationWindow {
                             checkState: pane.viewChecked === 0 ? Qt.Unchecked : (pane.viewChecked >= pane.viewTotal ? Qt.Checked : Qt.PartiallyChecked)
                             nextCheckState: function () { return pane.viewChecked >= pane.viewTotal && pane.viewTotal > 0 ? Qt.Unchecked : Qt.Checked }
                             onClicked: pane.checkView(pane.viewChecked < pane.viewTotal)
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 400
-                            ToolTip.text: tx("Выбрать все объявления текущей выборки")
+                            tip: tx("Выбрать все объявления текущей выборки")
                         }
                         RowLayout {
                             visible: hcell.index > 0
@@ -512,6 +709,7 @@ ApplicationWindow {
                     anchors.centerIn: parent
                     checked: cellRoot.isChecked
                     onToggled: pane.setChecked(cellRoot.key, checked)
+                    tip: pane.tx("Выбрать объявление")
                 }
                 Text {
                     visible: cellRoot.column > 0
@@ -550,6 +748,125 @@ ApplicationWindow {
             }
         }
 
+        // pages of the table and loading of older results
+        Flow {
+            id: pageBar
+            Layout.fillWidth: true
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+            Layout.bottomMargin: 6
+            spacing: 8
+            Row {
+                spacing: 4
+                IconButton { glyph: "chevrons-left"; tip: pane.tx("Первая страница"); enabled: lm.page > 1; onClicked: pane.goPage(1) }
+                IconButton { glyph: "chevron-left"; tip: pane.tx("Предыдущая страница (Ctrl+PageUp)"); enabled: lm.page > 1; onClicked: pane.goPage(lm.page - 1) }
+                Label { height: 36; leftPadding: 4; verticalAlignment: Text.AlignVCenter; text: pane.tx("Стр.") }
+                TextField {
+                    id: pageBox
+                    width: 56
+                    implicitHeight: 36
+                    horizontalAlignment: TextInput.AlignHCenter
+                    validator: IntValidator { bottom: 1 }
+                    selectByMouse: true
+                    Accessible.name: pane.tx("Номер страницы")
+                    Component.onCompleted: text = String(lm.page)
+                    onActiveFocusChanged: if (!activeFocus) text = String(lm.page)
+                    onAccepted: { pane.goPage(parseInt(text)); text = String(lm.page); selectAll() }
+                }
+                Label { height: 36; rightPadding: 4; verticalAlignment: Text.AlignVCenter; text: pane.txf("из {0}", lm.pages) }
+                IconButton { glyph: "chevron-right"; tip: pane.tx("Следующая страница (Ctrl+PageDown)"); enabled: lm.page < lm.pages; onClicked: pane.goPage(lm.page + 1) }
+                IconButton { glyph: "chevrons-right"; tip: pane.tx("Последняя страница"); enabled: lm.page < lm.pages; onClicked: pane.goPage(lm.pages) }
+            }
+            Row {
+                id: loadedGroup
+                visible: pane.load !== null
+                spacing: 8
+                // the separator keeps its width when the group starts a line, or the wrapping would loop
+                Rectangle { width: 1; height: 22; y: 7; color: root.th.mid; opacity: loadedGroup.x > 1 ? 1 : 0 }
+                Label {
+                    id: loadedLabel
+                    height: 36
+                    verticalAlignment: Text.AlignVCenter
+                    readonly property string about: {
+                        const l = pane.load
+                        if (!l) return ""
+                        const out = []
+                        if (l.found === null) out.push(pane.tx("Площадка не сообщила общее число"))
+                        else if (l.found_is_minimum) out.push(pane.tx("Площадка показывает только первые 1000 результатов запроса; остальное читается частями по ценам"))
+                        if (pane.shownSearch && String(pane.shownSearch.query).split(",").filter(x => x.trim() !== "").length > 1)
+                            out.push(pane.tx("При нескольких фразах одно объявление может учитываться по каждой из них"))
+                        return out.join("\n")
+                    }
+                    text: pane.load ? pane.txf("Загружено {0} из {1}", pane.load.loaded, pane.load.found === null ? "?" : pane.figure(pane.load.found, pane.load.found_is_minimum, pane.load.found_is_maximum)) : ""
+                    Accessible.description: about
+                    HoverHandler { id: loadedHover }
+                    ToolTip.visible: loadedHover.hovered && about !== ""
+                    ToolTip.delay: 400
+                    ToolTip.text: about
+                }
+            }
+            Row {
+                id: loadGroup
+                readonly property string phase: pane.load ? pane.load.state : ""
+                readonly property bool canLoad: phase === "partial" || phase === "loading" || ((phase === "none" || phase === "site_limited") && !!pane.shownSearch && pane.shownSearch.has_more === true)
+                readonly property bool stopped: phase === "waiting_retry" || phase === "failed"
+                visible: canLoad || stopped || phase === "site_limited" || phase === "complete"
+                spacing: 8
+                Rectangle { width: 1; height: 22; y: 7; color: root.th.mid; opacity: loadGroup.x > 1 ? 1 : 0 }
+                BusyIndicator { visible: loadGroup.phase === "loading"; running: visible && pane.visible; width: 24; height: 24; y: 6; padding: 0 }
+                Label { visible: loadGroup.phase === "loading"; height: 36; verticalAlignment: Text.AlignVCenter; text: pane.tx("загружается…") }
+                SvgIcon {
+                    visible: loadGroup.phase === "waiting_retry" || loadGroup.phase === "failed" || loadGroup.phase === "site_limited" || loadGroup.phase === "complete"
+                    y: 9
+                    size: 18
+                    name: loadGroup.phase === "waiting_retry" ? "clock" : loadGroup.phase === "complete" ? "check" : "alert"
+                    color: loadGroup.phase === "complete" ? root.th.good : loadGroup.phase === "failed" ? root.th.bad : root.th.warn
+                    readonly property string about: loadGroup.phase === "site_limited" ? pane.tx("Площадка показывает не все результаты запроса")
+                        : loadGroup.phase === "failed" ? pane.tx("Загрузка остановилась из-за ошибки: подробности в статистике") : ""
+                    Accessible.role: Accessible.Graphic
+                    Accessible.name: about
+                    HoverHandler { id: phaseHover }
+                    ToolTip.visible: phaseHover.hovered && about !== ""
+                    ToolTip.delay: 400
+                    ToolTip.text: about
+                }
+                Label {
+                    visible: loadGroup.phase === "waiting_retry"
+                    height: 36
+                    verticalAlignment: Text.AlignVCenter
+                    text: {
+                        const at = pane.load && pane.load.retry_at ? new Date(pane.load.retry_at.replace(/\.\d+/, "")) : null
+                        return pane.txf("повтор в {0}", at ? Qt.formatTime(at, "HH:mm") : "—")
+                    }
+                }
+                Label { visible: loadGroup.phase === "complete"; height: 36; verticalAlignment: Text.AlignVCenter; text: pane.tx("загружено всё") }
+                IconButton { visible: loadGroup.stopped; glyph: "refresh"; text: pane.tx("Повторить"); onClicked: Backend.load_more(String(pane.shownId), 1) }
+                IconButton {
+                    visible: loadGroup.canLoad
+                    enabled: loadGroup.phase !== "loading" && (root.appState.checking || []).indexOf(pane.shownId) < 0
+                    glyph: "arrow-down"
+                    text: pane.tx("Загрузить ещё")
+                    tip: pane.tx("Загрузить более старые результаты этого поиска")
+                    onClicked: Backend.load_more(String(pane.shownId), Number(pagesBox.currentText))
+                }
+                ComboBox {
+                    id: pagesBox
+                    visible: loadGroup.canLoad
+                    width: 68
+                    implicitHeight: 36
+                    model: ["1", "2", "4", "10"]
+                    readonly property string about: pane.txf("1 стр. = 50 объявлений; будет загружено ещё до {0}", Number(currentText) * 50)
+                    Accessible.name: about
+                    ToolTip.visible: hovered && !popup.visible
+                    ToolTip.delay: 400
+                    ToolTip.text: about
+                }
+                Label { visible: loadGroup.canLoad; height: 36; verticalAlignment: Text.AlignVCenter; text: pane.tx("стр.") }
+            }
+        }
+
+        Shortcut { sequences: ["Ctrl+PgUp"]; enabled: pane.visible; onActivated: pane.goPage(lm.page - 1) }
+        Shortcut { sequences: ["Ctrl+PgDown"]; enabled: pane.visible; onActivated: pane.goPage(lm.page + 1) }
         Shortcut { sequences: [StandardKey.Copy]; enabled: pane.visible && pane.checkedCount > 0; onActivated: root.copyToClipboard(lm.copy_text(JSON.stringify(pane.keys()))) }
         Shortcut { sequences: ["Ctrl+A"]; enabled: pane.visible && !textF.activeFocus; onActivated: pane.checkView(true) }
         Shortcut { sequences: ["Escape"]; enabled: pane.visible && pane.checkedCount > 0 && !textF.activeFocus; onActivated: pane.clearChecked() }
@@ -625,10 +942,10 @@ ApplicationWindow {
         for (const x of appState.searches) if (x.id === id) return x.name
         return ""
     }
-    function openLinks(urls) {
+    function openLinks(urls, keys) {
         if (urls.length === 0) { root.statusOk = false; root.status = tx("Нет ссылок для открытия"); return }
-        if (urls.length > 5) openLinksDlg.openFor(urls)
-        else { urls.forEach(u => Qt.openUrlExternally(u)); root.statusOk = true; root.status = tx("Открыто ссылок") + ": " + urls.length }
+        if (urls.length > 5) openLinksDlg.openFor(urls, keys)
+        else { urls.forEach(u => Qt.openUrlExternally(u)); Backend.mark_viewed(JSON.stringify(keys)); root.statusOk = true; root.status = tx("Открыто ссылок") + ": " + urls.length }
     }
     function targetText(t) { return tx("бот") + " " + t.bot_id + " → " + tx("чат") + " " + t.chat_id + (t.title ? " (" + t.title + ")" : "") }
     function targetLabel(id) {
@@ -662,7 +979,7 @@ ApplicationWindow {
             if (action === "delete") root.keysRemoved(r.ok_keys || [])
             else if (action === "copy_links") {
                 if (r.urls.length > 0) { root.copyToClipboard(r.urls.join("\n")); root.status = root.tx("Скопировано ссылок") + ": " + r.urls.length }
-            } else if (action === "open_links") root.openLinks(r.urls)
+            } else if (action === "open_links") root.openLinks(r.urls, r.keys)
             else if (action === "compare") compareDlg.answer(r)
             else if (action === "restore") { root.status = root.tx("Объявления возвращены в списки") + ": " + r.ok; Qt.callLater(root.infoChanged) }
             if (r.failed > 0 && action !== "compare") resultDlg.openWith(r)
@@ -4288,10 +4605,11 @@ ApplicationWindow {
         anchors.centerIn: parent
         width: Math.min(480, root.width - 40)
         property var urls: []
+        property var keys: []             // of the same listings, in the same order
         readonly property int limit: 30
-        function openFor(list) { urls = list; open() }
+        function openFor(list, ids) { urls = list; keys = ids; open() }
         footer: DialogButtonBox {
-            IconButton { glyph: "external"; highlighted: true; text: tx("Открыть"); DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole; onClicked: { const u = openLinksDlg.urls.slice(0, openLinksDlg.limit); u.forEach(x => Qt.openUrlExternally(x)); root.statusOk = true; root.status = root.tx("Открыто ссылок") + ": " + u.length; openLinksDlg.close() } }
+            IconButton { glyph: "external"; highlighted: true; text: tx("Открыть"); DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole; onClicked: { const u = openLinksDlg.urls.slice(0, openLinksDlg.limit); u.forEach(x => Qt.openUrlExternally(x)); Backend.mark_viewed(JSON.stringify(openLinksDlg.keys.slice(0, openLinksDlg.limit))); root.statusOk = true; root.status = root.tx("Открыто ссылок") + ": " + u.length; openLinksDlg.close() } }
             IconButton { glyph: "x"; text: tx("Отмена"); DialogButtonBox.buttonRole: DialogButtonBox.RejectRole; onClicked: openLinksDlg.close() }
         }
         contentItem: ColumnLayout {

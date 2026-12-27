@@ -158,9 +158,11 @@ impl Backend {
         let action: &'static str = if action == "open" { "open_links" } else { "copy_links" };
         self.spawn_bulk(action, async move {
             tokio::task::spawn_blocking(move || {
-                let (urls, rep) = crate::bulk::urls(&store, &keys);
+                let (links, rep) = crate::bulk::links(&store, &keys);
+                let (keys, urls): (Vec<_>, Vec<_>) = links.into_iter().unzip();
                 let mut v = rep.to_json();
                 v["urls"] = serde_json::json!(urls);
+                v["keys"] = serde_json::json!(keys);
                 v
             })
             .await

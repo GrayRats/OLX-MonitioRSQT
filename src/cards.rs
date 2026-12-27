@@ -19,6 +19,8 @@ pub struct ListingStats {
     /// As the sites report it; `None` when a request did not say.
     pub found: Option<i64>,
     pub found_is_minimum: bool,
+    /// The sum of several phrases or searches, which may share listings.
+    pub found_is_maximum: bool,
     pub loaded: i64,
     pub viewed: i64,
     pub unviewed: i64,
@@ -197,6 +199,7 @@ impl Core {
                 let p = self.store.load_progress(s)?;
                 l.found = l.found.zip(p.found).map(|(a, b)| a + b);
                 l.found_is_minimum |= p.found_is_minimum;
+                l.found_is_maximum |= p.found_is_maximum || set.len() > 1;
             }
             let mut r = ReviewStats::default();
             for (d, loaded, viewed) in self.store.listing_counts(&ids)? {
