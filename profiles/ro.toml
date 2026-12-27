@@ -1,5 +1,5 @@
 # Profile of a regional OLX marketplace. Add a new market by dropping another file here
-# (or into ~/.local/share/olx-radar/profiles/) — no code changes needed.
+# (or into ~/.local/share/olx-radars-qt/profiles/) — no code changes needed.
 domain = "olx.ro"
 country = "ro"
 language = "ro"

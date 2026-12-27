@@ -1,4 +1,4 @@
-# OLX Radar
+# OLX-RadaRS-QT
 
 **English** · [Русский](README.ru.md) · [Polski](README.pl.md)
 
@@ -21,22 +21,22 @@ All screenshots use demo data and a local test server; no real listings, account
 
 ## Quick start
 ```sh
-cargo run --release                  # window (Qt 6.10+; tested on 6.12.1)
+cargo run --release                  # window (Qt 6.12 LTS; tested on 6.12.1)
 cargo run --release -- --headless    # server without a window (no graphical session needed, stop with Ctrl+C)
 cargo test                           # ~220 tests, no network
 ```
 First run: Telegram tab → add a bot (token from @BotFather) → send the bot `/start` → approve the chat → Searches → *New search* → choose the recipient. The first run of a search loads up to 300 listings, saved page by page in the background, and only remembers them.
 
-`cargo build --no-default-features` builds the server without Qt. `OLX_RADAR_BOT_TOKEN=123:ABC cargo run -- --headless` registers a bot from the environment (the token never appears in command-line arguments).
+`cargo build --no-default-features` builds the server without Qt. `OLX_RADARS_QT_BOT_TOKEN=123:ABC cargo run -- --headless` registers a bot from the environment (the token never appears in command-line arguments).
 
 | Variable | Purpose |
 |---|---|
-| `OLX_RADAR_HOME` | data directory (default `~/.local/share/olx-radar`: the database `olx-radar.db`, mode 0600 because it holds bot tokens, and user profiles `profiles/*.toml`) |
-| `OLX_RADAR_PROXY` | proxy for OLX requests (`http://`, `socks5://`) |
-| `OLX_RADAR_OFFLINE=1` | do not contact OLX or Telegram (scheduler and bots off); for tests and demos |
-| `OLX_RADAR_BOT_TOKEN` | register a bot at startup |
+| `OLX_RADARS_QT_HOME` | data directory (default `~/.local/share/olx-radars-qt`: the database `olx-radars-qt.db`, mode 0600 because it holds bot tokens, and user profiles `profiles/*.toml`) |
+| `OLX_RADARS_QT_PROXY` | proxy for OLX requests (`http://`, `socks5://`) |
+| `OLX_RADARS_QT_OFFLINE=1` | do not contact OLX or Telegram (scheduler and bots off); for tests and demos |
+| `OLX_RADARS_QT_BOT_TOKEN` | register a bot at startup |
 | `QT_SCALE_FACTOR` | interface scale (overrides the in-app setting) |
-| `RUST_LOG` | log level, default `olx_radar=info` |
+| `RUST_LOG` | log level, default `olx_radars_qt=info` |
 
 **No licence is chosen**: there is no LICENSE file and `Cargo.toml` has `publish = false`. Pick a licence before publishing.
 
@@ -95,5 +95,5 @@ Four themes — White-Blue-Green (default), Gruvbox Light (Sepia), Discord Dark,
 
 ## Development
 * `cargo test` — mock OLX/Telegram/AI servers, real fixtures; `cargo test -- --ignored live` — real OLX (read-only).
-* Database migrations are versioned (`PRAGMA user_version`); a backup `olx-radar.db.bak-vN` is made before an upgrade (migration 012, loading, runs automatically; its backup is `olx-radar.db.bak-v11`).
+* Database migrations are versioned (`PRAGMA user_version`); a backup `olx-radars-qt.db.bak-vN` is made before an upgrade (migration 012, loading, runs automatically; its backup is `olx-radars-qt.db.bak-v11`).
 * Ideas and algorithms from open MIT projects are listed in `NOTICE`: nikuscs/olx-tracker, OLXRadar, olx-monitor, olx-mcp.

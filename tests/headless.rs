@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 fn spawn(home: &Path, log: &Path) -> Child {
     let out = std::fs::File::create(log).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_olx-radar"))
+    Command::new(env!("CARGO_BIN_EXE_olx-radars-qt"))
         .arg("--headless")
-        .env("OLX_RADAR_HOME", home)
-        .env("OLX_RADAR_OFFLINE", "1") // never touch OLX or Telegram from tests
-        .env("RUST_LOG", "olx_radar=info")
+        .env("OLX_RADARS_QT_HOME", home)
+        .env("OLX_RADARS_QT_OFFLINE", "1") // never touch OLX or Telegram from tests
+        .env("RUST_LOG", "olx_radars_qt=info")
         // prove that no graphical session is needed
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
@@ -19,7 +19,7 @@ fn spawn(home: &Path, log: &Path) -> Child {
         .stdout(out.try_clone().unwrap())
         .stderr(out)
         .spawn()
-        .expect("start olx-radar --headless")
+        .expect("start olx-radars-qt --headless")
 }
 
 fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
@@ -68,7 +68,7 @@ fn headless_runs_without_a_display_keeps_files_private_and_stops_cleanly() {
     let log = tmp.path().join("run.log");
     let child = spawn(&home, &log);
     wait_until("headless startup", Duration::from_secs(20), || running(&log));
-    let db = home.join("olx-radar.db");
+    let db = home.join("olx-radars-qt.db");
     assert!(db.exists());
     assert_eq!(mode(&db), 0o600, "database holds bot tokens");
     assert_eq!(mode(&home), 0o700, "a directory the app creates is private too");
@@ -85,7 +85,7 @@ fn v01_database_is_migrated_by_the_real_binary_without_data_loss_and_restarts_ar
     let tmp = tempfile::tempdir().unwrap();
     let home: PathBuf = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let db = home.join("olx-radar.db");
+    let db = home.join("olx-radars-qt.db");
     {
         // exactly what v0.1 left on disk: schema 001, user_version 0, readable by others
         let c = rusqlite::Connection::open(&db).unwrap();
@@ -118,9 +118,9 @@ fn v01_database_is_migrated_by_the_real_binary_without_data_loss_and_restarts_ar
     let domain: String = c.query_row("SELECT domain FROM listings WHERE listing_id=77", [], |r| r.get(0)).unwrap();
     assert_eq!(domain, "olx.pl", "new column backfilled for old rows");
     // one backup of the pre-upgrade state, private, and not overwritten by the second start
-    let bak = home.join("olx-radar.db.bak-v0");
+    let bak = home.join("olx-radars-qt.db.bak-v0");
     assert!(bak.exists(), "backup before upgrade");
     assert_eq!(mode(&bak), 0o600);
-    assert!(!home.join("olx-radar.db.bak-v6").exists() && !home.join(format!("olx-radar.db.bak-v{v}")).exists(), "no pointless backup of an up-to-date database");
+    assert!(!home.join("olx-radars-qt.db.bak-v6").exists() && !home.join(format!("olx-radars-qt.db.bak-v{v}")).exists(), "no pointless backup of an up-to-date database");
     assert_eq!(mode(&db), 0o600, "permissions of an existing database are tightened");
 }

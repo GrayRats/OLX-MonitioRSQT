@@ -1,4 +1,4 @@
-OLX Radar borrows ideas (not code verbatim) from these MIT-licensed projects:
+OLX-RadaRS-QT borrows ideas (not code verbatim) from these MIT-licensed projects:
 
 - nikuscs/olx-tracker  (MIT) — OLX JSON API usage, city autocomplete, SQLite schema ideas
 - mar0ls/olx-monitor   (MIT, (c) 2026 mar0ls) — planned: AI assessment schema/normalisation, table filters and

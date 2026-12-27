@@ -4,7 +4,7 @@ import QtQuick.Layouts
 import QtQuick.Dialogs
 import QtQuick.Shapes
 import QtCore
-import olx_radar
+import olx_radars_qt
 
 ApplicationWindow {
     id: root
@@ -12,7 +12,7 @@ ApplicationWindow {
     width: Math.min(1280, Screen.desktopAvailableWidth * 0.96)
     height: Math.min(800, Screen.desktopAvailableHeight * 0.92)
     visible: true
-    title: tx("OLX Radar")
+    title: tx("OLX-RadaRS-QT")
 
     // ------------------------------------------------ language: Russian source text is the key
     property var dict: ({})
@@ -2336,7 +2336,7 @@ ApplicationWindow {
                         Label {
                             Layout.fillWidth: true;
                             wrapMode: Text.Wrap;
-                            text: tx("OLX Radar ") + (settingsTab.info.version || "")
+                            text: tx("OLX-RadaRS-QT ") + (settingsTab.info.version || "")
                         }
                         Label {
                             Layout.fillWidth: true;
@@ -3226,7 +3226,7 @@ ApplicationWindow {
             pendingRequest = requestJson
             nameFilters = fmt === "xlsx" ? [tx("Excel (*.xlsx)")] : [tx("CSV (*.csv)")]
             defaultSuffix = fmt
-            currentFile = StandardPaths.writableLocation(StandardPaths.DocumentsLocation) + "/olx-radar-" + Qt.formatDate(new Date(), "yyyy-MM-dd") + "." + fmt
+            currentFile = StandardPaths.writableLocation(StandardPaths.DocumentsLocation) + "/olx-radars-qt-" + Qt.formatDate(new Date(), "yyyy-MM-dd") + "." + fmt
             open()
         }
         onAccepted: pane.listingModel.export_to(selectedFile.toString(), pendingRequest)

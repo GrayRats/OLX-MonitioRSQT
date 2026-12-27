@@ -1,5 +1,5 @@
 [package]
-name = "olx_radar"
+name = "olx_radars_qt"
 version = "0.8.0"
 edition = "2024"
 description = "OLX tracker: Rust server + Qt GUI + Telegram notifications"
@@ -38,5 +38,5 @@ lto = "thin"
 strip = true
 
 [[bin]]
-name = "olx-radar"
+name = "olx-radars-qt"
 path = "src/main.rs"

@@ -1,4 +1,4 @@
-# OLX Radar
+# OLX-RadaRS-QT
 
 [English](README.md) · **Русский** · [Polski](README.pl.md)
 
@@ -21,22 +21,22 @@ Rust-сервер, который следит за поисками на OLX и
 
 ## Быстрый старт
 ```sh
-cargo run --release                  # окно (Qt 6.10+; проверено на 6.12.1)
+cargo run --release                  # окно (Qt 6.12 LTS; проверено на 6.12.1)
 cargo run --release -- --headless    # сервер без окна (графическая сессия не нужна, остановка — Ctrl+C)
 cargo test                           # ≈220 тестов, без сети
 ```
 Первый запуск: вкладка Telegram → добавить бота (токен от @BotFather) → написать боту `/start` → подтвердить чат → «Поиски» → «Новый поиск» → выбрать получателя. Первый прогон поиска загружает до 300 объявлений, сохраняя их страницами в фоне, и только запоминает их.
 
-`cargo build --no-default-features` — сборка без Qt (только сервер). `OLX_RADAR_BOT_TOKEN=123:ABC cargo run -- --headless` — зарегистрировать бота из окружения (токен не попадает в аргументы командной строки).
+`cargo build --no-default-features` — сборка без Qt (только сервер). `OLX_RADARS_QT_BOT_TOKEN=123:ABC cargo run -- --headless` — зарегистрировать бота из окружения (токен не попадает в аргументы командной строки).
 
 | Переменная | Назначение |
 |---|---|
-| `OLX_RADAR_HOME` | каталог данных (по умолчанию `~/.local/share/olx-radar`: база `olx-radar.db` с правами 0600 — в ней токены ботов — и пользовательские профили `profiles/*.toml`) |
-| `OLX_RADAR_PROXY` | прокси для запросов к OLX (`http://`, `socks5://`) |
-| `OLX_RADAR_OFFLINE=1` | не ходить на OLX и в Telegram (планировщик и боты выключены); для тестов и демонстраций |
-| `OLX_RADAR_BOT_TOKEN` | зарегистрировать бота при старте |
+| `OLX_RADARS_QT_HOME` | каталог данных (по умолчанию `~/.local/share/olx-radars-qt`: база `olx-radars-qt.db` с правами 0600 — в ней токены ботов — и пользовательские профили `profiles/*.toml`) |
+| `OLX_RADARS_QT_PROXY` | прокси для запросов к OLX (`http://`, `socks5://`) |
+| `OLX_RADARS_QT_OFFLINE=1` | не ходить на OLX и в Telegram (планировщик и боты выключены); для тестов и демонстраций |
+| `OLX_RADARS_QT_BOT_TOKEN` | зарегистрировать бота при старте |
 | `QT_SCALE_FACTOR` | масштаб интерфейса (приоритет над настройкой в приложении) |
-| `RUST_LOG` | уровень журнала, по умолчанию `olx_radar=info` |
+| `RUST_LOG` | уровень журнала, по умолчанию `olx_radars_qt=info` |
 
 **Лицензия не выбрана**: файла LICENSE нет, в `Cargo.toml` стоит `publish = false`. Перед публикацией выберите лицензию.
 
@@ -95,5 +95,5 @@ XLSX (листы: «Объявления», «AI-анализ», «Истори�
 
 ## Разработка
 * `cargo test` — mock-серверы OLX/Telegram/AI, реальные фикстуры; `cargo test -- --ignored live` — настоящий OLX (только чтение).
-* Схема БД версионируется (`PRAGMA user_version`); перед обновлением создаётся копия `olx-radar.db.bak-vN` (миграция 012, загрузка, выполняется сама; её копия — `olx-radar.db.bak-v11`).
+* Схема БД версионируется (`PRAGMA user_version`); перед обновлением создаётся копия `olx-radars-qt.db.bak-vN` (миграция 012, загрузка, выполняется сама; её копия — `olx-radars-qt.db.bak-v11`).
 * Идеи и алгоритмы из открытых проектов MIT перечислены в `NOTICE`: nikuscs/olx-tracker, OLXRadar, olx-monitor, olx-mcp.

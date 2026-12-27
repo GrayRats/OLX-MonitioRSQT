@@ -344,7 +344,7 @@ impl OlxClient {
         } else {
             bail!("{}", crate::errors::http_message("Kaspi robots.txt", status, ""));
         };
-        let r = Arc::new(Robots::parse(&text, "olx-radar"));
+        let r = Arc::new(Robots::parse(&text, "olx-radars-qt"));
         self.robots.lock().unwrap_or_else(|e| e.into_inner()).insert(base.to_string(), r.clone());
         Ok(r)
     }
@@ -539,7 +539,7 @@ mod tests {
         let words = "k--%D0%B8%D0%B3%D1%80%D0%BE%D0%B2%D0%BE%D0%B9-%D0%BD%D0%BE%D1%83%D1%82%D0%B1%D1%83%D0%BA";
         let p = build_path(&full(), 3).unwrap();
         assert_eq!(p, format!("/shymkent/elektronika/computery/noutbuki/asus--143/hp--143/used--205/{words}/?page=3"));
-        assert!(safe_request(&p) && Robots::parse(include_str!("../../fixtures/kaspi-robots.txt"), "olx-radar").allowed(&p), "{p}");
+        assert!(safe_request(&p) && Robots::parse(include_str!("../../fixtures/kaspi-robots.txt"), "olx-radars-qt").allowed(&p), "{p}");
         assert_eq!(build_path(&Query { query: "iphone".into(), ..Default::default() }, 1).unwrap(), "/k--iphone/");
         assert!(build_path(&Query { city_id: Some(999_999), query: "x".into(), ..Default::default() }, 1).is_err(), "an unknown city is an error, not \"all cities\"");
         assert!(build_path(&Query { attrs: vec![("filter_enum_k1[0]".into(), "a/../b".into())], ..full() }, 1).is_err());
