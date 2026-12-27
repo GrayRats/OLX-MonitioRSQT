@@ -354,16 +354,16 @@ mod tests_tg {
     #[test]
     fn basic_token() {
         assert_eq!(
-            mask_telegram_tokens("token 8739021691:AAFRFT2EoNd0WkHBGwrCRZQK69azAf8yRUk ok"),
-            "token 8739021691:*** ok"
+            mask_telegram_tokens("token 1234567890:AAExample-Synthetic_Tokenxxxxxxxxxx ok"),
+            "token 1234567890:*** ok"
         );
     }
 
     #[test]
     fn token_in_url_preceded_by_letter() {
         assert_eq!(
-            mask_telegram_tokens("https://api.telegram.org/bot8739021691:AAFRFT2EoNd0WkHBGwrCRZQK69azAf8yRUk/sendMessage"),
-            "https://api.telegram.org/bot8739021691:***/sendMessage"
+            mask_telegram_tokens("https://api.telegram.org/bot1234567890:AAExample-Synthetic_Tokenxxxxxxxxxx/sendMessage"),
+            "https://api.telegram.org/bot1234567890:***/sendMessage"
         );
     }
 
@@ -376,8 +376,8 @@ mod tests_tg {
     #[test]
     fn cyrillic_text() {
         assert_eq!(
-            mask_telegram_tokens("Ошибка 8739021691:AAFRFT2EoNd0WkHBGwrCRZQK69azAf8yRUk конец"),
-            "Ошибка 8739021691:*** конец"
+            mask_telegram_tokens("Ошибка 1234567890:AAExample-Synthetic_Tokenxxxxxxxxxx конец"),
+            "Ошибка 1234567890:*** конец"
         );
     }
 
@@ -386,14 +386,14 @@ mod tests_tg {
         assert_eq!(mask_telegram_tokens("123456:shortsecret"), "123456:shortsecret");
         // 13-digit run: no 6..=12-digit maximal run inside it.
         assert_eq!(
-            mask_telegram_tokens("12345678901234:AAFRFT2EoNd0WkHBGwrCRZQK69azAf8yRUk"),
-            "12345678901234:AAFRFT2EoNd0WkHBGwrCRZQK69azAf8yRUk"
+            mask_telegram_tokens("12345678901234:AAExample-Synthetic_Tokenxxxxxxxxxx"),
+            "12345678901234:AAExample-Synthetic_Tokenxxxxxxxxxx"
         );
     }
 
     #[test]
     fn idempotent() {
-        let once = mask_telegram_tokens("https://api.telegram.org/bot8739021691:AAFRFT2EoNd0WkHBGwrCRZQK69azAf8yRUk/sendMessage");
+        let once = mask_telegram_tokens("https://api.telegram.org/bot1234567890:AAExample-Synthetic_Tokenxxxxxxxxxx/sendMessage");
         let twice = mask_telegram_tokens(&once);
         assert_eq!(once, twice);
     }
