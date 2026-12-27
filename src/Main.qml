@@ -429,8 +429,8 @@ ApplicationWindow {
                 IconButton { glyph: "pin"; text: tx("Статус"); tip: tx("Сменить статус выбранных объявлений"); onClicked: statusMenu.popup() }
                 IconButton { glyph: "copy"; text: ""; tip: tx("Скопировать ссылки выбранных объявлений"); onClicked: pane.issue("copy_links") }
                 IconButton { glyph: "external"; text: ""; tip: tx("Открыть ссылки выбранных объявлений в браузере"); onClicked: pane.issue("open_links") }
-                IconButton { glyph: "sparkle"; text: "AI"; tip: tx("AI сравнит выбранные объявления (от 2 до 6)"); enabled: pane.checkedCount >= 2 && pane.checkedCount <= 6 && !compareDlg.busy; onClicked: pane.issue("compare") }
-                IconButton { glyph: "list"; text: "AI"; tip: tx("Анализ до 20 объявлений"); Accessible.name: tip; onClicked: batchDlg.openFor(pane, pane.keys()) }
+                IconButton { glyph: "sparkle"; text: "AI 2–6"; tip: tx("AI сравнит выбранные объявления (от 2 до 6)"); enabled: pane.checkedCount >= 2 && pane.checkedCount <= 6 && !compareDlg.busy; onClicked: pane.issue("compare") }
+                IconButton { glyph: "list"; text: "AI 1–20"; tip: tx("Анализ до 20 объявлений"); Accessible.name: tip; onClicked: batchDlg.openFor(pane, pane.keys()) }
                 IconButton { glyph: "clock"; text: ""; tip: tx("История сравнений"); onClicked: historyDlg.openIt() }
                 IconButton { glyph: "send"; text: "TG"; tip: tx("Отправить выбранные объявления в Telegram-чат их поиска"); onClicked: pane.issue("send_tg") }
                 IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Удалить выбранные: они исчезнут из списков и поисков (вернуть можно в Настройках)"); onClicked: pane.askDelete() }
