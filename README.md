@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="docs/assets/banner.svg" alt="OLX-RadaRS-QT: a radar over a grid of listings" width="100%">
-</p>
-
 # OLX-RadaRS-QT
 
 **English** · [Русский](README.ru.md) · [Polski](README.pl.md)
