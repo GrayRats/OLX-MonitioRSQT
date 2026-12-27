@@ -583,7 +583,7 @@ impl Backend {
     #[qslot]
     fn load_more(&self, id: String) {
         let c = self.core.clone();
-        self.spawn_op("load_more", async move { c.load_more(id.parse()?).await });
+        self.spawn_op("load_more", async move { c.load_more(id.parse()?, 1).await });
     }
     /// Similar listings and the usual price: `refs_result("similar")`.
     #[qslot]

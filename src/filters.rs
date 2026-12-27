@@ -49,7 +49,30 @@ pub struct Filters {
 /// Upper bound for city × category requests per run (keeps polling polite).
 pub const MAX_COMBOS: usize = 12;
 
-/// Expand a search into API queries: every selected city × category (dedup happens on merge).
+/// The phrases of a query: separated by commas, without repeats.
+pub fn phrases(s: &crate::store::Search) -> Vec<String> {
+    let v = crate::text::split_phrases(&s.query);
+    if v.is_empty() { vec![String::new()] } else { v }
+}
+
+/// Readable names of the requests [`build_queries`] makes, in the same order.
+pub fn query_labels(s: &crate::store::Search) -> Vec<String> {
+    let f = &s.filters;
+    let names = |v: Vec<String>| if v.is_empty() { vec![String::new()] } else { v };
+    let cities = names(f.cities.iter().map(|c| c.name.clone()).collect());
+    let cats = names(f.categories.iter().map(|c| c.name.clone()).collect());
+    let mut out = vec![];
+    for p in phrases(s) {
+        for c in &cities {
+            for k in &cats {
+                out.push([p.as_str(), c, k].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" · "));
+            }
+        }
+    }
+    out
+}
+
+/// Expand a search into API queries: every phrase × city × category (dedup happens on merge).
 pub fn build_queries(s: &crate::store::Search) -> anyhow::Result<Vec<Query>> {
     let f = &s.filters;
     let cities: Vec<Option<i64>> = if !f.cities.is_empty() {
@@ -62,29 +85,33 @@ pub fn build_queries(s: &crate::store::Search) -> anyhow::Result<Vec<Query>> {
     } else {
         vec![s.category_id]
     };
-    if cities.len() * cats.len() > MAX_COMBOS {
-        anyhow::bail!("{}", crate::i18n::trf("слишком много комбинаций город × категория ({0}), максимум {1}", &[&(cities.len() * cats.len()), &MAX_COMBOS]));
+    let phrases = phrases(s);
+    let combos = phrases.len() * cities.len() * cats.len();
+    if combos > MAX_COMBOS {
+        anyhow::bail!("{}", crate::i18n::trf("слишком много запросов: фразы × города × категории = {0}×{1}×{2} = {3}, максимум {4}", &[&phrases.len(), &cities.len(), &cats.len(), &combos, &MAX_COMBOS]));
     }
     let mut out = vec![];
-    for c in &cities {
-        for k in &cats {
-            out.push(Query {
-                domain: s.domain.clone(),
-                query: s.query.clone(),
-                min_price: s.min_price,
-                max_price: s.max_price,
-                city_id: *c,
-                distance: if c.is_some() { s.distance } else { None },
-                category_id: *k,
-                region_id: if c.is_none() { f.region_id } else { None },
-                states: f.states.clone(),
-                seller: f.seller.clone(),
-                attrs: crate::olx::attrs::query_params(&f.attrs, *k),
-                category_path: None,
-                category_label: None,
-                // polling always reads newest-first, whatever sort the user picked
-                sort: Sort::Newest,
-            });
+    for p in &phrases {
+        for c in &cities {
+            for k in &cats {
+                out.push(Query {
+                    domain: s.domain.clone(),
+                    query: p.clone(),
+                    min_price: s.min_price,
+                    max_price: s.max_price,
+                    city_id: *c,
+                    distance: if c.is_some() { s.distance } else { None },
+                    category_id: *k,
+                    region_id: if c.is_none() { f.region_id } else { None },
+                    states: f.states.clone(),
+                    seller: f.seller.clone(),
+                    attrs: crate::olx::attrs::query_params(&f.attrs, *k),
+                    category_path: None,
+                    category_label: None,
+                    // polling always reads newest-first, whatever sort the user picked
+                    sort: Sort::Newest,
+                });
+            }
         }
     }
     Ok(out)
@@ -108,6 +135,25 @@ pub fn parse_pub_date(s: Option<&str>) -> Option<chrono::NaiveDate> {
         }
     }
     None
+}
+
+/// The date a listing counts by: published or renewed, whichever is later.
+pub fn listed_at(l: &Listing) -> Option<chrono::DateTime<chrono::Utc>> {
+    effective_date(l.created.as_deref(), l.refreshed.as_deref())
+}
+
+/// The later of the dates that can be read (RFC3339).
+pub fn effective_date(created: Option<&str>, refreshed: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+    let read = |s: Option<&str>| s.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&chrono::Utc));
+    read(created).max(read(refreshed))
+}
+
+/// Start of the wanted publication period, if there is one: results older than this need not be read.
+pub fn period_start(f: &Filters, now: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
+    let hours = f.published_within_h.and_then(chrono::Duration::try_hours).and_then(|h| now.checked_sub_signed(h));
+    // the day is the one of the ad's own time zone: one day of reserve
+    let from = parse_pub_date(f.published_from.as_deref()).and_then(|d| d.pred_opt()).and_then(|d| d.and_hms_opt(0, 0, 0)).map(|d| d.and_utc());
+    hours.max(from)
 }
 
 /// Is the publication period usable? A date that cannot be read must be reported, never ignored.
@@ -155,12 +201,14 @@ pub fn apply_client(items: Vec<Listing>, f: &Filters, exclude: &str, now: chrono
             if want_business.is_some_and(|biz| l.business.is_some_and(|b| b != biz)) {
                 return false;
             }
-            let created = l.created.as_deref().and_then(|c| chrono::DateTime::parse_from_rfc3339(c).ok());
-            if let (Some(h), Some(created)) = (f.published_within_h, created.as_ref())
-                && now - created.with_timezone(&chrono::Utc) > chrono::Duration::hours(h)
+            // a renewed ad counts by its renewal: that is also the date the site itself shows and orders by
+            let at = listed_at(l);
+            if let (Some(h), Some(at)) = (f.published_within_h, at)
+                && now - at > chrono::Duration::hours(h)
             {
                 return false;
             }
+            let created = [&l.created, &l.refreshed].into_iter().filter_map(|c| chrono::DateTime::parse_from_rfc3339(c.as_deref()?).ok()).max();
             let (from, to) = (parse_pub_date(f.published_from.as_deref()), parse_pub_date(f.published_to.as_deref()));
             match created.as_ref().map(|c| c.date_naive()) {
                 Some(d) if from.is_some_and(|f| d < f) || to.is_some_and(|t| d > t) => return false,
@@ -282,5 +330,44 @@ mod attr_tests {
         let mut s = crate::store::Search { domain: "olx.kz".into(), query: "x".into(), ..Default::default() };
         s.filters.categories = vec![CategoryRef { id: 44, name: "Phones".into() }];
         assert!(build_queries(&s).unwrap().iter().all(|q| q.attrs.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::*;
+
+    #[test]
+    fn effective_date_prefers_later() {
+        let dt = effective_date(
+            Some("2024-01-01T00:00:00Z"),
+            Some("2024-06-01T00:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(dt.to_rfc3339(), "2024-06-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn effective_date_created_later() {
+        let dt = effective_date(
+            Some("2025-01-01T00:00:00Z"),
+            Some("2024-01-01T00:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(dt.to_rfc3339(), "2025-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn effective_date_single_and_garbage() {
+        let dt = effective_date(Some("2024-01-01T00:00:00Z"), Some("not a date"))
+            .unwrap();
+        assert_eq!(dt.to_rfc3339(), "2024-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn effective_date_none_when_unparseable() {
+        assert_eq!(effective_date(None, None), None);
+        assert_eq!(effective_date(Some("junk"), None), None);
+        assert_eq!(effective_date(None, Some("")), None);
     }
 }

@@ -88,7 +88,6 @@
  "{0} (доступны: {1})": "{0} (dostępne: {1})",
  "город «{0}» ({1}) неизвестен для площадки {2}": "miasto „{0}” ({1}) jest nieznane w serwisie {2}",
  "категория «{0}» ({1}) неизвестна для площадки {2}": "kategoria „{0}” ({1}) jest nieznana w serwisie {2}",
- "пустой поисковый запрос": "puste zapytanie",
  "город «{0}» не найден на площадке {1}": "nie znaleziono miasta „{0}” w serwisie {1}",
  "площадка {0} не поддерживается": "serwis {0} nie jest obsługiwany",
  "категория {0} неизвестна для площадки {1}": "kategoria {0} jest nieznana w serwisie {1}",
@@ -155,7 +154,6 @@
  "Высокий риск затрат": "Wysokie ryzyko kosztów",
  "Объявлений": "Ogłoszeń",
  "Средняя цена (местная валюта)": "Średnia cena (waluta lokalna)",
- "слишком много комбинаций город × категория ({0}), максимум {1}": "zbyt wiele kombinacji miasto × kategoria ({0}), maksimum to {1}",
  "Сравнение готово": "Porównanie gotowe",
  "В очередь AI поставлено объявлений: {0}": "Do kolejki AI dodano ogłoszeń: {0}",
  "Чат добавлен": "Dodano czat",
@@ -979,7 +977,6 @@
  "«Та же модель» — совпали модель и все характеристики, указанные в обоих объявлениях. «Тот же товар» — вероятно, одно и то же объявление, размещённое повторно. Остальные просто похожи.": "„Ten sam model” — zgodne są model i wszystkie cechy podane w obu ogłoszeniach. „Ten sam produkt” — prawdopodobnie to samo ogłoszenie, dodane ponownie. Pozostałe są tylko podobne.",
  "Анализ уже выполняется": "Analiza już trwa",
  "Анализирую, результат появится в этом сообщении": "Analizuję, wynik pojawi się w tej wiadomości",
- "Больше объявлений нет": "Nie ma więcej ogłoszeń",
  "В сообщении — название со ссылкой, цена, оценка AI, город, состояние, главные характеристики и номер объявления. Чего нет в объявлении, того нет и в сообщении.": "W wiadomości są: nazwa z linkiem, cena, ocena AI, miasto, stan, główne cechy i numer ogłoszenia. Czego nie ma w ogłoszeniu, tego nie ma też w wiadomości.",
  "Во вкладке Telegram можно выбрать число фото (до двух), показ анализа и состав характеристик. Первыми идут характеристики, по которым настроен поиск.": "Na karcie Telegram można wybrać liczbę zdjęć (do dwóch), pokazywanie analizy i zestaw cech. Na początku są cechy, według których skonfigurowano wyszukiwanie.",
  "Вт": "W",
@@ -999,7 +996,6 @@
  "Категория «{0}» не найдена на площадке {1}": "Nie znaleziono kategorii „{0}” w serwisie {1}",
  "Кроме OLX можно искать на kaspi.kz (магазин) и obyavleniya.kaspi.kz (объявления). Выберите нужный сайт в диалоге поиска: поля, которых у площадки нет, скрыты.": "Oprócz OLX można szukać na kaspi.kz (sklep) i obyavleniya.kaspi.kz (ogłoszenia). Wybierz odpowiedni serwis w oknie wyszukiwania: pola, których serwis nie ma, są ukryte.",
  "Медиана рынка": "Mediana rynku",
- "На проверенных страницах подходящих объявлений нет, можно продолжить загрузку": "Na sprawdzonych stronach nie ma pasujących ogłoszeń, można kontynuować ładowanie",
  "Название поиска": "Nazwa wyszukiwania",
  "Не понял дату публикации «{0}»: нужен вид ДД/ММ/ГГГГ": "Nie rozumiem daty publikacji „{0}”: potrzebny format DD/MM/RRRR",
  "Не понял дату публикации: нужен вид ДД/ММ/ГГГГ": "Nie rozumiem daty publikacji: potrzebny format DD/MM/RRRR",
@@ -1086,5 +1082,8 @@
  "через запятую; пусто — все": "po przecinku; puste — wszystkie",
  "что искать: слова из объявления": "czego szukać: słowa z ogłoszenia",
  "текущий": "bieżący",
- "это объявление": "to ogłoszenie"
+ "это объявление": "to ogłoszenie",
+ "Загрузка продолжается в фоне": "Wczytywanie trwa w tle",
+ "Новых объявлений не найдено": "Nie znaleziono nowych ogłoszeń",
+ "слишком много запросов: фразы × города × категории = {0}×{1}×{2} = {3}, максимум {4}": "za dużo zapytań: frazy × miasta × kategorie = {0}×{1}×{2} = {3}, maksimum {4}"
 }

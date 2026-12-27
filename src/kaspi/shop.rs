@@ -5,7 +5,7 @@
 //! from page 2 on), the pages after that come from `…/pl/results`, whose `data` is the bare list of cards. A price range in
 //! the request is ignored by the server, so the price is checked here.
 use crate::olx::{Category, Listing, OlxClient, Page, Query, Sort};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use serde_json::Value;
 
 /// Astana (`kaspi.kz/shop/nur-sultan/`); the default when no city is chosen.
@@ -61,14 +61,19 @@ fn sort_param(s: Sort) -> &'static str {
 /// Query parameters of one page.
 pub fn params(q: &Query, page: u32) -> Vec<(String, String)> {
     let mut p = vec![
-        ("text".to_string(), q.query.clone()),
-        ("page".into(), page.to_string()),
+        ("page".to_string(), page.to_string()),
         ("c".into(), q.city_id.map_or_else(|| DEFAULT_CITY.to_string(), |c| c.to_string())),
         ("ui".into(), "d".into()),
         ("sort".into(), sort_param(q.sort).into()),
     ];
+    // an empty `text` makes the site answer with a redirect and no products
+    if !q.query.is_empty() {
+        p.push(("text".into(), q.query.clone()));
+    }
     if let Some(code) = q.category_id.and_then(category_code) {
-        p.push(("q".into(), format!(":category:{code}")));
+        // attribute rows carry their own `:<filter id>:<value>`
+        let attrs: String = q.attrs.iter().map(|(k, v)| format!(":{k}:{v}")).collect();
+        p.push(("q".into(), format!(":category:{code}{attrs}")));
     }
     p
 }
@@ -115,14 +120,14 @@ fn card_attrs(c: &Value) -> Vec<(String, String)> {
 }
 
 pub fn parse_cards(body: &str) -> Result<Vec<Listing>> {
-    Ok(parse_page(body)?.0)
+    Ok(parse_page(body)?.items)
 }
 
-/// The usable cards of a page and how many cards it had in total.
-fn parse_page(body: &str) -> Result<(Vec<Listing>, usize)> {
+/// The usable cards of a page; `read` counts all cards it had.
+fn parse_page(body: &str) -> Result<Page> {
     let v: Value = serde_json::from_str(body).map_err(|e| anyhow!("{}: {e}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
     let cards = v["data"]["cards"].as_array().or_else(|| v["data"].as_array()).ok_or_else(|| anyhow!("{}", crate::i18n::tr("неожиданный ответ OLX (формат API мог измениться)")))?;
-    let items = cards
+    let items: Vec<Listing> = cards
         .iter()
         .filter_map(|c| {
             let id = c["id"].as_i64().or_else(|| c["id"].as_str()?.parse().ok())?;
@@ -140,6 +145,7 @@ fn parse_page(body: &str) -> Result<(Vec<Listing>, usize)> {
                 address: None,
                 // when the product appeared in the catalogue: tells a new product from an old one that moved up
                 created: c["createdTime"].as_str().filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()).map(str::to_string),
+                refreshed: None,
                 photos: photo.iter().cloned().collect(),
                 photo,
                 promoted: false,
@@ -152,7 +158,7 @@ fn parse_page(body: &str) -> Result<(Vec<Listing>, usize)> {
             })
         })
         .collect();
-    Ok((items, cards.len()))
+    Ok(Page { read: cards.len() as u32, total: v["data"]["total"].as_u64(), items, ..Default::default() })
 }
 
 /// Is the price inside the wanted range? A card without a price is kept: it cannot be judged.
@@ -170,17 +176,18 @@ impl OlxClient {
         let build = || self.http.get(&url).query(&query).header("Accept", "application/json").header("Referer", "https://kaspi.kz/shop/search/");
         let (status, body) = self.get_text(&q.domain, build).await.map_err(|e| super::net_error("Kaspi Shop", e))?;
         if status.as_u16() == 429 {
-            bail!("{}", crate::i18n::tr("Kaspi Shop отклонил запрос (429): слишком частые запросы или адрес не из Казахстана. Обход блокировки не применяется"));
+            return Err(crate::errors::HttpError::new(status, crate::i18n::tr("Kaspi Shop отклонил запрос (429): слишком частые запросы или адрес не из Казахстана. Обход блокировки не применяется")).into());
         }
         if status.as_u16() == 400 && page > 0 {
             return Ok(Page::default()); // the server has no such page: the results end here
         }
         if !status.is_success() {
-            bail!("{}", crate::errors::http_message("Kaspi Shop", status, &body));
+            return Err(crate::errors::HttpError::new(status, crate::errors::http_message("Kaspi Shop", status, &body)).into());
         }
-        let (mut items, raw) = parse_page(&body)?;
-        items.retain(|l| price_fits(l, q));
-        Ok(Page { items, next: (raw > 0).then_some((page + 1) * PAGE_SIZE) })
+        let mut p = parse_page(&body)?;
+        p.items.retain(|l| price_fits(l, q));
+        p.next = (p.read > 0).then_some((page + 1) * PAGE_SIZE);
+        Ok(p)
     }
 }
 

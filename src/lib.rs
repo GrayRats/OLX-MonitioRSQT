@@ -12,6 +12,7 @@ pub mod icons;
 pub mod images;
 pub mod kaspi;
 pub mod listings;
+pub mod loader;
 pub mod netinfo;
 pub mod notify;
 pub mod verdict;
