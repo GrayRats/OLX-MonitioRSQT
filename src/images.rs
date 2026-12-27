@@ -64,11 +64,7 @@ pub fn is_public_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
-        return false;
-    }
-
-    true
+    unbracketed.parse::<std::net::IpAddr>().is_err()
 }
 
 /// A URL that is safe to hand to Qt or to Telegram, normalised; `None` for anything else.

@@ -528,7 +528,8 @@ impl Store {
             if excluded {
                 continue; // deleted by the user: no refresh, no alert
             }
-            let existing: Option<(Option<f64>, i64, Option<String>, Option<String>)> = tx
+            type Known = (Option<f64>, i64, Option<String>, Option<String>);
+            let existing: Option<Known> = tx
                 .query_row(
                     "SELECT price,notified,last_seen,attrs FROM listings WHERE search_id=?1 AND listing_id=?2",
                     params![search.id, l.id],

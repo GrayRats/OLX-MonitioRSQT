@@ -278,7 +278,7 @@ mod tests {
         let ev = crate::diag::last_event().expect("the failure was recorded");
         assert_eq!((ev.category.as_str(), ev.kind.as_str(), ev.status, ev.stage.as_str()), ("telegram", "tg_blocked", Some(403), "sendMessage"));
         assert!(ev.endpoint.contains("/bot***/sendMessage") && !ev.endpoint.contains("AAAA"), "{}", ev.endpoint);
-        assert!(ev.response.contains("bot was blocked by the user") && ev.steps.len() >= 1);
+        assert!(ev.response.contains("bot was blocked by the user") && !ev.steps.is_empty());
         // nothing is listening: a network failure, not an API one
         let down = Telegram::new(Some("http://127.0.0.1:9".into())).unwrap();
         assert!(down.send("1:TOKEN", 5, "hi").await.is_err());

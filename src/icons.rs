@@ -117,14 +117,14 @@ fn check_path(d: &str) -> Result<(), String> {
                     if rel { (x + ex, y + ey) } else { (ex, ey) }
                 }
             };
-            if cmd.to_ascii_uppercase() == 'A' && (a[3] != 0.0 && a[3] != 1.0 || a[4] != 0.0 && a[4] != 1.0) {
+            if cmd.eq_ignore_ascii_case(&'A') && (a[3] != 0.0 && a[3] != 1.0 || a[4] != 0.0 && a[4] != 1.0) {
                 return Err("arc flags must be 0 or 1".into());
             }
             if !(-0.5..=24.5).contains(&nx) || !(-0.5..=24.5).contains(&ny) {
                 return Err(format!("point ({nx:.1}, {ny:.1}) is outside the 24×24 grid"));
             }
             (x, y) = (nx, ny);
-            if cmd.to_ascii_uppercase() == 'M' && k == 0 {
+            if cmd.eq_ignore_ascii_case(&'M') && k == 0 {
                 (sx, sy) = (x, y);
             }
         }
