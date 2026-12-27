@@ -1091,5 +1091,8 @@
  "Kaspi Shop: это не ссылка на товар": "Kaspi Shop: this is not a product link",
  "Эти данные есть только у товаров Kaspi Магазина": "Only Kaspi Shop products have this data",
  "Автономный режим: запросы к площадкам отключены": "Offline mode: requests to the marketplaces are switched off",
- "{0}: список характеристик не получен (формат ответа мог измениться)": "{0}: the attribute list was not received (the response format may have changed)"
+ "{0}: список характеристик не получен (формат ответа мог измениться)": "{0}: the attribute list was not received (the response format may have changed)",
+ "цена на {0} % ниже обычной: проверьте состояние, комплектность и продавца": "price is {0}% below usual: check the condition, what is included and the seller",
+ "цена на {0} % выше обычной": "price is {0}% above usual",
+ "цена на {0} % ниже медианы, объявлений для сравнения: {1}": "price is {0}% below the median, listings compared: {1}"
 }

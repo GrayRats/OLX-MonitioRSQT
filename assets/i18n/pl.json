@@ -1091,5 +1091,8 @@
  "Kaspi Shop: это не ссылка на товар": "Kaspi Shop: to nie jest link do produktu",
  "Эти данные есть только у товаров Kaspi Магазина": "Te dane mają tylko produkty Kaspi Sklepu",
  "Автономный режим: запросы к площадкам отключены": "Tryb offline: zapytania do serwisów są wyłączone",
- "{0}: список характеристик не получен (формат ответа мог измениться)": "{0}: nie udało się pobrać listy cech (format odpowiedzi mógł się zmienić)"
+ "{0}: список характеристик не получен (формат ответа мог измениться)": "{0}: nie udało się pobrać listy cech (format odpowiedzi mógł się zmienić)",
+ "цена на {0} % ниже обычной: проверьте состояние, комплектность и продавца": "cena o {0}% niższa niż zwykle: sprawdź stan, zestaw i sprzedawcę",
+ "цена на {0} % выше обычной": "cena o {0}% wyższa niż zwykle",
+ "цена на {0} % ниже медианы, объявлений для сравнения: {1}": "cena o {0}% niższa od mediany, ogłoszeń do porównania: {1}"
 }

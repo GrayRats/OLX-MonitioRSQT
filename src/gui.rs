@@ -602,6 +602,22 @@ impl Backend {
             Err(e) => serde_json::json!({"phrases": [], "requests": [], "count": 0, "max": crate::filters::MAX_COMBOS, "error": e.to_string()}).to_string(),
         }
     }
+    /// Prices of the chosen listings (`{"keys": […]}`) or of whole searches (`{"searches": […]}`, empty = all):
+    /// `refs_result("market")` with [`crate::sml::market::Overview`].
+    #[qslot]
+    fn market(&self, request_json: String) {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Request {
+            searches: Vec<i64>,
+            keys: Vec<String>,
+        }
+        let c = self.core.clone();
+        self.spawn_refs("market", async move {
+            let r: Request = serde_json::from_str(&request_json)?;
+            Ok(c.market(r.searches, r.keys).await?.to_string())
+        });
+    }
     /// Filters without what the marketplace or the chosen categories do not have:
     /// `refs_result("fit_filters")` with `{filters, removed: [names]}`.
     #[qslot]

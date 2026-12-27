@@ -75,3 +75,6 @@ pub(super) fn is_brand_attr(name: &str) -> bool {
 pub(super) fn is_year_attr(name: &str) -> bool {
     ["год", "рік", "rok"].iter().any(|x| name.contains(x))
 }
+pub(super) const COMPUTER: &[&str] = &["ноутбук", "компьютер", "комп", "пк", "системник", "моноблок", "laptop", "notebook", "komputer", "комп'ютер", "pc"];
+/// A title starting with one of these sells something for the device, not the device.
+pub(super) const ADD_ONS: &[&str] = &["игра", "игры", "диск", "диски", "джойстик", "джойстики", "геймпад", "геймпады", "dualsense", "dualshock", "гра", "ігри", "gra", "gry", "pad"];

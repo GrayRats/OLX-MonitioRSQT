@@ -227,6 +227,21 @@ impl Core {
         Ok(json!({"this": pack(count(&chosen, None)?), "all_sources": pack(count(&related, None)?), "sources": sources, "loading": loading}))
     }
 
+    /// Price statistics (see [`crate::sml::market`]) of the chosen listings, or of everything the given searches hold (none = all).
+    pub async fn market(&self, searches: Vec<i64>, keys: Vec<String>) -> Result<serde_json::Value> {
+        let store = self.store.clone();
+        let overview = tokio::task::spawn_blocking(move || -> Result<_> {
+            let rows = if keys.is_empty() {
+                store.query_listings_all(&crate::listings::ListingFilter { search_ids: searches, ..Default::default() })?
+            } else {
+                crate::bulk::rows(&store, &keys).0
+            };
+            Ok(crate::sml::market::overview(&rows))
+        })
+        .await??;
+        Ok(serde_json::to_value(overview)?)
+    }
+
     /// What a search would ask for, before it is saved: one label per request, their number, and what is wrong with it.
     pub fn plan(&self, i: &SearchInput) -> serde_json::Value {
         let s = Search { domain: i.domain.clone(), query: i.query.clone(), min_price: i.min_price, max_price: i.max_price, filters: i.filters.clone(), ..Default::default() };
