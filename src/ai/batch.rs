@@ -183,7 +183,7 @@ impl Store {
         } else if row.ai.as_ref().is_some_and(|a| not_older(&a.analyzed_at, created_at)) {
             ("done", None)
         } else if e.cancelled {
-            ("failed", Some(crate::i18n::tr("Анализ отменён")))
+            ("cancelled", Some(crate::i18n::tr("Анализ отменён")))
         } else if let Some(j) = active {
             (if j.1 == "running" { "running" } else { "queued" }, None)
         } else if let Some(j) = failed {
@@ -238,6 +238,7 @@ impl Store {
             "total": b.entries.len(),
             "done": n("done"),
             "failed": n("failed"),
+            "cancelled": n("cancelled"),
             "cached": n("cached"),
             "running": n("running"),
             "queued": n("queued"),
@@ -293,7 +294,7 @@ impl Store {
         let mut failed = vec![];
         for (i, e) in b.entries.iter().enumerate() {
             match self.batch_state(e, &b.created_at) {
-                Ok(s) if s.status == "failed" => failed.push(i),
+                Ok(s) if matches!(s.status, "failed" | "cancelled") => failed.push(i),
                 Ok(_) => {}
                 Err(err) => tracing::warn!("ai: batch {id}, {}: {err}", e.key),
             }
@@ -548,10 +549,10 @@ mod tests {
         st.ai_claim_next().unwrap(); // listing 2 is running
         st.ai_enqueue_for("olx.pl", 3, "button", Some(7)).unwrap(); // a chat waits for listing 3
         assert_eq!(st.batch_cancel(b).unwrap(), 0, "1 done, 2 running, 3 asked by a chat, 4 wanted by the other batch");
-        assert_eq!(statuses(&st, b), ["done", "running", "queued", "failed"]);
+        assert_eq!(statuses(&st, b), ["done", "running", "queued", "cancelled"]);
         assert_eq!(statuses(&st, second), ["queued", "queued"]);
         assert_eq!(st.batch_cancel(second).unwrap(), 2, "the shared job passed to the second batch");
-        assert_eq!(statuses(&st, second), ["failed", "failed"]);
+        assert_eq!(statuses(&st, second), ["cancelled", "cancelled"]);
         assert_eq!(st.batch_status(second).unwrap()["rows"][0]["error"], "Анализ отменён");
         assert_eq!(queued(&st), 1, "only the chat's job is left");
         assert_eq!(st.batch_retry_failed(second).unwrap(), 2);
@@ -561,7 +562,7 @@ mod tests {
         st.ai_enqueue("olx.pl", 1, "new").unwrap();
         let b = st.batch_start(&keys([1, 2]), "t", false).unwrap();
         assert_eq!(st.batch_cancel(b).unwrap(), 1);
-        assert_eq!((statuses(&st, b), queued(&st)), (vec!["queued".to_string(), "failed".to_string()], 1));
+        assert_eq!((statuses(&st, b), queued(&st)), (vec!["queued".to_string(), "cancelled".to_string()], 1));
     }
 
     #[tokio::test]

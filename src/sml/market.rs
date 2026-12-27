@@ -404,6 +404,16 @@ fn judge(group: &[&Item], prices: &[f64], currency: &str, state: Option<&str>, b
     }
 }
 
+/// The first `max` of every currency and condition, so that a large segment does not push out the others.
+fn keep_per_segment<T>(v: &mut Vec<T>, max: usize, segment: impl Fn(&T) -> (String, Option<String>)) {
+    let mut kept: BTreeMap<(String, Option<String>), usize> = BTreeMap::new();
+    v.retain(|x| {
+        let n = kept.entry(segment(x)).or_default();
+        *n += 1;
+        *n <= max
+    });
+}
+
 /// Price statistics of stored listings by currency, condition and model. Local only.
 pub fn overview(rows: &[Row]) -> Overview {
     let mut seen = HashSet::new();
@@ -470,9 +480,9 @@ pub fn overview(rows: &[Row]) -> Overview {
         }
     }
     models.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| (&a.name, &a.currency, &a.state, &a.keys).cmp(&(&b.name, &b.currency, &b.state, &b.keys))));
-    models.truncate(MAX_MODELS);
+    keep_per_segment(&mut models, MAX_MODELS, |m| (m.currency.clone(), m.state.clone()));
     best.sort_by(|a: &Deal, b| a.percent.cmp(&b.percent).then_with(|| a.key.cmp(&b.key)));
-    best.truncate(MAX_BEST);
+    keep_per_segment(&mut best, MAX_BEST, |d| (d.currency.clone(), d.state.clone()));
     suspicious.sort_by(|a: &Deal, b| b.percent.abs().cmp(&a.percent.abs()).then_with(|| a.key.cmp(&b.key)));
 
     let mut segments: Vec<Segment> = segments
@@ -510,6 +520,14 @@ mod overview_tests {
         let o = overview(&[]);
         assert_eq!((o.listings, o.priced, o.without_price, o.duplicates), (0, 0, 0, 0));
         assert!(o.segments.is_empty() && o.models.is_empty() && o.best.is_empty() && o.suspicious.is_empty());
+    }
+
+    #[test]
+    fn a_large_segment_does_not_push_out_a_small_one() {
+        let mut v: Vec<(&str, u8)> = (0..5).map(|i| ("KZT", i)).collect();
+        v.push(("USD", 9));
+        keep_per_segment(&mut v, 2, |x| (x.0.into(), None));
+        assert_eq!(v, [("KZT", 0), ("KZT", 1), ("USD", 9)]);
     }
 
     #[test]

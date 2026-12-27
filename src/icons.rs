@@ -11,7 +11,7 @@ macro_rules! icons {
 
 icons![
     "plus", "x", "check", "refresh", "play", "pause", "edit", "trash", "search", "list", "sparkle", "send", "sliders", "external", "download", "columns", "star", "star-fill", "copy",
-    "image", "filter", "save", "chevron-down", "chevron-up", "clock", "undo", "chat", "zoom-in", "alert", "info", "pin",
+    "image", "filter", "save", "chevron-down", "chevron-up", "clock", "undo", "chat", "zoom-in", "alert", "info", "pin", "chart",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

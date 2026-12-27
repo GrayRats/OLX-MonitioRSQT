@@ -341,6 +341,7 @@ ApplicationWindow {
             IconButton { glyph: "undo"; text: ""; tip: tx("Сбросить все фильтры"); onClicked: pane.resetFilters() }
             IconButton { glyph: "columns"; text: ""; tip: tx("Выбрать столбцы таблицы и их порядок"); onClicked: colDlg.openIt(pane) }
             IconButton { glyph: "download"; text: ""; tip: tx("Экспортировать объявления в XLSX или CSV"); onClicked: exportDlg.openIt(pane, false) }
+            IconButton { glyph: "chart"; text: ""; tip: tx("Цены по объявлениям"); Accessible.name: tip; onClicked: marketDlg.openFor(pane, searchBox.currentIndex > 0 ? root.appState.searches[searchBox.currentIndex - 1].id : pane.searchId) }
         }
 
         // bulk action bar: appears as soon as anything is ticked
@@ -368,6 +369,7 @@ ApplicationWindow {
                 IconButton { glyph: "copy"; text: ""; tip: tx("Скопировать ссылки выбранных объявлений"); onClicked: pane.issue("copy_links") }
                 IconButton { glyph: "external"; text: ""; tip: tx("Открыть ссылки выбранных объявлений в браузере"); onClicked: pane.issue("open_links") }
                 IconButton { glyph: "sparkle"; text: "AI"; tip: tx("AI сравнит выбранные объявления (от 2 до 6)"); enabled: pane.checkedCount >= 2 && pane.checkedCount <= 6 && !compareDlg.busy; onClicked: pane.issue("compare") }
+                IconButton { glyph: "list"; text: "AI"; tip: tx("Анализ до 20 объявлений"); Accessible.name: tip; onClicked: batchDlg.openFor(pane, pane.keys()) }
                 IconButton { glyph: "clock"; text: ""; tip: tx("История сравнений"); onClicked: historyDlg.openIt() }
                 IconButton { glyph: "send"; text: "TG"; tip: tx("Отправить выбранные объявления в Telegram-чат их поиска"); onClicked: pane.issue("send_tg") }
                 IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Удалить выбранные: они исчезнут из списков и поисков (вернуть можно в Настройках)"); onClicked: pane.askDelete() }
@@ -725,6 +727,9 @@ ApplicationWindow {
                 if (!ok) { root.statusOk = false; root.status = json }
             } else if (kind === "similar") card.showSimilar(ok, json)
             else if (kind === "product" || kind === "reviews" || kind === "offers") card.showPart(kind, ok, json)
+            else if (kind === "market") marketDlg.answer(ok, json)
+            else if (kind === "batch_started") batchDlg.started(ok, json)
+            else if (kind === "batch") batchDlg.answer(ok, json)
         }
     }
     Component.onCompleted: {
@@ -3647,6 +3652,631 @@ ApplicationWindow {
                 }
             }
             Label { anchors.centerIn: parent; visible: historyDlg.items.length === 0; opacity: 0.6; text: tx("Сравнений пока нет") }
+        }
+    }
+
+    // ------------------------------------------------ prices of the collected listings (no AI, no conclusions about deals)
+    Dialog {
+        id: marketDlg
+        title: tx("Рынок")
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(1040, root.width - 40)
+        height: Math.min(760, root.height - 40)
+        property var pane: null
+        property var o: null              // answer of Backend.market
+        property bool busy: false
+        property string error: ""
+        property int pending: 0
+        property int segment: 0
+        property string sortKey: "count"
+        property bool sortDesc: true
+        property int modelsShown: 20
+        property int bestShown: 20
+        property int oddShown: 20
+        readonly property var segments: o ? o.segments : []
+        readonly property var seg: segments[segment] || null
+        function inSegment(x) { return seg !== null && x.currency === seg.currency && x.state === seg.state }
+        readonly property var models: {
+            if (!o) return []
+            const q = modelFilter.text.trim().toLowerCase()
+            const list = o.models.filter(m => inSegment(m) && (q === "" || m.name.toLowerCase().indexOf(q) >= 0))
+            const value = m => sortKey === "count" ? m.count : (m.count >= 5 ? m.stats.median : null)
+            const sign = sortDesc ? -1 : 1
+            // a median of too few listings is not shown, so it cannot take part in the order
+            return list.sort((a, b) => value(a) === null ? (value(b) === null ? 0 : 1) : value(b) === null ? -1 : sign * (value(a) - value(b)))
+        }
+        readonly property var best: o ? o.best.filter(d => inSegment(d)) : []
+        readonly property var odd: o ? o.suspicious.filter(d => inSegment(d)) : []
+
+        /// `searchId` = the search the pane is filtered to, 0 = all of them
+        function openFor(p, searchId) {
+            pane = p; o = null; error = ""
+            let req = { searches: searchId > 0 ? [searchId] : [] }
+            if (p.checkedCount > 0) req = { keys: p.keys() }
+            // favourites are not a search: send what the tab shows, and nothing at all rather than "everything"
+            else if (p.favoritesOnly) { const k = p.viewKeys(); req = k.length > 0 ? { keys: k } : null }
+            open()
+            if (req === null) { o = { listings: 0, priced: 0, without_price: 0, duplicates: 0, segments: [], models: [], best: [], suspicious: [] }; return }
+            busy = true; pending += 1
+            Backend.market(JSON.stringify(req))
+        }
+        function answer(ok, json) {
+            pending = Math.max(0, pending - 1)
+            if (pending > 0) return          // an older request: the newest answer is still on its way
+            busy = false
+            if (!ok) { error = json; return }
+            segment = 0; modelFilter.text = ""; modelsShown = 20; bestShown = 20; oddShown = 20
+            o = JSON.parse(json)
+            marketScroll.ScrollBar.vertical.position = 0
+        }
+        function sortBy(k) { if (sortKey === k) sortDesc = !sortDesc; else { sortKey = k; sortDesc = k === "count" } }
+        function money(v, currency) { return root.priceText(Math.round(v), currency) }
+        function stateName(s) { return s === "new" ? tx("Новые") : s === "used" ? tx("Б/у") : tx("Состояние не указано") }
+        function openCard(key) { card.openFor(pane, key) }
+        // keyboard focus must not leave the visible part
+        function reveal(item) {
+            const f = marketScroll.contentItem
+            const y = item.mapToItem(f.contentItem, 0, 0).y
+            if (y < f.contentY) f.contentY = y
+            else if (y + item.height > f.contentY + f.height) f.contentY = y + item.height - f.height
+        }
+
+        component MarketPlainTip: ToolTip {
+            id: mtip
+            delay: 400
+            width: Math.min(implicitWidth, 440)
+            contentItem: Text { text: mtip.text; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.th.text }
+        }
+        component MarketCell: Label { textFormat: Text.PlainText; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter }
+        component Line: ItemDelegate {
+            id: mline
+            property string tipText: ""
+            focusPolicy: Qt.StrongFocus
+            padding: 6
+            Keys.onReturnPressed: clicked()
+            Keys.onEnterPressed: clicked()
+            onActiveFocusChanged: if (activeFocus) marketDlg.reveal(mline)
+            background: Rectangle { color: mline.hovered ? Qt.alpha(root.th.highlight, 0.14) : root.th.base; border.color: mline.visualFocus ? root.th.highlight : root.th.mid; border.width: mline.visualFocus ? 2 : 1; radius: 3 }
+            MarketPlainTip { visible: (mline.hovered || mline.visualFocus) && mline.tipText !== ""; text: mline.tipText }
+        }
+        component Head: AbstractButton {
+            id: mhead
+            property string key: ""
+            focusPolicy: Qt.StrongFocus
+            Keys.onReturnPressed: clicked()
+            onClicked: marketDlg.sortBy(key)
+            Accessible.name: text
+            contentItem: Label { text: mhead.text + (marketDlg.sortKey === mhead.key ? (marketDlg.sortDesc ? " ▼" : " ▲") : ""); font.bold: true; elide: Text.ElideRight; horizontalAlignment: Text.AlignRight; color: root.th.text }
+            background: Rectangle { color: "transparent"; border.color: mhead.visualFocus ? root.th.highlight : "transparent"; border.width: 2; radius: 3 }
+        }
+        component Deals: ColumnLayout {
+            id: deals
+            property var list: []
+            property int shown: 20
+            property string heading: ""
+            property bool withReason: false
+            signal more()
+            spacing: 4
+            Label { Layout.topMargin: 8; font.bold: true; font.pixelSize: 16; text: deals.heading + (deals.list.length > 0 ? " (" + deals.list.length + ")" : "") }
+            Label { visible: deals.list.length === 0; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.muted; text: root.tx("Таких объявлений нет. Нужно не меньше 5 сопоставимых объявлений одной модели") }
+            Repeater {
+                model: deals.list.slice(0, deals.shown)
+                delegate: Line {
+                    id: dealLine
+                    required property var modelData
+                    Layout.fillWidth: true
+                    tipText: modelData.title
+                    Accessible.name: modelData.title
+                    onClicked: marketDlg.openCard(modelData.key)
+                    contentItem: ColumnLayout {
+                        spacing: 2
+                        RowLayout {
+                            spacing: 8
+                            MarketCell { Layout.fillWidth: true; Layout.minimumWidth: 0; text: dealLine.modelData.title }
+                            MarketCell { Layout.preferredWidth: 120; horizontalAlignment: Text.AlignRight; font.bold: true; text: marketDlg.money(dealLine.modelData.price, dealLine.modelData.currency) }
+                            MarketCell { Layout.preferredWidth: 190; horizontalAlignment: Text.AlignRight; text: root.tx("медиана") + " " + marketDlg.money(dealLine.modelData.median, dealLine.modelData.currency) }
+                            MarketCell { Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight; font.bold: true; color: dealLine.modelData.percent < 0 ? root.th.good : root.th.bad; text: (dealLine.modelData.percent > 0 ? "+" : "−") + Math.abs(dealLine.modelData.percent) + " %" }
+                        }
+                        MarketCell { visible: !deals.withReason; Layout.fillWidth: true; font.pixelSize: 12; color: root.th.muted; text: root.tx("объявлений для сравнения") + ": " + dealLine.modelData.count }
+                        Label { visible: deals.withReason; Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText; font.pixelSize: 12; color: root.th.warn; text: dealLine.modelData.reason + " · " + root.tx("объявлений для сравнения") + ": " + dealLine.modelData.count }
+                    }
+                }
+            }
+            IconButton { visible: deals.list.length > deals.shown; glyph: "chevron-down"; text: root.tx("Показать ещё"); onClicked: deals.more() }
+        }
+
+        footer: DialogButtonBox {
+            IconButton { glyph: "check"; highlighted: true; text: tx("Закрыть"); DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole; onClicked: marketDlg.close() }
+        }
+        contentItem: ColumnLayout {
+            spacing: 8
+            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; font.bold: true; color: root.th.info; text: tx("По объявлениям, а не по сделкам") }
+            Label {
+                visible: marketDlg.o !== null
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: marketDlg.o ? tx("Объявлений") + ": " + marketDlg.o.listings + "  ·  " + tx("с ценой") + ": " + marketDlg.o.priced + "  ·  "
+                    + tx("без цены") + ": " + marketDlg.o.without_price + "  ·  " + tx("повторов убрано") + ": " + marketDlg.o.duplicates : ""
+            }
+            RowLayout {
+                visible: marketDlg.busy
+                BusyIndicator { running: marketDlg.busy; implicitWidth: 22; implicitHeight: 22 }
+                Label { text: tx("Считаем цены…") }
+            }
+            Label { visible: marketDlg.error !== ""; Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: root.th.bad; text: "⚠ " + marketDlg.error }
+            Label { visible: marketDlg.o !== null && marketDlg.segments.length === 0; Layout.fillWidth: true; wrapMode: Text.Wrap; text: tx("Нет объявлений с ценой: сравнивать нечего") }
+            ScrollView {
+                id: marketScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: availableWidth
+                clip: true
+                ColumnLayout {
+                    width: marketScroll.availableWidth - 14
+                    visible: marketDlg.seg !== null
+                    spacing: 6
+                    RowLayout {
+                        spacing: 8
+                        Label { text: tx("Группа") }
+                        ComboBox {
+                            implicitHeight: 36
+                            Layout.preferredWidth: 320
+                            Accessible.name: tx("Группа")
+                            model: marketDlg.segments.map(s => marketDlg.stateName(s.state) + " · " + s.currency + " · " + s.stats.count)
+                            currentIndex: marketDlg.segment
+                            onActivated: function (i) { marketDlg.segment = i; marketDlg.modelsShown = 20; marketDlg.bestShown = 20; marketDlg.oddShown = 20 }
+                        }
+                    }
+                    Label {
+                        visible: marketDlg.seg !== null && marketDlg.seg.stats.count < 5
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        color: root.th.warn
+                        text: marketDlg.seg ? tx("Мало данных: объявлений в группе") + " " + marketDlg.seg.stats.count + ", " + tx("для выводов нужно не меньше 5") : ""
+                    }
+                    Flow {
+                        visible: marketDlg.seg !== null && marketDlg.seg.stats.count >= 5
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Repeater {
+                            model: {
+                                const s = marketDlg.seg
+                                if (!s) return []
+                                const m = v => marketDlg.money(v, s.currency)
+                                const list = [[tx("Средняя"), m(s.stats.mean)], [tx("Медиана"), m(s.stats.median)], [tx("Минимум"), m(s.stats.min)], [tx("Максимум"), m(s.stats.max)]]
+                                if (s.common) list.push([tx("Чаще всего"), Math.round(s.common.from).toLocaleString(Qt.locale("ru_RU"), "f", 0) + " – " + m(s.common.to)])
+                                return list
+                            }
+                            delegate: Rectangle {
+                                required property var modelData
+                                width: figure.implicitWidth + 24
+                                height: figure.implicitHeight + 12
+                                radius: 4
+                                color: root.th.alt
+                                Column {
+                                    id: figure
+                                    anchors.centerIn: parent
+                                    Label { text: modelData[0]; font.pixelSize: 12; color: root.th.muted }
+                                    Label { text: modelData[1]; font.bold: true; font.pixelSize: 16 }
+                                }
+                            }
+                        }
+                    }
+                    // histogram
+                    Item {
+                        id: histogram
+                        readonly property var bins: marketDlg.seg && marketDlg.seg.stats.count >= 5 ? marketDlg.seg.bins : []
+                        readonly property int peak: bins.reduce((a, b) => Math.max(a, b.count), 1)
+                        visible: bins.length > 0
+                        Layout.fillWidth: true
+                        implicitHeight: 150
+                        Row {
+                            anchors.fill: parent
+                            spacing: 4
+                            Repeater {
+                                model: histogram.bins
+                                delegate: Item {
+                                    id: bin
+                                    required property var modelData
+                                    readonly property bool common: !!marketDlg.seg && !!marketDlg.seg.common && marketDlg.seg.common.from === modelData.from
+                                    readonly property string range: Math.round(modelData.from).toLocaleString(Qt.locale("ru_RU"), "f", 0) + " – " + marketDlg.money(modelData.to, marketDlg.seg ? marketDlg.seg.currency : "")
+                                    width: (histogram.width - 4 * (histogram.bins.length - 1)) / histogram.bins.length
+                                    height: histogram.height
+                                    activeFocusOnTab: true
+                                    onActiveFocusChanged: if (activeFocus) marketDlg.reveal(bin)
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: range + ": " + modelData.count
+                                    Rectangle {
+                                        id: bar
+                                        anchors.bottom: parent.bottom
+                                        width: parent.width
+                                        height: bin.modelData.count === 0 ? 1 : Math.max(3, (parent.height - 20) * bin.modelData.count / histogram.peak)
+                                        radius: 2
+                                        color: bin.common ? root.th.highlight : Qt.alpha(root.th.highlight, 0.45)
+                                        border.width: bin.activeFocus ? 2 : 0
+                                        border.color: root.th.text
+                                    }
+                                    Label { anchors.bottom: bar.top; anchors.horizontalCenter: parent.horizontalCenter; text: bin.modelData.count; font.pixelSize: 12; font.bold: bin.common }
+                                    HoverHandler { id: binHover }
+                                    MarketPlainTip { visible: binHover.hovered || bin.activeFocus; text: bin.range + (bin.common ? " · " + root.tx("чаще всего") : "") }
+                                }
+                            }
+                        }
+                    }
+                    RowLayout {
+                        visible: histogram.visible
+                        Label { font.pixelSize: 12; color: root.th.muted; text: histogram.bins.length > 0 ? marketDlg.money(histogram.bins[0].from, marketDlg.seg.currency) : "" }
+                        Item { Layout.fillWidth: true }
+                        Label { font.pixelSize: 12; color: root.th.muted; text: histogram.bins.length > 0 ? marketDlg.money(histogram.bins[histogram.bins.length - 1].to, marketDlg.seg.currency) : "" }
+                    }
+                    Label {
+                        visible: histogram.visible && histogram.bins.reduce((a, b) => a + b.count, 0) < marketDlg.seg.stats.count
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        font.pixelSize: 12
+                        color: root.th.muted
+                        text: tx("Слишком далёкие от остальных цены в диаграмму не входят")
+                    }
+
+                    RowLayout {
+                        Layout.topMargin: 8
+                        spacing: 8
+                        Label { font.bold: true; font.pixelSize: 16; text: tx("Модели") + (marketDlg.models.length > 0 ? " (" + marketDlg.models.length + ")" : "") }
+                        Item { Layout.fillWidth: true }
+                        TextField { id: modelFilter; implicitHeight: 36; Layout.preferredWidth: 260; placeholderText: tx("Фильтр по названию"); onActiveFocusChanged: if (activeFocus) marketDlg.reveal(modelFilter) }
+                    }
+                    RowLayout {
+                        visible: marketDlg.models.length > 0
+                        Layout.leftMargin: 6
+                        Layout.rightMargin: 6
+                        spacing: 8
+                        Label { Layout.fillWidth: true; Layout.minimumWidth: 0; text: tx("Модель"); font.bold: true }
+                        Head { Layout.preferredWidth: 96; text: tx("Объявлений"); key: "count" }
+                        Head { Layout.preferredWidth: 116; text: tx("Медиана"); key: "median" }
+                        Label { Layout.preferredWidth: 180; text: tx("Мин. – макс."); font.bold: true; horizontalAlignment: Text.AlignRight }
+                        Label { Layout.preferredWidth: 76; text: tx("Площадок"); font.bold: true; horizontalAlignment: Text.AlignRight; elide: Text.ElideRight }
+                    }
+                    Label {
+                        visible: marketDlg.models.length === 0
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        color: root.th.muted
+                        text: modelFilter.text.trim() !== "" ? tx("Ничего не найдено") : tx("Модели не определены: нужно хотя бы два объявления с одним и тем же названием модели")
+                    }
+                    Repeater {
+                        model: marketDlg.models.slice(0, marketDlg.modelsShown)
+                        delegate: Line {
+                            id: modelLine
+                            required property var modelData
+                            Layout.fillWidth: true
+                            tipText: modelData.name + "\n" + root.tx("Открыть самое дешёвое объявление модели")
+                            Accessible.name: modelData.name
+                            onClicked: marketDlg.openCard(modelData.keys[0])
+                            contentItem: RowLayout {
+                                spacing: 8
+                                MarketCell { Layout.fillWidth: true; Layout.minimumWidth: 0; text: modelLine.modelData.name }
+                                MarketCell { Layout.preferredWidth: 96; horizontalAlignment: Text.AlignRight; text: modelLine.modelData.count }
+                                MarketCell { Layout.preferredWidth: 116; horizontalAlignment: Text.AlignRight; color: modelLine.modelData.count >= 5 ? root.th.text : root.th.muted; text: modelLine.modelData.count >= 5 ? marketDlg.money(modelLine.modelData.stats.median, modelLine.modelData.currency) : root.tx("мало данных") }
+                                MarketCell { Layout.preferredWidth: 180; horizontalAlignment: Text.AlignRight; text: Math.round(modelLine.modelData.stats.min).toLocaleString(Qt.locale("ru_RU"), "f", 0) + " – " + marketDlg.money(modelLine.modelData.stats.max, modelLine.modelData.currency) }
+                                MarketCell { Layout.preferredWidth: 76; horizontalAlignment: Text.AlignRight; text: modelLine.modelData.sources }
+                            }
+                        }
+                    }
+                    IconButton { visible: marketDlg.models.length > marketDlg.modelsShown; glyph: "chevron-down"; text: tx("Показать ещё"); onClicked: marketDlg.modelsShown += 20 }
+
+                    Deals { Layout.fillWidth: true; heading: root.tx("Выгодные"); list: marketDlg.best; shown: marketDlg.bestShown; onMore: marketDlg.bestShown += 20 }
+                    Deals { Layout.fillWidth: true; heading: root.tx("Подозрительные"); withReason: true; list: marketDlg.odd; shown: marketDlg.oddShown; onMore: marketDlg.oddShown += 20 }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------ AI analysis of up to 20 listings at once
+    Dialog {
+        id: batchDlg
+        title: tx("Анализ до 20 объявлений")
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(1240, root.width - 40)
+        height: Math.min(760, root.height - 40)
+        readonly property int limit: 20
+        property var pane: null
+        property var selected: []         // keys ticked when the dialog was opened
+        property var launched: []         // keys of the batch started from here
+        property string shownId: ""
+        property var batch: null          // answer of Backend.batch_status for shownId
+        property var history: []
+        property bool starting: false
+        property string error: ""
+        property string sortKey: ""
+        property bool sortDesc: false
+        readonly property bool sameSelection: selected.slice().sort().join(",") === launched.slice().sort().join(",")
+        readonly property var rows: {
+            if (!batch) return []
+            const list = batch.rows.slice()
+            if (sortKey === "") return list
+            const value = r => sortKey === "title" ? r.title.toLowerCase() : sortKey === "market" ? (r.market ? r.market.median : null)
+                : sortKey === "verdict" ? r.score : sortKey === "risk" ? (r.risk ? r.risk.toLowerCase() : null) : r[sortKey]
+            const sign = sortDesc ? -1 : 1
+            return list.sort((a, b) => {
+                const x = value(a), y = value(b)
+                if (x === null || x === undefined) return y === null || y === undefined ? 0 : 1
+                if (y === null || y === undefined) return -1
+                return sign * (x < y ? -1 : x > y ? 1 : 0)
+            })
+        }
+        readonly property var columns: [
+            { key: "title", label: tx("Объявление"), width: 0 }, { key: "price", label: tx("Цена"), width: 100 },
+            { key: "market", label: tx("Цена на рынке"), width: 112, tip: tx("Посчитано программой по собранным объявлениям, а не AI") },
+            { key: "deviation_percent", label: tx("Отклонение"), width: 96 }, { key: "score", label: tx("Оценка"), width: 64 },
+            { key: "verdict", label: tx("Вердикт"), width: 170 }, { key: "risk", label: tx("Главный риск"), width: 180 }, { key: "status", label: tx("Статус"), width: 170 }]
+        readonly property real fixedWidth: columns.reduce((a, c) => a + c.width, 0) + 8 * (columns.length - 1) + 12
+
+        function reloadHistory() { try { history = JSON.parse(Backend.batches()) } catch (e) { history = [] } }
+        function openFor(p, keys) {
+            pane = p; selected = keys; error = ""; forceBox.checked = false
+            if (batch && batch.finished && !sameSelection) { shownId = ""; batch = null }
+            reloadHistory()
+            open()
+            batchScroll.ScrollBar.vertical.position = 0
+            ask()
+        }
+        function ask() { if (shownId !== "") Backend.batch_status(shownId) }
+        function start() {
+            starting = true; error = ""; launched = selected
+            Backend.batch_start(JSON.stringify(selected), forceBox.checked)
+        }
+        function started(ok, json) {
+            starting = false
+            if (!ok) { error = json; launched = []; return }
+            shownId = String(JSON.parse(json).id); batch = null
+            reloadHistory()
+            ask()
+        }
+        function answer(ok, json) {
+            if (!ok) { if (shownId !== "") error = json; return }
+            const r = JSON.parse(json)
+            if (String(r.id) === shownId) batch = r
+        }
+        function show(id) { error = ""; shownId = String(id); batch = null; batchScroll.ScrollBar.vertical.position = 0; ask() }
+        function act(what) {
+            error = ""
+            Backend.batch_action(shownId, what)
+            if (batch) batch = Object.assign({}, batch, { finished: false })
+            ask()
+        }
+        function remove(id) {
+            root.confirm(tx("Удалить этот анализ из истории?"), tx("Удалить"), function () {
+                Backend.batch_action(String(id), "delete")
+                if (batchDlg.shownId === String(id)) { batchDlg.shownId = ""; batchDlg.batch = null; batchDlg.launched = [] }
+                batchDlg.reloadHistory()
+            })
+        }
+        function sortBy(k) { if (sortKey === k) sortDesc = !sortDesc; else { sortKey = k; sortDesc = k === "score" || k === "verdict" } }
+        function statusName(s) {
+            return s === "done" ? tx("готово") : s === "cached" ? tx("из прошлого анализа") : s === "running" ? tx("выполняется")
+                 : s === "queued" ? tx("в очереди") : s === "failed" ? tx("ошибка") : s === "cancelled" ? tx("отменено") : tx("удалено")
+        }
+        function statusGlyph(s) { return s === "done" ? "check" : s === "cached" ? "save" : s === "running" ? "refresh" : s === "queued" ? "clock" : s === "failed" ? "alert" : "x" }
+        function statusColor(s) { return s === "done" || s === "cached" ? th.good : s === "running" ? th.info : s === "failed" ? th.bad : th.muted }
+        function reveal(item) {
+            const f = batchScroll.contentItem
+            const y = item.mapToItem(f.contentItem, 0, 0).y
+            if (y < f.contentY) f.contentY = y
+            else if (y + item.height > f.contentY + f.height) f.contentY = y + item.height - f.height
+            const x = item.mapToItem(tableFlick.contentItem, 0, 0).x
+            if (item.width < tableFlick.width) {
+                if (x < tableFlick.contentX) tableFlick.contentX = Math.max(0, x)
+                else if (x + item.width > tableFlick.contentX + tableFlick.width) tableFlick.contentX = x + item.width - tableFlick.width
+            }
+        }
+
+        // progress is asked for at most once per 1.5 s, and only while somebody is looking at an unfinished batch
+        Timer { id: batchPoll; interval: 1500; onTriggered: if (batchDlg.visible && !(batchDlg.batch && batchDlg.batch.finished)) batchDlg.ask() }
+        Connections {
+            target: Backend
+            function onState_changed() { if (batchDlg.visible && batchDlg.shownId !== "" && !(batchDlg.batch && batchDlg.batch.finished) && !batchPoll.running) batchPoll.start() }
+        }
+
+        component BatchPlainTip: ToolTip {
+            id: btip
+            delay: 400
+            width: Math.min(implicitWidth, 440)
+            contentItem: Text { text: btip.text; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: root.th.text }
+        }
+        component BatchCell: Item {
+            id: cell
+            property string text: ""
+            property string tip: ""
+            property color color: root.th.text
+            property bool bold: false
+            property int align: Text.AlignLeft
+            implicitHeight: 24
+            Text { anchors.fill: parent; text: cell.text; textFormat: Text.PlainText; elide: Text.ElideRight; color: cell.color; font.bold: cell.bold; horizontalAlignment: cell.align; verticalAlignment: Text.AlignVCenter }
+            HoverHandler { id: cellHover }
+            BatchPlainTip { visible: cellHover.hovered && cell.tip !== ""; text: cell.tip }
+        }
+
+        footer: DialogButtonBox {
+            IconButton { glyph: "check"; highlighted: true; text: tx("Закрыть"); DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole; onClicked: batchDlg.close() }
+        }
+        contentItem: ScrollView {
+            id: batchScroll
+            contentWidth: availableWidth
+            clip: true
+            ColumnLayout {
+                width: batchScroll.availableWidth - 14
+                spacing: 8
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 12
+                    Label { height: 36; verticalAlignment: Text.AlignVCenter; font.bold: true; text: tx("Выбрано объявлений") + ": " + batchDlg.selected.length }
+                    TCheck { id: forceBox; height: 36; text: tx("анализировать заново") }
+                    IconButton {
+                        glyph: "play"
+                        highlighted: true
+                        text: tx("Начать анализ")
+                        enabled: !batchDlg.starting && batchDlg.selected.length >= 1 && batchDlg.selected.length <= batchDlg.limit
+                                 && !(batchDlg.sameSelection && batchDlg.shownId !== "" && !(batchDlg.batch && batchDlg.batch.finished))
+                        onClicked: batchDlg.start()
+                    }
+                }
+                Label {
+                    visible: batchDlg.selected.length > batchDlg.limit
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    color: root.th.bad
+                    text: "⚠ " + tx("За один раз можно анализировать не больше 20 объявлений, выбрано") + ": " + batchDlg.selected.length + ". " + tx("Снимите лишние отметки: анализ не запущен")
+                }
+                Label { visible: batchDlg.error !== ""; Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: root.th.bad; text: "⚠ " + batchDlg.error }
+
+                ColumnLayout {
+                    visible: batchDlg.batch !== null
+                    Layout.fillWidth: true
+                    spacing: 6
+                    readonly property var b: batchDlg.batch || { title: "", created_at: "", total: 0, done: 0, failed: 0, cached: 0, missing: 0, cancelled: 0, running: 0, queued: 0, finished: true }
+                    id: progress
+                    Label { Layout.fillWidth: true; elide: Text.ElideRight; textFormat: Text.PlainText; font.bold: true; text: progress.b.title + "  ·  " + root.localDate(progress.b.created_at) + (progress.b.finished ? "  ·  " + tx("завершён") : "") }
+                    ProgressBar {
+                        Layout.fillWidth: true
+                        from: 0
+                        to: Math.max(1, progress.b.total)
+                        value: progress.b.done + progress.b.failed + progress.b.cached + progress.b.missing + progress.b.cancelled
+                        Accessible.name: tx("Ход анализа")
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: (progress.b.done + progress.b.failed + progress.b.cached + progress.b.missing + progress.b.cancelled) + " " + tx("из") + " " + progress.b.total
+                            + "  ·  " + tx("готово") + ": " + progress.b.done + "  ·  " + tx("из прошлого анализа") + ": " + progress.b.cached + "  ·  " + tx("с ошибками") + ": " + progress.b.failed
+                            + (progress.b.cancelled > 0 ? "  ·  " + tx("отменено") + ": " + progress.b.cancelled : "")
+                            + (progress.b.missing > 0 ? "  ·  " + tx("удалено") + ": " + progress.b.missing : "")
+                            + (progress.b.finished ? "" : "  ·  " + tx("выполняется") + ": " + progress.b.running + "  ·  " + tx("в очереди") + ": " + progress.b.queued)
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        IconButton { visible: !progress.b.finished; enabled: progress.b.queued > 0; glyph: "x"; text: tx("Отменить оставшиеся"); onClicked: batchDlg.act("cancel") }
+                        IconButton { visible: progress.b.failed + progress.b.cancelled > 0; glyph: "refresh"; text: progress.b.failed > 0 ? tx("Повторить ошибки") : tx("Продолжить отменённые"); onClicked: batchDlg.act("retry") }
+                    }
+                }
+
+                Flickable {
+                    id: tableFlick
+                    visible: batchDlg.batch !== null
+                    Layout.fillWidth: true
+                    implicitHeight: table.implicitHeight + (contentWidth > width ? 14 : 0)
+                    contentWidth: Math.max(width, batchDlg.fixedWidth + 220)
+                    contentHeight: table.implicitHeight
+                    boundsBehavior: Flickable.StopAtBounds
+                    flickableDirection: Flickable.HorizontalFlick
+                    clip: true
+                    ScrollBar.horizontal: ScrollBar { policy: tableFlick.contentWidth > tableFlick.width ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
+                    ColumnLayout {
+                        id: table
+                        width: tableFlick.contentWidth
+                        spacing: 2
+                        readonly property real titleWidth: width - batchDlg.fixedWidth
+                        function colWidth(i) { return i === 0 ? titleWidth : batchDlg.columns[i].width }
+                        Row {
+                            Layout.leftMargin: 6
+                            spacing: 8
+                            Repeater {
+                                model: batchDlg.columns
+                                delegate: AbstractButton {
+                                    id: bhead
+                                    required property var modelData
+                                    required property int index
+                                    width: table.colWidth(index)
+                                    height: 28
+                                    focusPolicy: Qt.StrongFocus
+                                    Keys.onReturnPressed: clicked()
+                                    onClicked: batchDlg.sortBy(modelData.key)
+                                    onActiveFocusChanged: if (activeFocus) batchDlg.reveal(bhead)
+                                    Accessible.name: modelData.label
+                                    contentItem: Label { text: bhead.modelData.label + (batchDlg.sortKey === bhead.modelData.key ? (batchDlg.sortDesc ? " ▼" : " ▲") : ""); font.bold: true; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter; color: root.th.text }
+                                    background: Rectangle { color: "transparent"; border.color: bhead.visualFocus ? root.th.highlight : "transparent"; border.width: 2; radius: 3 }
+                                    BatchPlainTip { visible: bhead.hovered && !!bhead.modelData.tip; text: bhead.modelData.tip || "" }
+                                }
+                            }
+                        }
+                        Repeater {
+                            // by index: a poll replaces the data without rebuilding the rows, so focus stays
+                            model: batchDlg.rows.length
+                            delegate: ItemDelegate {
+                                id: line
+                                required property int index
+                                readonly property var r: batchDlg.rows[index] || { key: "", title: "", price: null, market: null, deviation_percent: null, score: null, risk: null, status: "queued", error: null }
+                                readonly property bool rated: r.score !== null && r.score !== undefined
+                                readonly property bool compared: r.deviation_percent !== null && r.deviation_percent !== undefined
+                                Layout.fillWidth: true
+                                padding: 6
+                                focusPolicy: Qt.StrongFocus
+                                Accessible.name: r.title + ", " + batchDlg.statusName(r.status)
+                                Keys.onReturnPressed: clicked()
+                                Keys.onEnterPressed: clicked()
+                                onClicked: card.openFor(batchDlg.pane, r.key)
+                                onActiveFocusChanged: if (activeFocus) batchDlg.reveal(line)
+                                background: Rectangle { color: line.hovered ? Qt.alpha(root.th.highlight, 0.14) : line.index % 2 ? root.th.alt : root.th.base; border.color: line.visualFocus ? root.th.highlight : root.th.mid; border.width: line.visualFocus ? 2 : 1; radius: 3 }
+                                contentItem: Row {
+                                    spacing: 8
+                                    BatchCell { width: table.colWidth(0); text: line.r.title; tip: line.r.title }
+                                    BatchCell { width: table.colWidth(1); align: Text.AlignRight; text: root.priceText(line.r.price, line.r.currency) }
+                                    BatchCell { width: table.colWidth(2); align: Text.AlignRight; text: line.r.market ? root.priceText(Math.round(line.r.market.median), line.r.currency) : "—"; tip: root.tx("Посчитано программой по собранным объявлениям, а не AI") }
+                                    BatchCell {
+                                        width: table.colWidth(3)
+                                        align: Text.AlignRight
+                                        bold: line.compared
+                                        color: !line.compared || line.r.deviation_percent === 0 ? root.th.text : line.r.deviation_percent < 0 ? root.th.good : root.th.bad
+                                        text: !line.compared ? "—" : (line.r.deviation_percent > 0 ? "+" : line.r.deviation_percent < 0 ? "−" : "") + Math.abs(line.r.deviation_percent) + " %"
+                                        tip: root.tx("объявлений для сравнения") + ": " + (line.r.market ? line.r.market.count : 0)
+                                    }
+                                    BatchCell { width: table.colWidth(4); align: Text.AlignRight; text: line.rated ? String(line.r.score) : "—" }
+                                    BatchCell {
+                                        width: table.colWidth(5)
+                                        bold: line.rated
+                                        color: !line.rated ? root.th.text : root.toneColor(line.r.score >= 80 ? "good" : line.r.score >= 60 ? "info" : "bad")
+                                        text: line.rated ? root.verdictRu(line.r.score) : "—"
+                                        tip: text
+                                    }
+                                    BatchCell { width: table.colWidth(6); text: line.r.risk || "—"; tip: line.r.risk || "" }
+                                    Row {
+                                        width: table.colWidth(7)
+                                        spacing: 4
+                                        SvgIcon { anchors.verticalCenter: parent.verticalCenter; name: batchDlg.statusGlyph(line.r.status); size: 16; color: batchDlg.statusColor(line.r.status) }
+                                        BatchCell { width: parent.width - 20; color: batchDlg.statusColor(line.r.status); text: batchDlg.statusName(line.r.status); tip: line.r.error || batchDlg.statusName(line.r.status) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Label { Layout.topMargin: 8; font.bold: true; font.pixelSize: 16; text: tx("История анализов") }
+                Label { visible: batchDlg.history.length === 0; color: root.th.muted; text: tx("Анализов пока нет") }
+                Repeater {
+                    model: batchDlg.history
+                    delegate: RowLayout {
+                        id: past
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            elide: Text.ElideRight
+                            textFormat: Text.PlainText
+                            font.bold: String(past.modelData.id) === batchDlg.shownId
+                            text: root.localDate(past.modelData.created_at) + "  ·  " + past.modelData.title
+                        }
+                        IconButton { glyph: "external"; text: tx("Открыть"); onClicked: batchDlg.show(past.modelData.id); onActiveFocusChanged: if (activeFocus) batchDlg.reveal(past) }
+                        IconButton { glyph: "trash"; danger: true; text: ""; tip: tx("Удалить из истории"); Accessible.name: tip; onClicked: batchDlg.remove(past.modelData.id); onActiveFocusChanged: if (activeFocus) batchDlg.reveal(past) }
+                    }
+                }
+            }
         }
     }
 
