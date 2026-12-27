@@ -132,7 +132,7 @@ impl Core {
             }
         });
         // Offline mode (tests, GUI scenarios, demos): never touch OLX or Telegram on our own.
-        if std::env::var_os("OLX_RADARS_QT_OFFLINE").is_some() {
+        if crate::datadir::env_os("OFFLINE").is_some() {
             tracing::warn!("OLX_RADARS_QT_OFFLINE is set: scheduler and bot pollers are disabled");
             return;
         }
@@ -345,7 +345,7 @@ impl Core {
     /// Read the own page of one stored listing (`domain:id`). `Ok(true)` when something was read.
     pub async fn enrich(&self, key: &str) -> Result<bool> {
         let Some((domain, id)) = key.rsplit_once(':').and_then(|(d, i)| Some((d, i.parse::<i64>().ok()?))) else { return Ok(false) };
-        if std::env::var_os("OLX_RADARS_QT_OFFLINE").is_some() || self.olx.kind_of(domain) != SourceKind::KaspiClassifieds || !self.store.needs_details(domain, id)? {
+        if crate::datadir::env_os("OFFLINE").is_some() || self.olx.kind_of(domain) != SourceKind::KaspiClassifieds || !self.store.needs_details(domain, id)? {
             return Ok(false);
         }
         let Some(row) = self.store.listing_row(domain, id)? else { return Ok(false) };
@@ -2333,7 +2333,7 @@ mod paging_tests {
         assert!(l.attrs.iter().any(|a| a.0 == "Диагональ") && l.attrs.iter().any(|a| a.0 == "Категория"));
         // one stored listing on request
         // in offline mode nothing is read on request
-        let online = std::env::var_os("OLX_RADARS_QT_OFFLINE").is_none();
+        let online = crate::datadir::env_os("OFFLINE").is_none();
         assert_eq!(core.enrich(&format!("{KL}:1")).await.unwrap(), online);
         assert!(!core.enrich(&format!("{KL}:1")).await.unwrap());
         assert!(!core.enrich("olx.pl:1").await.unwrap());

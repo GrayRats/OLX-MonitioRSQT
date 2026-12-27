@@ -38,6 +38,8 @@ First run: Telegram tab → add a bot (token from @BotFather) → send the bot `
 | `QT_SCALE_FACTOR` | interface scale (overrides the in-app setting) |
 | `RUST_LOG` | log level, default `olx_radars_qt=info` |
 
+The previous names `OLX_RADAR_*` still work when the new ones are not set.
+
 **No licence is chosen**: there is no LICENSE file and `Cargo.toml` has `publish = false`. Pick a licence before publishing.
 
 ## Features

@@ -2,7 +2,7 @@ use olx_radars_qt::{core::Core, olx::OlxClient, store::Store, telegram::Telegram
 use std::{path::PathBuf, sync::Arc};
 
 fn data_dir() -> PathBuf {
-    std::env::var_os("OLX_RADARS_QT_HOME").map(PathBuf::from).unwrap_or_else(|| {
+    olx_radars_qt::datadir::env_os("HOME").map(PathBuf::from).unwrap_or_else(|| {
         let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
         base.join("olx-radars-qt")
@@ -11,7 +11,7 @@ fn data_dir() -> PathBuf {
 
 /// The folder of the previous name of the program, whose data is moved once (see `datadir`).
 fn legacy_dir() -> Option<PathBuf> {
-    if std::env::var_os("OLX_RADARS_QT_HOME").is_some() {
+    if olx_radars_qt::datadir::env_os("HOME").is_some() {
         return None;
     }
     let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
@@ -31,7 +31,7 @@ pub fn build_core() -> anyhow::Result<Arc<Core>> {
     // extra marketplace profiles can be dropped into <data dir>/profiles/*.toml
     olx_radars_qt::olx::profile::init(Some(&data_dir().join("profiles")))?;
     let store = Store::open(&data_dir().join(olx_radars_qt::datadir::DB_FILE))?;
-    let proxy = std::env::var("OLX_RADARS_QT_PROXY").ok();
+    let proxy = olx_radars_qt::datadir::env("PROXY");
     let olx = OlxClient::new(proxy.as_deref(), std::env::var("OLX_API_BASE").ok())?;
     let tg = Telegram::new(std::env::var("TELEGRAM_API_BASE").ok())?;
     Ok(Core::new(store, olx, tg))
@@ -42,7 +42,7 @@ fn main() -> anyhow::Result<()> {
     let headless = std::env::args().any(|a| a == "--headless") || cfg!(not(feature = "gui"));
     let core = build_core()?;
     // Optional: register a bot from the environment (keeps the token out of argv / shell history).
-    if let Ok(token) = std::env::var("OLX_RADARS_QT_BOT_TOKEN") {
+    if let Some(token) = olx_radars_qt::datadir::env("BOT_TOKEN") {
         let rt = tokio::runtime::Runtime::new()?;
         match rt.block_on(core.add_bot(&token)) {
             Ok(m) => tracing::info!("{m}"),

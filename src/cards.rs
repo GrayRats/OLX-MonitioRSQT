@@ -118,7 +118,7 @@ impl Core {
         if self.olx.kind_of(domain) != SourceKind::KaspiShop {
             bail!("{}", crate::i18n::tr("Эти данные есть только у товаров Kaspi Магазина"));
         }
-        if std::env::var_os("OLX_RADARS_QT_OFFLINE").is_some() {
+        if crate::datadir::env_os("OFFLINE").is_some() {
             bail!("{}", crate::i18n::tr("Автономный режим: запросы к площадкам отключены"));
         }
         Ok((domain, id))
@@ -306,7 +306,7 @@ mod tests {
 
     #[tokio::test]
     async fn product_reviews_and_sellers_are_read_once_and_kept() {
-        if std::env::var_os("OLX_RADARS_QT_OFFLINE").is_some() {
+        if crate::datadir::env_os("OFFLINE").is_some() {
             return;
         }
         let srv = MockServer::start().await;
