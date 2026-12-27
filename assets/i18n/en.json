@@ -1090,5 +1090,6 @@
  "Kaspi Shop: на странице нет данных товара (формат страницы мог измениться)": "Kaspi Shop: the page has no product data (the page format may have changed)",
  "Kaspi Shop: это не ссылка на товар": "Kaspi Shop: this is not a product link",
  "Эти данные есть только у товаров Kaspi Магазина": "Only Kaspi Shop products have this data",
- "Автономный режим: запросы к площадкам отключены": "Offline mode: requests to the marketplaces are switched off"
+ "Автономный режим: запросы к площадкам отключены": "Offline mode: requests to the marketplaces are switched off",
+ "{0}: список характеристик не получен (формат ответа мог измениться)": "{0}: the attribute list was not received (the response format may have changed)"
 }

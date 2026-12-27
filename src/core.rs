@@ -41,6 +41,16 @@ pub struct Core {
     pub(crate) loader_on: std::sync::atomic::AtomicBool,
 }
 
+/// Which of the common filters apply (see [`Core::search_options`]).
+struct FilterFlags {
+    state: bool,
+    exchange: bool,
+    seller: bool,
+    radius: bool,
+    region: bool,
+    period: bool,
+}
+
 /// Where the database and profiles live (set once by the binary; shown in «О программе»).
 pub static DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -734,7 +744,6 @@ impl Core {
             filters.published_within_h = None;
             filters.published_from = None;
             filters.published_to = None;
-            filters.attrs.clear();
         }
         if !filters.cities.is_empty() || !i.city.trim().is_empty() {
             // a city is more precise than its region, and the requests carry only the city
@@ -882,15 +891,13 @@ impl Core {
 
     /// The marketplace's filter catalogue: memory → database (fresh for a week) → the API.
     /// A failed refresh falls back to an older copy rather than losing the feature.
-    /// Kaspi Объявления: only what was stored per category (see `classifieds_attributes`); Kaspi Shop has none.
+    /// The Kaspi sources: only what was stored per category (see `category_attributes`).
     pub async fn filter_catalog(&self, domain: &str, refresh: bool) -> Result<Arc<Vec<crate::olx::attrs::FilterDef>>> {
         if !valid_domain(domain) {
             bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
         }
-        match self.olx.kind_of(domain) {
-            SourceKind::KaspiClassifieds => return Ok(Arc::new(self.store.filter_catalog_load(domain)?.map(|c| c.1).unwrap_or_default())),
-            SourceKind::KaspiShop => return Ok(Arc::default()),
-            SourceKind::Olx => {}
+        if self.olx.kind_of(domain) != SourceKind::Olx {
+            return Ok(Arc::new(self.store.filter_catalog_load(domain)?.map(|c| c.1).unwrap_or_default()));
         }
         if !refresh && let Some(c) = self.catalogs.lock().unwrap_or_else(|e| e.into_inner()).get(domain) {
             return Ok(c.clone());
@@ -903,7 +910,13 @@ impl Core {
         let defs = if fresh && !refresh {
             cached.map(|c| c.1).unwrap_or_default()
         } else {
-            match self.olx.fetch_filter_catalog(domain).await {
+            let fetched = self.olx.fetch_filter_catalog(domain).await.and_then(|d| {
+                if d.is_empty() {
+                    bail!("{}", crate::i18n::trf("{0}: список характеристик не получен (формат ответа мог измениться)", &[&domain]));
+                }
+                Ok(d)
+            });
+            match fetched {
                 Ok(d) => {
                     self.store.filter_catalog_save(domain, &d)?;
                     d
@@ -931,27 +944,28 @@ impl Core {
         self.store.category_scope(domain, &roots)
     }
 
+    /// The definitions and the category scope an attribute choice is checked against. `None`: the choice belongs
+    /// to no category of the search (the Kaspi sources: a filter belongs to exactly the category it was read from).
+    async fn attr_context(&self, domain: &str, f: &Filters, a: &crate::olx::attrs::AttrFilter) -> Result<Option<(Arc<Vec<crate::olx::attrs::FilterDef>>, HashSet<i64>)>> {
+        if a.category_id.is_some_and(|c| !f.categories.iter().any(|x| x.id == c)) {
+            return Ok(None);
+        }
+        if self.olx.kind_of(domain) == SourceKind::Olx {
+            return Ok(Some((self.filter_catalog(domain, false).await?, self.attr_scope(domain, f, a)?)));
+        }
+        let id = match (a.category_id, f.categories.as_slice()) {
+            (Some(c), _) => c,
+            (None, [one]) => one.id,
+            _ => return Ok(None),
+        };
+        Ok(Some((Arc::new(self.category_attributes(domain, id, false).await?), HashSet::from([id]))))
+    }
+
     /// Reject attribute choices that the marketplace would refuse (HTTP 400) or silently turn into an empty result.
     async fn validate_attrs(&self, domain: &str, f: &Filters) -> Result<()> {
-        if f.attrs.is_empty() {
-            return Ok(());
-        }
-        let defs = self.filter_catalog(domain, false).await?;
         for a in &f.attrs {
-            if let Some(c) = a.category_id
-                && !f.categories.iter().any(|x| x.id == c)
-            {
+            let Some((defs, scope)) = self.attr_context(domain, f, a).await? else {
                 bail!("{}", crate::i18n::tr("Характеристика привязана к категории, которой нет в поиске"));
-            }
-            // Kaspi Объявления: a filter belongs to exactly the category page it was read from
-            let scope = if self.olx.kind_of(domain) == SourceKind::KaspiClassifieds {
-                match (a.category_id, f.categories.as_slice()) {
-                    (Some(c), _) => HashSet::from([c]),
-                    (None, [one]) => HashSet::from([one.id]),
-                    _ => bail!("{}", crate::i18n::tr("Характеристика привязана к категории, которой нет в поиске")),
-                }
-            } else {
-                self.attr_scope(domain, f, a)?
             };
             if let Err(m) = crate::olx::attrs::validate(&defs, a, &scope) {
                 bail!("{m}");
@@ -976,28 +990,116 @@ impl Core {
         self.store.category_scope(domain, ids)
     }
 
-    /// What the search dialog offers for the chosen categories: attribute definitions and whether the condition
-    /// (new / used) applies to them at all.
+    /// Which of the common filters the source applies to these categories. For OLX the condition and exchange
+    /// depend on the category: `catalogue` = look them up (needs the filter catalogue), otherwise they stay as the
+    /// profile says.
+    async fn filter_support(&self, domain: &str, category_ids: &[i64], catalogue: bool) -> Result<FilterFlags> {
+        use crate::olx::profile::Support;
+        let p = crate::olx::profile::registry().get(domain).map(|p| p.filters.clone()).unwrap_or_default();
+        let has = |s: Support| s != Support::None;
+        let mut s = FilterFlags { state: has(p.condition), exchange: has(p.exchange), seller: has(p.seller_type), radius: has(p.radius), region: has(p.region), period: has(p.published) };
+        if catalogue && self.olx.kind_of(domain) == SourceKind::Olx {
+            let defs = self.filter_catalog(domain, false).await?;
+            let scope = self.scope_with_subtree(domain, category_ids).await?;
+            // a parent category shows the condition when any of its sub-categories has it
+            s.state &= category_ids.is_empty() || crate::olx::attrs::supports(&defs, crate::olx::attrs::STATE_KEY, &scope);
+            // exchange only where the catalogue really lists it: an unknown key is not a "yes" here
+            s.exchange &= defs.iter().any(|d| d.key.contains("exchange") && d.applies_to(&scope));
+        }
+        Ok(s)
+    }
+
+    /// What the search dialog offers for the chosen categories: attribute definitions and which of the common
+    /// filters apply.
     pub async fn search_options(&self, domain: &str, category_ids: &[i64], refresh: bool) -> Result<serde_json::Value> {
         let attrs = self.attributes_for(domain, category_ids, refresh).await?;
-        if self.olx.kind_of(domain) == SourceKind::KaspiClassifieds {
-            // the condition is one of the category's own filters there
-            return Ok(json!({"attrs": attrs, "state": false}));
+        let s = self.filter_support(domain, category_ids, true).await?;
+        Ok(json!({"attrs": attrs, "state": s.state, "exchange": s.exchange, "seller": s.seller, "radius": s.radius, "region": s.region, "period": s.period}))
+    }
+
+    /// The filters without what the source or the chosen categories do not support, and the names of what was
+    /// removed. For the dialog when the category changes; saving a search never does this silently.
+    pub async fn fit_filters(&self, domain: &str, f: &Filters) -> Result<(Filters, Vec<String>)> {
+        if !valid_domain(domain) {
+            bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
         }
-        let defs = self.filter_catalog(domain, false).await?;
-        let scope = self.scope_with_subtree(domain, category_ids).await?;
-        // a parent category shows the condition when any of its sub-categories has it
-        let state = category_ids.is_empty() || crate::olx::attrs::supports(&defs, crate::olx::attrs::STATE_KEY, &scope);
-        Ok(json!({"attrs": attrs, "state": state}))
+        let ids: Vec<i64> = f.categories.iter().map(|c| c.id).collect();
+        let support = self.filter_support(domain, &ids, !f.states.is_empty() || f.exchange.is_some()).await?;
+        let mut out = f.clone();
+        let mut removed = vec![];
+        let mut drop = |label: &str| removed.push(crate::i18n::tr(label));
+        if !support.region && (f.region_id.is_some() || f.region_name.is_some()) {
+            (out.region_id, out.region_name) = (None, None);
+            drop("весь регион");
+        }
+        if !support.state && !f.states.is_empty() {
+            out.states.clear();
+            drop("Состояние");
+        }
+        if !support.exchange && f.exchange.is_some() {
+            out.exchange = None;
+            drop("Обмен");
+        }
+        if !support.seller && f.seller.is_some() {
+            out.seller = None;
+            drop("Продавец");
+        }
+        if !support.period && (f.published_within_h.is_some() || f.published_from.is_some() || f.published_to.is_some()) {
+            (out.published_within_h, out.published_from, out.published_to) = (None, None, None);
+            drop("Опубликовано");
+        }
+
+        out.attrs.clear();
+        let wanted: Vec<_> = f.attrs.iter().filter(|a| !a.is_empty()).collect();
+        if !wanted.is_empty() && self.olx.kind_of(domain) == SourceKind::Olx {
+            self.scope_with_subtree(domain, &ids).await?; // a parent offers what its sub-categories have
+        }
+        let (mut lost, mut names) = (false, Vec::<String>::new());
+        for a in wanted {
+            let context = self.attr_context(domain, f, a).await?;
+            let mut kept = a.clone();
+            let fits = context.as_ref().is_some_and(|(defs, scope)| {
+                kept.values.retain(|v| {
+                    let one = crate::olx::attrs::AttrFilter { key: a.key.clone(), values: vec![v.clone()], ..Default::default() };
+                    crate::olx::attrs::validate(defs, &one, scope).is_ok()
+                });
+                // and what is left must pass the check made when saving (a reversed range does not)
+                defs.iter().any(|d| d.key == a.key && d.applies_to(scope)) && !kept.is_empty() && crate::olx::attrs::validate(defs, &kept, scope).is_ok()
+            });
+            if fits && kept.values.len() == a.values.len() {
+                out.attrs.push(kept);
+                continue;
+            }
+            if fits {
+                out.attrs.push(kept);
+            }
+            lost = true;
+            // the site's own name of the filter; the key is never shown
+            let label = match context.as_ref().and_then(|(defs, _)| defs.iter().find(|d| d.key == a.key)) {
+                Some(d) => Some(d.label.clone()),
+                None => self.store.filter_catalog_load(domain)?.and_then(|c| c.1.into_iter().find(|d| d.key == a.key)).map(|d| d.label),
+            };
+            if let Some(l) = label.filter(|l| !names.contains(l)) {
+                names.push(l);
+            }
+        }
+        if lost {
+            let title = crate::i18n::tr("Характеристики");
+            removed.push(if names.is_empty() { title } else { format!("{title}: {}", names.join(", ")) });
+        }
+        Ok((out, removed))
     }
 
     /// Attribute definitions for the chosen categories (what the search dialog offers), best first.
     /// If a category has no known sub-categories yet its subtree is loaded once, because brand-like filters
-    /// are defined on the leaves.
+    /// are defined on the leaves. The Kaspi sources have filters for exactly one category.
     pub async fn attributes_for(&self, domain: &str, category_ids: &[i64], refresh: bool) -> Result<Vec<crate::olx::attrs::FilterDef>> {
-        if self.olx.kind_of(domain) == SourceKind::KaspiClassifieds {
+        if !valid_domain(domain) {
+            bail!("{}", crate::i18n::trf("площадка {0} не поддерживается", &[&domain]));
+        }
+        if self.olx.kind_of(domain) != SourceKind::Olx {
             return match category_ids {
-                [id] => self.classifieds_attributes(domain, *id, refresh).await,
+                [id] => self.category_attributes(domain, *id, refresh).await,
                 _ => Ok(vec![]),
             };
         }
@@ -1006,22 +1108,29 @@ impl Core {
         Ok(crate::olx::attrs::applicable(&defs, &scope).into_iter().cloned().collect())
     }
 
-    /// The filters of one Kaspi Объявления category: the stored copy, otherwise read from the category's page
-    /// (once per run) and merged into the stored catalogue.
-    async fn classifieds_attributes(&self, domain: &str, id: i64, refresh: bool) -> Result<Vec<crate::olx::attrs::FilterDef>> {
+    /// The filters of one Kaspi category: the stored copy, otherwise read from the site and merged into the stored
+    /// catalogue.
+    async fn category_attributes(&self, domain: &str, id: i64, refresh: bool) -> Result<Vec<crate::olx::attrs::FilterDef>> {
         let stored: Vec<_> = self.filter_catalog(domain, false).await?.iter().filter(|d| d.categories == [id]).cloned().collect();
-        if !refresh && !stored.is_empty() {
-            return Ok(stored);
-        }
+        // a category already read in this run may really have none
         let key = format!("{domain}:filters:{id}");
-        if !self.expanded.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) && !refresh {
+        if !refresh && (!stored.is_empty() || self.expanded.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)) {
             return Ok(stored);
         }
-        let Some(path) = self.store.categories(domain, None)?.into_iter().find(|c| c.id == id).map(|c| c.path) else {
-            self.expanded.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-            bail!("{}", crate::i18n::trf("категория {0} неизвестна для площадки {1}", &[&id, &domain]));
+        let unknown = || anyhow!("{}", crate::i18n::trf("категория {0} неизвестна для площадки {1}", &[&id, &domain]));
+        let fetched = if self.olx.kind_of(domain) == SourceKind::KaspiShop {
+            crate::kaspi::shop::category_code(id).ok_or_else(unknown)?;
+            self.olx.shop_filters(domain, id).await
+        } else {
+            let path = self.store.categories(domain, None)?.into_iter().find(|c| c.id == id).map(|c| c.path).ok_or_else(unknown)?;
+            self.olx.classifieds_filters(domain, id, &path).await
         };
-        match self.olx.classifieds_filters(domain, id, &path).await {
+        match fetched {
+            // a page that changed its shape reads as "nothing": that must not erase what is stored
+            Ok(fresh) if fresh.is_empty() && !stored.is_empty() => {
+                tracing::warn!("filters of {domain} category {id} not refreshed: the page lists none");
+                Ok(stored)
+            }
             Ok(fresh) => {
                 // held across load and save: two categories read at once must not overwrite each other
                 let _guard = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1029,10 +1138,11 @@ impl Core {
                 all.retain(|d| d.categories != [id]);
                 all.extend(fresh.iter().cloned());
                 self.store.filter_catalog_save(domain, &all)?;
+                // marked only now: a second caller must not take an unfinished read for "no filters"
+                self.expanded.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
                 Ok(fresh)
             }
             Err(e) => {
-                self.expanded.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
                 if stored.is_empty() {
                     return Err(e);
                 }
@@ -2012,7 +2122,136 @@ mod paging_tests {
             .await
             .unwrap();
         assert!(s.filters.seller.is_none() && s.filters.published_from.is_none() && s.filters.published_within_h.is_none());
-        assert!(core.search_options("kaspi.kz", &[last.id], false).await.unwrap()["attrs"].as_array().unwrap().is_empty());
+        // the mock serves nothing: the filters cannot be read, which is an error and not "no filters"
+        assert!(core.search_options("kaspi.kz", &[last.id], false).await.is_err());
+        assert!(core.search_options("kaspi.kz", &[last.id, 1], false).await.unwrap()["attrs"].as_array().unwrap().is_empty());
+    }
+
+    fn shop_filters_body() -> String {
+        std::fs::read_to_string(format!("{}/fixtures/kaspi-filters.json", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+    const PHONES: i64 = 22;
+    fn choice(key: &str, values: &[&str], cat: i64) -> crate::olx::attrs::AttrFilter {
+        crate::olx::attrs::AttrFilter { key: key.into(), values: values.iter().map(|v| v.to_string()).collect(), category_id: Some(cat), ..Default::default() }
+    }
+    fn in_categories(ids: &[i64], attrs: Vec<crate::olx::attrs::AttrFilter>) -> Filters {
+        Filters { categories: ids.iter().map(|id| filters::CategoryRef { id: *id, name: format!("c{id}") }).collect(), attrs, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn kaspi_shop_attributes_are_read_cached_validated_and_reach_the_request() {
+        let srv = MockServer::start().await;
+        let filters = Mock::given(method("GET"))
+            .and(path("/yml/product-view/pl/filters"))
+            .and(query_param("q", ":category:Smartphones"))
+            .and(query_param("page", "0"))
+            .and(query_param("sort", "relevance"))
+            .and(query_param("c", crate::kaspi::shop::DEFAULT_CITY))
+            .respond_with(ResponseTemplate::new(200).set_body_string(shop_filters_body()))
+            .expect(2)
+            .mount_as_scoped(&srv)
+            .await;
+        let core = core_for(&srv).await;
+        let o = core.search_options("kaspi.kz", &[PHONES], false).await.unwrap();
+        for flag in ["state", "exchange", "seller", "radius", "region", "period"] {
+            assert_eq!(o[flag], false, "{flag}");
+        }
+        let keys: Vec<&str> = o["attrs"].as_array().unwrap().iter().filter_map(|a| a["key"].as_str()).collect();
+        assert_eq!(keys, ["shop:manufacturerName", "shop:Smartphones*Memory size", "shop:Smartphones*5G", "shop:Smartphones*Battery capacity"]);
+        assert_eq!((o["attrs"][1]["values"][0]["value"].as_str(), o["attrs"][3]["unit"].as_str()), (Some("128 ГБ"), Some("мАч")));
+        core.search_options("kaspi.kz", &[PHONES], false).await.unwrap(); // stored: no request
+        core.search_options("kaspi.kz", &[PHONES], true).await.unwrap();
+        assert!(srv.received_requests().await.unwrap().iter().all(|r| !r.url.query_pairs().any(|(k, _)| k == "text")));
+        assert_eq!(core.store.filter_catalog_load("kaspi.kz").unwrap().unwrap().1.len(), 4, "replaced, not appended");
+        drop(filters);
+
+        let mk = |cats: &[i64], a: crate::olx::attrs::AttrFilter| SearchInput { domain: "kaspi.kz".into(), filters: in_categories(cats, vec![a]), ..Default::default() };
+        assert!(core.save_search(mk(&[PHONES], choice("shop:Smartphones*Memory size", &["1 ТБ"], PHONES))).await.is_err(), "no such value");
+        assert!(core.save_search(mk(&[PHONES], choice("shop:allMerchants", &["x"], PHONES))).await.is_err(), "not an attribute");
+        assert!(core.save_search(mk(&[PHONES], choice("shop:manufacturerName", &["Acme"], 2))).await.is_err(), "a category that is not searched");
+        let mut i = mk(&[PHONES], choice("shop:Smartphones*Memory size", &["128 ГБ", "256 ГБ"], PHONES));
+        i.filters.attrs.push(choice("shop:manufacturerName", &["Acme"], PHONES));
+        let id = core.save_search(i).await.unwrap();
+        let s = core.store.search(id).unwrap().unwrap();
+        let queries = filters::build_queries(&s).unwrap();
+        let q = crate::kaspi::shop::params(&queries[0], 0).into_iter().find(|p| p.0 == "q").unwrap().1;
+        assert_eq!(q, ":category:Smartphones:Smartphones*Memory size:128 ГБ:Smartphones*Memory size:256 ГБ:manufacturerName:Acme");
+        assert!(core.search_options("kaspi.kz", &[PHONES, 2], false).await.unwrap()["attrs"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_broken_attribute_answer_is_an_error_and_is_not_cached() {
+        for body in ["<html>", r#"{"data":{"cards":[]}}"#, r#"{"data":{"filters":[]}}"#] {
+            let srv = MockServer::start().await;
+            Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_string(body)).expect(2).mount(&srv).await;
+            let core = core_for(&srv).await;
+            for _ in 0..2 {
+                let e = core.search_options("kaspi.kz", &[PHONES], false).await.unwrap_err().to_string();
+                assert!(e.contains("список характеристик не получен"), "{e}");
+            }
+            assert!(core.store.filter_catalog_load("kaspi.kz").unwrap().is_none());
+        }
+        let srv = MockServer::start().await;
+        Mock::given(path("/api/v1/offers/metadata/filters/")).respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":{}}"#)).mount(&srv).await;
+        let e = core_for(&srv).await.search_options("olx.pl", &[], false).await.unwrap_err().to_string();
+        assert!(e.contains("список характеристик не получен"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn options_and_fit_filters_follow_the_source_and_the_category() {
+        let srv = MockServer::start().await;
+        let mut catalogue: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/fixtures/olx.kz.filters.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        catalogue["data"]["filter_bool_exchange"] = json!([{"label": "Обмен", "type": "checkbox", "options": [{"categories": [38]}], "values": []}]);
+        Mock::given(path("/api/v1/offers/metadata/filters/")).respond_with(ResponseTemplate::new(200).set_body_json(catalogue)).mount(&srv).await;
+        Mock::given(path("/yml/product-view/pl/filters")).respond_with(ResponseTemplate::new(200).set_body_string(shop_filters_body())).mount(&srv).await;
+        let core = core_for(&srv).await;
+        let c = |id, parent_id, name: &str| crate::olx::Category { id, parent_id, name: name.into(), path: name.into(), depth: 1 };
+        core.store.replace_categories("olx.kz", &[c(1, None, "Недвижимость"), c(38, None, "Компьютеры"), c(44, None, "Телефоны"), c(85, Some(44), "Смартфоны")]).unwrap();
+        let flags = |o: serde_json::Value| ["state", "exchange", "seller", "radius", "region", "period"].map(|k| o[k].as_bool().unwrap());
+        let options = async |domain: &str, ids: &[i64]| flags(core.search_options(domain, ids, false).await.unwrap());
+        assert_eq!(options("olx.kz", &[38]).await, [true, true, true, true, true, true]);
+        assert_eq!(options("olx.kz", &[85]).await, [false, false, true, true, true, true], "the trimmed catalogue lists no condition for phones");
+        assert_eq!(options("olx.kz", &[1]).await, [false, false, true, true, true, true]);
+        assert_eq!(options("olx.kz", &[]).await, [true, false, true, true, true, true]);
+        assert_eq!(options(KL, &[]).await, [false, false, true, false, false, true]);
+        assert_eq!(options("kaspi.kz", &[]).await, [false; 6]);
+
+        let full = |ids: &[i64], attrs| Filters {
+            region_id: Some(1),
+            states: vec!["used".into()],
+            exchange: Some(true),
+            seller: Some("private".into()),
+            published_within_h: Some(24),
+            ..in_categories(ids, attrs)
+        };
+        // the category changed from phones to real estate
+        let phone = choice("filter_enum_mobile_phone_manufacturer", &["2065"], 85);
+        let (fit, removed) = core.fit_filters("olx.kz", &full(&[1], vec![phone.clone()])).await.unwrap();
+        assert_eq!((fit.states.len(), fit.exchange, fit.seller.is_some(), fit.region_id, fit.attrs.len()), (0, None, true, Some(1), 0));
+        assert_eq!(removed, ["Состояние", "Обмен", "Характеристики: Марка телефона"]);
+        // a parent offers the attributes of its sub-categories; only the unknown value goes
+        let two = choice("filter_enum_mobile_phone_manufacturer", &["2065", "999999"], 44);
+        let (fit, removed) = core.fit_filters("olx.kz", &in_categories(&[44], vec![two])).await.unwrap();
+        assert_eq!((fit.attrs[0].values.clone(), removed), (vec!["2065".to_string()], vec!["Характеристики: Марка телефона".to_string()]));
+        let years = crate::olx::attrs::AttrFilter { key: "filter_float_motor_year".into(), from: Some(2020.0), to: Some(2010.0), ..Default::default() };
+        core.store.replace_categories("olx.kz", &[c(108, None, "Легковые")]).unwrap();
+        let (fit, removed) = core.fit_filters("olx.kz", &in_categories(&[108], vec![years])).await.unwrap();
+        assert!(fit.attrs.is_empty() && removed.len() == 1, "what saving would refuse is not kept: {removed:?}");
+        core.store.replace_categories("olx.kz", &[c(1, None, "Недвижимость"), c(38, None, "Компьютеры")]).unwrap();
+        let good = full(&[38], vec![]);
+        assert_eq!(core.fit_filters("olx.kz", &good).await.unwrap(), (good, vec![]));
+
+        let shop = choice("shop:manufacturerName", &["Acme"], PHONES);
+        let (fit, removed) = core.fit_filters("kaspi.kz", &full(&[PHONES], vec![shop.clone()])).await.unwrap();
+        assert_eq!(fit, in_categories(&[PHONES], vec![shop.clone()]));
+        assert_eq!(removed, ["весь регион", "Состояние", "Обмен", "Продавец", "Опубликовано"]);
+        core.search_options("kaspi.kz", &[PHONES], false).await.unwrap();
+        let (fit, removed) = core.fit_filters("kaspi.kz", &in_categories(&[2], vec![shop])).await.unwrap();
+        assert!(fit.attrs.is_empty() && removed.len() == 1 && removed[0].starts_with("Характеристики: "), "{removed:?}");
+
+        let (fit, removed) = core.fit_filters(KL, &full(&[268], vec![])).await.unwrap();
+        assert_eq!((fit.seller.is_some(), fit.published_within_h, fit.region_id, fit.states.len()), (true, Some(24), None, 0));
+        assert_eq!(removed, ["весь регион", "Состояние", "Обмен"]);
     }
 
     fn nuxt(state: &str) -> ResponseTemplate {
@@ -2039,6 +2278,12 @@ mod paging_tests {
         core.search_options(KL, &[268], true).await.unwrap();
         assert_eq!(core.store.filter_catalog_load(KL).unwrap().unwrap().1.len(), 1, "replaced, not appended");
         assert!(core.search_options(KL, &[268, 5], false).await.unwrap()["attrs"].as_array().unwrap().is_empty());
+        {
+            // a refresh that finds no filters on the page keeps the stored ones
+            let _empty = Mock::given(path("/elektronika/noutbuki/")).respond_with(nuxt("{pinia:{}}")).with_priority(1).expect(1).mount_as_scoped(&srv).await;
+            assert_eq!(core.search_options(KL, &[268], true).await.unwrap()["attrs"][0]["key"], "filter_enum_k143");
+            assert_eq!(core.store.filter_catalog_load(KL).unwrap().unwrap().1.len(), 1);
+        }
         let mk = |cat: i64, value: &str| SearchInput {
             domain: KL.into(),
             filters: Filters {

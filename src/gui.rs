@@ -602,6 +602,16 @@ impl Backend {
             Err(e) => serde_json::json!({"phrases": [], "requests": [], "count": 0, "max": crate::filters::MAX_COMBOS, "error": e.to_string()}).to_string(),
         }
     }
+    /// Filters without what the marketplace or the chosen categories do not have:
+    /// `refs_result("fit_filters")` with `{filters, removed: [names]}`.
+    #[qslot]
+    fn fit_filters(&self, domain: String, filters_json: String) {
+        let c = self.core.clone();
+        self.spawn_refs("fit_filters", async move {
+            let (filters, removed) = c.fit_filters(&domain, &serde_json::from_str(&filters_json)?).await?;
+            Ok(serde_json::json!({"domain": domain, "filters": filters, "removed": removed}).to_string())
+        });
+    }
     /// The user opened these listings (card or link).
     #[qslot]
     fn mark_viewed(&self, keys_json: String) {

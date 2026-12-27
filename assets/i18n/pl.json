@@ -1090,5 +1090,6 @@
  "Kaspi Shop: на странице нет данных товара (формат страницы мог измениться)": "Kaspi Shop: na stronie nie ma danych produktu (format strony mógł się zmienić)",
  "Kaspi Shop: это не ссылка на товар": "Kaspi Shop: to nie jest link do produktu",
  "Эти данные есть только у товаров Kaspi Магазина": "Te dane mają tylko produkty Kaspi Sklepu",
- "Автономный режим: запросы к площадкам отключены": "Tryb offline: zapytania do serwisów są wyłączone"
+ "Автономный режим: запросы к площадкам отключены": "Tryb offline: zapytania do serwisów są wyłączone",
+ "{0}: список характеристик не получен (формат ответа мог измениться)": "{0}: nie udało się pobrać listy cech (format odpowiedzi mógł się zmienić)"
 }
