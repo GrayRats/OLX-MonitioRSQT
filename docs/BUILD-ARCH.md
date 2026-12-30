@@ -21,7 +21,7 @@ pacman -Q qt6-base qt6-declarative
 ```sh
 git clone https://github.com/GrayRats/OLX-RadaRS-QT.git
 cd OLX-RadaRS-QT
-git checkout v0.8.1
+git checkout v0.9.0
 cargo build --release --locked
 ```
 
@@ -43,18 +43,18 @@ cargo clippy --all-targets
 
 Для установки в систему удобнее собрать пакет.
 
-Исходный архив берётся из релиза `v0.8.1`:
+Исходный архив берётся из релиза `v0.9.0`:
 
 ```sh
 mkdir -p ~/build/olx-radars-qt && cd ~/build/olx-radars-qt
-curl -LO https://github.com/GrayRats/OLX-RadaRS-QT/releases/download/v0.8.1/OLX-RadaRS-QT-0.8.1.tar.gz
+curl -LO https://github.com/GrayRats/OLX-RadaRS-QT/releases/download/v0.9.0/OLX-RadaRS-QT-0.9.0.tar.gz
 ```
 
 Файл `PKGBUILD` в той же папке:
 
 ```bash
 pkgname=olx-radars-qt
-pkgver=0.8.1
+pkgver=0.9.0
 pkgrel=1
 pkgdesc='Monitors OLX, Kaspi Shop and Kaspi Classifieds searches and sends listings to Telegram (Qt GUI, optional AI)'
 arch=('x86_64')
@@ -66,7 +66,7 @@ provides=('olx-radar')
 conflicts=('olx-radar')
 replaces=('olx-radar')
 source=("OLX-RadaRS-QT-$pkgver.tar.gz")
-sha256sums=('8b8c6ec98081770feb0875a7b22b7bbde5ee22cd961104c9b67b1bee602d9a3b')
+sha256sums=('1a87c255072b0457571adbbf6d10ca56753698570a2a17e47b6bb09f62667b14')
 options=('!lto')
 
 build() {
@@ -95,7 +95,7 @@ D
 
 ```sh
 makepkg -f --noconfirm
-sudo pacman -U olx-radars-qt-0.8.1-1-x86_64.pkg.tar.zst
+sudo pacman -U olx-radars-qt-0.9.0-1-x86_64.pkg.tar.zst
 ```
 
 Если пакет `olx-radar` установлен, `pacman -U` заменит его (`conflicts` и `replaces`).
