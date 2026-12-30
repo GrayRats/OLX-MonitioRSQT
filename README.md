@@ -38,9 +38,9 @@ Ready-made builds are on the [Releases page](https://github.com/GrayRats/OLX-Rad
 
 | File | For |
 |---|---|
-| `OLX-RadaRS-QT-0.8.1-windows-x64.zip` | Windows 11 (x64): unzip and run `olx-radars-qt.exe`, keep the folder together |
-| `olx-radars-qt-0.8.1-1-x86_64.pkg.tar.zst` | Arch Linux (x64): `sudo pacman -U <file>` |
-| `OLX-RadaRS-QT-0.8.1.tar.gz` | source code |
+| `OLX-RadaRS-QT-0.9.0-windows-x64.zip` | Windows 11 (x64): unzip and run `olx-radars-qt.exe`, keep the folder together |
+| `olx-radars-qt-0.9.0-1-x86_64.pkg.tar.zst` | Arch Linux (x64): `sudo pacman -U <file>` |
+| `OLX-RadaRS-QT-0.9.0.tar.gz` | source code |
 
 Building yourself: [Linux and Windows](docs/BUILD.md) · [Arch Linux, step by step](docs/BUILD-ARCH.md).
 
