@@ -79,4 +79,4 @@ pub(super) const COMPUTER: &[&str] = &["ноутбук", "компьютер", "
 /// A title starting with one of these sells something for the device, not the device.
 pub(super) const ADD_ONS: &[&str] = &["игра", "игры", "диск", "диски", "джойстик", "джойстики", "геймпад", "геймпады", "dualsense", "dualshock", "гра", "ігри", "gra", "gry", "pad"];
 /// Parts of the names of characteristics that say nothing about the item (delivery, bonus, seller, discount).
-pub(super) const NOT_THE_ITEM: &[&str] = &["достав", "бонус", "продав", "скидк", "знижк", "dostaw", "deliver", "livrar", "entrega", "bonus", "seller", "sprzedawc", "vanzator"];
+pub(super) const NOT_THE_ITEM: &[&str] = &["достав", "бонус", "продав", "собственност", "скидк", "знижк", "dostaw", "deliver", "livrar", "entrega", "bonus", "seller", "sprzedawc", "vanzator", "wlasnosc"];

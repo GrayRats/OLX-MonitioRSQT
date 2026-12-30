@@ -160,6 +160,7 @@ fn parse_page(body: &str) -> Result<Page> {
                 seller: None,
                 description: None,
                 attrs,
+                realty: None,
             })
         })
         .collect();

@@ -103,6 +103,8 @@ pub struct Listing {
     pub description: Option<String>,
     /// The ad's own parameters as `(name, value)` (rooms, area, floor, brand…); price, condition and exchange are separate fields.
     pub attrs: Vec<(String, String)>,
+    /// Typed facts of a real estate ad (rooms, area, floor…); `None` for everything else.
+    pub realty: Option<crate::realty::Facts>,
 }
 
 #[derive(Deserialize)]
@@ -160,6 +162,20 @@ struct Offer {
     offer_type: Option<String>,
     #[serde(default)]
     user: Option<User>,
+    #[serde(default)]
+    category: Option<Cat>,
+    #[serde(default)]
+    map: Option<MapPos>,
+}
+#[derive(Deserialize)]
+struct Cat {
+    #[serde(default)]
+    id: Option<i64>,
+}
+#[derive(Deserialize)]
+struct MapPos {
+    lat: Option<f64>,
+    lon: Option<f64>,
 }
 #[derive(Deserialize)]
 struct User {
@@ -222,6 +238,13 @@ fn parse_page(body: &str) -> Result<Page> {
             }
             let attrs = param_attrs(&o.params);
             let (city, district) = o.location.map_or((None, None), |l| (l.city, l.district));
+            let realty = crate::realty::facts::from_olx(
+                o.category.and_then(|c| c.id),
+                o.params.iter().map(|p| (p.key.as_str(), &p.value)),
+                district.as_ref().map(|d| d.name.as_str()),
+                o.map.and_then(|m| m.lat.zip(m.lon)),
+                chrono::Datelike::year(&chrono::Utc::now()) as u16,
+            );
             Listing {
                 promoted: promoted.contains(&i),
                 id: o.id,
@@ -242,6 +265,7 @@ fn parse_page(body: &str) -> Result<Page> {
                 seller: o.user.and_then(|u| u.name),
                 description: o.description,
                 attrs,
+                realty,
             }
         })
         .collect();
@@ -451,6 +475,26 @@ impl OlxClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Shapes seen on olx.kz (30.12.2026); invented values.
+    const FLAT_BODY: &str = r#"{"data":[
+      {"id":1,"title":"a","url":"u","category":{"id":2982,"type":"real_estate"},"map":{"lat":43.2,"lon":76.9,"zoom":13},
+       "location":{"city":{"name":"Алматы"},"district":{"name":"Бостандыкский р-н"}},
+       "params":[{"key":"price","name":"Цена","value":{"value":30000000,"currency":"KZT"}},
+         {"key":"obshayaploshad","name":"Общая площадь","value":{"key":"57","label":"57 "}},
+         {"key":"kolichestvokomnat","name":"Количество комнат","value":{"key":["2"],"label":"2"}},
+         {"key":"etazh","name":"Этаж","value":{"key":"4","label":"4 "}}]},
+      {"id":2,"title":"b","url":"u","category":{"id":37,"type":"goods"},"params":[{"key":"obshayaploshad","value":{"key":"57"}}]},
+      {"id":3,"title":"c","url":"u","params":[]}],"metadata":{}}"#;
+
+    #[test]
+    fn real_estate_ads_get_typed_facts_and_other_ads_do_not() {
+        let l = parse_response(FLAT_BODY).unwrap();
+        let f = l[0].realty.as_ref().expect("a flat for sale");
+        assert_eq!((f.rooms, f.area_m2, f.floor, f.floors), (Some(2), Some(57.0), Some(4), None));
+        assert_eq!((f.district.as_deref(), f.lat, f.lon), (Some("Бостандыкский р-н"), Some(43.2), Some(76.9)));
+        assert!(l[1].realty.is_none() && l[2].realty.is_none(), "another category or none: no facts");
+    }
+
     #[test]
     fn the_ads_own_parameters_are_kept_as_name_value_pairs() {
         let body = r#"{"data":[{"id":1,"title":"a","url":"u","params":[
@@ -606,6 +650,52 @@ mod live {
             eprintln!("  links {}", v["links"].to_string().chars().take(300).collect::<String>());
             eprintln!("  created/refreshed: {:?} … {:?}", &dates[..dates.len().min(18)], dates.last());
             if !status.is_success() { eprintln!("  {}", body.chars().take(300).collect::<String>()); }
+        }
+    }
+
+    /// Real flats of olx.kz: the facts are read from the live answer and a pool of one page can be compared. Two requests.
+    /// `cargo test --lib live_flat_facts -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "contacts live OLX"]
+    async fn live_flat_facts() {
+        let c = OlxClient::new(None, None).unwrap();
+        for (category, deal) in [(2982, crate::realty::Deal::Sale), (2979, crate::realty::Deal::RentLong)] {
+            let q = Query { domain: "olx.kz".into(), query: String::new(), category_id: Some(category), ..Default::default() };
+            let ads = c.search(&q, 0, 50).await.unwrap();
+            let facts: Vec<_> = ads.iter().filter_map(|l| l.realty.as_ref()).collect();
+            let have = |f: fn(&crate::realty::Facts) -> bool| facts.iter().filter(|x| f(x)).count();
+            eprintln!(
+                "{category}: {} ads, {} with facts; rooms {}, area {}, floor {}, floors {}, year {}, district {}, position {}",
+                ads.len(), facts.len(), have(|f| f.rooms.is_some()), have(|f| f.area_m2.is_some()), have(|f| f.floor.is_some()), have(|f| f.floors.is_some()),
+                have(|f| f.year_built.is_some()), have(|f| f.district.is_some()), have(|f| f.lat.is_some())
+            );
+            assert_eq!(facts.len(), ads.len(), "every ad of the category has facts");
+            assert!(facts.iter().all(|f| f.deal == Some(deal)));
+            assert!(have(|f| f.area_m2.is_some()) * 10 >= facts.len() * 8, "the area is stated by most ads");
+            assert!(facts.iter().filter_map(|f| f.area_m2).all(|a| (10.0..=1000.0).contains(&a)));
+            let pool = crate::realty::Pool::new(
+                ads.iter()
+                    .map(|l| crate::realty::Ad {
+                        key: format!("olx.kz:{}", l.id),
+                        deal,
+                        rooms: l.realty.as_ref().and_then(|f| f.rooms),
+                        area_m2: l.realty.as_ref().and_then(|f| f.area_m2),
+                        price: l.price,
+                        currency: l.currency.clone(),
+                        city: l.city.clone(),
+                        district: l.address.clone(),
+                        market: l.realty.as_ref().and_then(|f| f.market.clone()),
+                        floor: l.realty.as_ref().and_then(|f| f.floor),
+                        floors: l.realty.as_ref().and_then(|f| f.floors),
+                        photo: l.photo.clone(),
+                        title: l.title.clone(),
+                        published: l.created.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            );
+            eprintln!("  pool of {} ads after copies were set aside", pool.len());
+            tokio::time::sleep(Duration::from_millis(1500)).await;
         }
     }
 

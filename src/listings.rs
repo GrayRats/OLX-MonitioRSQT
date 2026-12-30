@@ -2,7 +2,7 @@
 //! with quick filters, sorting, statistics and the text shown in table cells.
 //! AI columns are read from `ai_analysis`; nothing is shown (and nothing is invented) for ads
 //! that were not analysed.
-use crate::store::Store;
+use crate::store::{Store, SILENT_IDS};
 use crate::verdict::{cost_level_label, Verdict, SHORTLIST_MIN};
 use anyhow::Result;
 use rusqlite::types::Value;
@@ -46,6 +46,16 @@ pub struct ListingFilter {
     pub favorites_only: bool,
     /// Workflow status key (`watch`, `contacted`, …).
     pub status: Option<String>,
+    /// Flats only: these room counts (empty = any).
+    #[serde(default)]
+    pub rooms: Vec<u8>,
+    pub min_area: Option<f64>,
+    pub max_area: Option<f64>,
+    /// Price of one m², in the ad's own currency.
+    pub min_price_m2: Option<f64>,
+    pub max_price_m2: Option<f64>,
+    /// `sale` / `rent_long`
+    pub deal: Option<String>,
     #[serde(default)]
     pub sort: String,
     #[serde(default)]
@@ -104,6 +114,31 @@ pub struct Row {
     /// The ad's own parameters (rooms, area, floor, brand…) as `(name, value)`.
     pub attrs: Vec<(String, String)>,
     pub ai: Option<Ai>,
+    /// Typed facts of a real estate ad and its price per m² against comparables; `None` for other ads.
+    pub realty: Option<RealtyInfo>,
+}
+
+/// What the table shows about a flat. `assessment` is filled after the query, from everything the program has collected.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct RealtyInfo {
+    /// `sale` / `rent_long` / `rent_daily`
+    pub deal: String,
+    /// `flat` / `house` / `room` / `commercial` / `land`
+    pub property: String,
+    pub plot: Option<f64>,
+    pub rooms: Option<u8>,
+    pub area_m2: Option<f64>,
+    pub floor: Option<u16>,
+    pub floors: Option<u16>,
+    pub year_built: Option<u16>,
+    pub market: Option<String>,
+    pub district: Option<String>,
+    pub building: Option<String>,
+    pub renovation: Option<String>,
+    pub housing_class: Option<String>,
+    pub assessment: Option<crate::realty::Outcome>,
+    /// A cheaper ad looks like the same flat published again.
+    pub probable_copy: bool,
 }
 
 /// Workflow statuses a user can put on a listing (global, like favourites).
@@ -123,6 +158,39 @@ impl Row {
     pub fn key(&self) -> String {
         format!("{}:{}", self.domain, self.listing_id)
     }
+
+    /// Price of one m² (the ad's own currency); `None` unless both the price and the area are known.
+    pub fn price_per_m2(&self) -> Option<f64> {
+        self.realty_ad().and_then(|a| a.price_m2())
+    }
+
+    /// The ad as the comparison sees it; `None` for anything but a flat with a known deal.
+    pub fn realty_ad(&self) -> Option<crate::realty::Ad> {
+        let r = self.realty.as_ref()?;
+        Some(crate::realty::Ad {
+            key: self.key(),
+            deal: crate::realty::Deal::from_key(&r.deal)?,
+            property: crate::realty::Property::from_key(&r.property)?,
+            plot: r.plot,
+            rooms: r.rooms,
+            area_m2: r.area_m2,
+            price: self.price,
+            currency: self.currency.clone(),
+            city: self.city.clone(),
+            district: r.district.clone(),
+            market: r.market.clone(),
+            floor: r.floor,
+            floors: r.floors,
+            photo: self.photo.clone(),
+            title: self.title.clone(),
+            published: self.created.clone(),
+            year_built: r.year_built,
+            building: r.building.clone(),
+            renovation: r.renovation.clone(),
+            housing_class: r.housing_class.clone(),
+            first_price: self.first_price,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
@@ -141,6 +209,41 @@ pub struct Details {
     pub description_text: String,
     /// Earlier analyses, newest first.
     pub ai_history: Vec<crate::ai::queue::PastAnalysis>,
+    /// The estimate block of a flat's card.
+    pub flat: Option<FlatCard>,
+}
+
+/// The slower part of a flat's card: see [`Store::flat_outlook`].
+#[derive(Debug, Clone, Serialize)]
+pub struct FlatOutlook {
+    pub expected: Option<crate::realty::metrics::Expected>,
+    /// Days since the ad was published, and the same for the ads of the city.
+    pub days: Option<f64>,
+    pub city_age: Option<crate::realty::metrics::Age>,
+    /// An earlier, higher price.
+    pub was: Option<f64>,
+}
+
+/// Comparables listed in a card.
+const CARD_COMPS: usize = 8;
+
+/// What the card of a flat shows: the price of an m², its place among comparables and the nearest of them.
+#[derive(Debug, Clone, Serialize)]
+pub struct FlatCard {
+    pub price_m2: Option<f64>,
+    /// What the price is for: `` (sale), `month`, `day`.
+    pub period: &'static str,
+    /// Photos can tell its condition.
+    pub home: bool,
+    pub estimate: Option<crate::realty::Assessment>,
+    /// How the comparables were chosen, or why there is no estimate; ready text.
+    pub basis: String,
+    /// Facts that move a price but are not counted in the estimate; ready text.
+    pub notes: Vec<String>,
+    pub probable_copy: bool,
+    pub comps: Vec<crate::realty::Ad>,
+    /// What a local model saw on the photos, if the user asked for it.
+    pub photo: Option<crate::realty::photos::Rating>,
 }
 
 /// Tiny WHERE builder: every user value is a bound parameter, never spliced into SQL.
@@ -173,6 +276,12 @@ fn order_expr(key: &str) -> &'static str {
         "price_history" => "(l.price - fp)",
         "source" => "l.domain",
         "status" => "st",
+        "price_m2" => "CASE WHEN f.area_m2 > 0 AND f.property <> 'commercial' THEN l.price_local / f.area_m2 END",
+        "area" => "f.area_m2",
+        "rooms" => "f.rooms",
+        "floor" => "f.floor",
+        "views" => "l.views",
+        // "vs_median" needs the comparison of all ads and is sorted after the query
         _ => "datetime(COALESCE(l.created, l.first_seen))", // "date" and default
     }
 }
@@ -185,9 +294,11 @@ const SELECT: &str = "SELECT l.domain, l.listing_id, l.search_id, l.title, l.url
     EXISTS(SELECT 1 FROM favorites fv WHERE fv.domain IS l.domain AND fv.listing_id = l.listing_id) AS fav,
     COALESCE((SELECT m.status FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id = l.listing_id), 'new') AS st,
     a.meta, l.attrs, l.address, l.refreshed, l.views, l.seller_since,
-    EXISTS(SELECT 1 FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id = l.listing_id AND m.viewed_at IS NOT NULL)
+    EXISTS(SELECT 1 FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id = l.listing_id AND m.viewed_at IS NOT NULL),
+    f.deal, f.rooms, f.area_m2, f.floor, f.floors, f.year_built, f.market, f.district, f.building, f.renovation, f.housing_class, f.property, f.plot
   FROM listings l
-  LEFT JOIN ai_analysis a ON a.domain IS l.domain AND a.listing_id = l.listing_id";
+  LEFT JOIN ai_analysis a ON a.domain IS l.domain AND a.listing_id = l.listing_id
+  LEFT JOIN realty_facts f ON f.domain IS l.domain AND f.listing_id = l.listing_id";
 
 fn json_list(s: Option<String>) -> Vec<String> {
     s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
@@ -239,6 +350,10 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         views: r.get(35)?,
         seller_since: r.get(36)?,
         viewed: r.get(37)?,
+        realty: match r.get::<_, Option<String>>(38)? {
+            Some(deal) => Some(RealtyInfo { deal, rooms: r.get(39)?, area_m2: r.get(40)?, floor: r.get(41)?, floors: r.get(42)?, year_built: r.get(43)?, market: r.get(44)?, district: r.get(45)?, building: r.get(46)?, renovation: r.get(47)?, housing_class: r.get(48)?, property: r.get(49)?, plot: r.get(50)?, assessment: None, probable_copy: false }),
+            None => None,
+        },
         ai,
     })
 }
@@ -267,6 +382,11 @@ impl Store {
                 let ids = f.search_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
                 w.raw(&format!("l.search_id IN ({ids})"));
                 w.raw(&format!("l.rowid = (SELECT MAX(x.rowid) FROM listings x WHERE x.domain IS l.domain AND x.listing_id = l.listing_id AND x.search_id IN ({ids}))"));
+            }
+            // a silent search holds a whole city: its ads are shown in its own tab, among the favourites, and nowhere else
+            None if !f.favorites_only => {
+                w.raw(&format!("l.search_id NOT IN {SILENT_IDS}"));
+                w.raw(&format!("l.rowid = (SELECT MAX(x.rowid) FROM listings x WHERE x.domain IS l.domain AND x.listing_id = l.listing_id AND x.search_id NOT IN {SILENT_IDS})"));
             }
             None => w.raw("l.rowid = (SELECT MAX(x.rowid) FROM listings x WHERE x.domain IS l.domain AND x.listing_id = l.listing_id)"),
         }
@@ -309,6 +429,25 @@ impl Store {
         if let Some(v) = f.max_price {
             w.bind("l.price_local <= ?", Value::Real(v));
         }
+        if !f.rooms.is_empty() {
+            let list = f.rooms.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+            w.raw(&format!("f.rooms IN ({list})"));
+        }
+        if let Some(v) = f.min_area {
+            w.bind("f.area_m2 >= ?", Value::Real(v));
+        }
+        if let Some(v) = f.max_area {
+            w.bind("f.area_m2 <= ?", Value::Real(v));
+        }
+        if let Some(v) = f.min_price_m2 {
+            w.bind("f.area_m2 > 0 AND f.property <> 'commercial' AND l.price_local / f.area_m2 >= ?", Value::Real(v));
+        }
+        if let Some(v) = f.max_price_m2 {
+            w.bind("f.area_m2 > 0 AND f.property <> 'commercial' AND l.price_local / f.area_m2 <= ?", Value::Real(v));
+        }
+        if let Some(d) = f.deal.as_deref().filter(|d| crate::realty::Deal::from_key(d).is_some()) {
+            w.bind("f.deal = ?", Value::Text(d.into()));
+        }
         let expr = order_expr(&f.sort);
         let dir = if f.desc { "DESC" } else { "ASC" };
         let sql = format!(
@@ -334,22 +473,169 @@ impl Store {
             shortlist: rows.iter().filter(|r| r.ai.as_ref().is_some_and(|a| a.score >= SHORTLIST_MIN)).count() as i64,
             high_cost_risk: rows.iter().filter(|r| r.ai.as_ref().is_some_and(|a| a.cost_level == "high")).count() as i64,
         };
-        rows.truncate(view_cap);
+        if f.sort == "vs_median" {
+            self.assess_rows(&mut rows)?;
+            // the ads without an estimate stay last in both directions
+            let dev = |r: &Row| match r.realty.as_ref().and_then(|x| x.assessment.as_ref()) {
+                Some(Ok(a)) => Some(a.deviation_pct),
+                _ => None,
+            };
+            rows.sort_by(|a, b| match (dev(a), dev(b)) {
+                (Some(x), Some(y)) => if f.desc { y.total_cmp(&x) } else { x.total_cmp(&y) },
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+            rows.truncate(view_cap);
+        } else {
+            rows.truncate(view_cap);
+            self.assess_rows(&mut rows)?;
+        }
         Ok((rows, stats))
     }
 
-    /// Latest row of one listing (any search that found it).
+    /// Everything the program has collected about flats (each ad once, without the ones the user deleted).
+    pub fn realty_pool(&self) -> Result<Vec<crate::realty::Ad>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT f.domain, f.listing_id, f.deal, f.rooms, f.area_m2, f.floor, f.floors, f.market, f.district, l.price, l.currency, l.city, l.photo, l.title, l.created,
+                    f.year_built, f.building, f.renovation, f.housing_class,
+                    (SELECT ph.price FROM price_history ph WHERE ph.search_id=l.search_id AND ph.listing_id=l.listing_id AND ph.price IS NOT NULL ORDER BY ph.at, ph.rowid LIMIT 1), f.previous_price, f.property, f.plot
+               FROM realty_facts f
+               JOIN listings l ON l.domain IS f.domain AND l.listing_id = f.listing_id
+              WHERE l.rowid = (SELECT MAX(x.rowid) FROM listings x WHERE x.domain IS f.domain AND x.listing_id = f.listing_id)
+                AND NOT EXISTS(SELECT 1 FROM listing_meta m WHERE m.domain IS f.domain AND m.listing_id = f.listing_id AND m.excluded = 1)",
+        )?;
+        let rows = st.query_map([], |r| {
+            let (deal, property): (String, String) = (r.get(2)?, r.get(21)?);
+            let ad = crate::realty::Ad {
+                key: format!("{}:{}", r.get::<_, String>(0)?, r.get::<_, i64>(1)?),
+                plot: r.get(22)?,
+                rooms: r.get(3)?,
+                area_m2: r.get(4)?,
+                floor: r.get(5)?,
+                floors: r.get(6)?,
+                market: r.get(7)?,
+                district: r.get(8)?,
+                price: r.get(9)?,
+                currency: r.get(10)?,
+                city: r.get(11)?,
+                photo: r.get(12)?,
+                title: r.get(13)?,
+                published: r.get(14)?,
+                year_built: r.get(15)?,
+                building: r.get(16)?,
+                renovation: r.get(17)?,
+                housing_class: r.get(18)?,
+                // the site's own "was" price, else the first one the program saw
+                first_price: r.get::<_, Option<f64>>(20)?.or(r.get(19)?),
+                ..Default::default()
+            };
+            // a deal this release does not know (written by a newer one) is left out, not guessed
+            Ok(crate::realty::Deal::from_key(&deal).zip(crate::realty::Property::from_key(&property)).map(|(deal, property)| crate::realty::Ad { deal, property, ..ad }))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?.into_iter().flatten().collect())
+    }
+
+    /// The row with its comparison, and the estimate block of the card if it is a flat.
+    fn flat_card(&self, mut row: Row) -> Result<(Row, Option<FlatCard>)> {
+        let Some(ad) = row.realty_ad() else { return Ok((row, None)) };
+        let pool = crate::realty::Pool::new(self.realty_pool()?);
+        let outcome = pool.assess(&ad);
+        let copy = pool.is_copy(&ad.key);
+        let (estimate, basis, comps) = match &outcome {
+            Ok(a) => (Some(a.clone()), step_text(a.step, ad.property), pool.comparables(&ad, a.step, CARD_COMPS)),
+            Err(g) => (None, crate::i18n::trf("Оценки нет: {0}", &[&gap_text(*g)]), vec![]),
+        };
+        let mut notes = vec![];
+        if ad.property != crate::realty::Property::Flat {
+            if let Some(p) = ad.plot {
+                notes.push(crate::i18n::trf("участок, соток: {0}", &[&plain_number(p)]));
+            }
+        } else if ad.floor == Some(1) {
+            notes.push(crate::i18n::tr("первый этаж"));
+        } else if ad.floor.is_some() && ad.floor == ad.floors {
+            notes.push(crate::i18n::tr("последний этаж"));
+        }
+        if let Some(y) = row.realty.as_ref().and_then(|x| x.year_built) {
+            notes.push(crate::i18n::trf("год постройки: {0}", &[&y]));
+        }
+        let card = FlatCard { price_m2: ad.price_m2(), period: match ad.deal {
+            crate::realty::Deal::Sale => "",
+            crate::realty::Deal::RentLong => "month",
+            crate::realty::Deal::RentDaily => "day",
+        }, home: ad.property.is_home(), estimate, basis, notes, probable_copy: copy, comps, photo: self.photo_rating(&row.domain, row.listing_id)?.map(crate::realty::photos::Rating::named) };
+        if let Some(x) = row.realty.as_mut() {
+            x.assessment = Some(outcome);
+            x.probable_copy = copy;
+        }
+        Ok((row, Some(card)))
+    }
+
+    /// What similar flats are offered for, learned from all ads of the flat's city and deal, and how long they stay.
+    /// Reads and checks every one of them: for one opened card.
+    pub fn flat_outlook(&self, row: &Row) -> Result<Option<FlatOutlook>> {
+        use crate::realty::metrics;
+        let Some(ad) = row.realty_ad() else { return Ok(None) };
+        let all = self.realty_pool()?;
+        let city = |a: &crate::realty::Ad| crate::text::fold(a.city.as_deref().unwrap_or("").trim());
+        let mine: Vec<crate::realty::Ad> = all.into_iter().filter(|a| a.deal == ad.deal && a.property == ad.property && city(a) == city(&ad)).collect();
+        let pool = crate::realty::Pool::new(mine.clone());
+        let usable: Vec<&crate::realty::Ad> = mine.iter().filter(|a| a.special().is_none() && !pool.is_copy(&a.key)).collect();
+        let learned = metrics::learn(&metrics::check(&pool, &usable), usable.len());
+        let mut expected = learned.as_ref().zip(pool.assess(&ad).ok()).and_then(|(l, e)| metrics::expected(l, &ad, &e));
+        if let Some(x) = expected.as_mut() {
+            x.corrections.iter_mut().for_each(|c| c.1 = crate::realty::labels::level(&c.1));
+        }
+        let now = chrono::Utc::now();
+        Ok(Some(FlatOutlook { expected, days: metrics::days_since(ad.published.as_deref(), now), city_age: metrics::age(&usable, now), was: ad.first_price.filter(|p| ad.price.is_some_and(|now| *p > now * 1.001)) }))
+    }
+
+    /// Fills the comparison of every flat among `rows`; costs nothing when there are none.
+    fn assess_rows(&self, rows: &mut [Row]) -> Result<()> {
+        if !rows.iter().any(|r| r.realty.is_some()) {
+            return Ok(());
+        }
+        let pool = crate::realty::Pool::new(self.realty_pool()?);
+        let ads: Vec<(usize, crate::realty::Ad)> = rows.iter().enumerate().filter_map(|(i, r)| Some((i, r.realty_ad()?))).collect();
+        let outcomes = pool.assess_all(&ads.iter().map(|a| &a.1).collect::<Vec<_>>());
+        for ((i, ad), o) in ads.iter().zip(outcomes) {
+            if let Some(x) = rows[*i].realty.as_mut() {
+                x.assessment = Some(o);
+                x.probable_copy = pool.is_copy(&ad.key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Latest row of one listing (any search that found it; a silent one only when no other did). Flats are not compared here.
     pub fn listing_row(&self, domain: &str, listing_id: i64) -> Result<Option<Row>> {
         use rusqlite::OptionalExtension;
-        let c = self.c();
-        Ok(c.query_row(&format!("{SELECT} WHERE l.domain IS ?1 AND l.listing_id = ?2 ORDER BY l.rowid DESC LIMIT 1"), rusqlite::params![domain, listing_id], map_row).optional()?)
+        let row = {
+            let c = self.c();
+            c.query_row(&format!("{SELECT} WHERE l.domain IS ?1 AND l.listing_id = ?2 ORDER BY l.search_id IN {SILENT_IDS}, l.rowid DESC LIMIT 1"), rusqlite::params![domain, listing_id], map_row).optional()?
+        };
+        Ok(row)
+    }
+
+    /// [`listing_row`](Self::listing_row) with the comparison of its flat. That reads every collected flat: for one card or message, not for lists.
+    pub fn assessed_row(&self, domain: &str, listing_id: i64) -> Result<Option<Row>> {
+        let row = self.listing_row(domain, listing_id)?;
+        self.assessed(row)
+    }
+
+    /// A row with the comparison of its flat filled in (other rows are returned as they are).
+    pub(crate) fn assessed(&self, row: Option<Row>) -> Result<Option<Row>> {
+        let Some(mut r) = row else { return Ok(None) };
+        self.assess_rows(std::slice::from_mut(&mut r))?;
+        Ok(Some(r))
     }
 
     /// The newest listings of all searches, each once and without those the user deleted.
     pub fn newest_listings(&self, limit: usize) -> Result<Vec<Row>> {
         let c = self.c();
         let mut st = c.prepare(&format!(
-            "{SELECT} WHERE l.rowid IN (SELECT MAX(x.rowid) FROM listings x GROUP BY x.domain, x.listing_id ORDER BY 1 DESC LIMIT ?1)
+            "{SELECT} WHERE l.rowid IN (SELECT MAX(x.rowid) FROM listings x WHERE x.search_id NOT IN {SILENT_IDS} GROUP BY x.domain, x.listing_id ORDER BY 1 DESC LIMIT ?1)
              AND NOT EXISTS(SELECT 1 FROM listing_meta m WHERE m.domain IS l.domain AND m.listing_id=l.listing_id AND m.excluded=1)"
         ))?;
         let v = st.query_map([limit as i64], map_row)?.collect::<std::result::Result<_, _>>()?;
@@ -363,8 +649,11 @@ impl Store {
             return Ok(None);
         }
         let ids = scope.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-        let c = self.c();
-        Ok(c.query_row(&format!("{SELECT} WHERE l.domain IS ?1 AND l.listing_id = ?2 AND l.search_id IN ({ids}) ORDER BY l.rowid DESC LIMIT 1"), rusqlite::params![domain, listing_id], map_row).optional()?)
+        let row = {
+            let c = self.c();
+            c.query_row(&format!("{SELECT} WHERE l.domain IS ?1 AND l.listing_id = ?2 AND l.search_id IN ({ids}) ORDER BY l.rowid DESC LIMIT 1"), rusqlite::params![domain, listing_id], map_row).optional()?
+        };
+        self.assessed(row)
     }
 
     /// Marketplaces on which a listing id exists within the given searches.
@@ -388,6 +677,7 @@ impl Store {
 
     pub fn listing_details(&self, domain: &str, listing_id: i64) -> Result<Option<Details>> {
         let Some(row) = self.listing_row(domain, listing_id)? else { return Ok(None) };
+        let (row, flat) = self.flat_card(row)?;
         let c = self.c();
         let photos: Option<String> =
             c.query_row("SELECT photos FROM listings WHERE rowid=(SELECT MAX(rowid) FROM listings WHERE domain IS ?1 AND listing_id=?2)", rusqlite::params![domain, listing_id], |r| r.get(0))?;
@@ -401,7 +691,7 @@ impl Store {
         drop(st);
         drop(c); // the store has one connection
         let ai_history = self.ai_history(domain, listing_id, crate::ai::queue::HISTORY_LIMIT)?;
-        Ok(Some(Details { row, photos, history, description_text, ai_history }))
+        Ok(Some(Details { row, photos, history, description_text, ai_history, flat }))
     }
 
     /// Toggle a favourite; returns the new state.
@@ -498,7 +788,16 @@ pub const COLUMNS: &[(&str, &str)] = &[
     ("price_history", "История цены"),
     ("source", "Источник"),
     ("status", "Статус"),
+    ("price_m2", "Цена за м²"),
+    ("vs_median", "К медиане"),
+    ("rooms", "Комнаты"),
+    ("area", "Площадь"),
+    ("floor", "Этаж"),
+    ("views", "Просмотры"),
 ];
+
+/// Columns that are off until the user turns them on: they say nothing about most ads.
+pub const OPTIONAL_COLUMNS: &[&str] = &["price_m2", "vs_median", "rooms", "area", "floor", "views"];
 
 pub fn column_label(key: &str) -> String {
     COLUMNS.iter().find(|c| c.0 == key).map(|c| crate::i18n::tr(c.1)).unwrap_or_default()
@@ -599,12 +898,135 @@ pub fn ai_tooltip(a: &Ai) -> String {
     t
 }
 
+/// One line for a message: the price of one m² and, when there is an estimate, its place among comparables.
+pub fn realty_line(r: &Row) -> Option<String> {
+    let m2 = r.price_per_m2()?;
+    let mut s = format!("{}/{}", fmt_price(Some(m2.round()), r.currency.as_deref()), crate::i18n::tr("м²"));
+    if let Some(Ok(a)) = r.realty.as_ref().and_then(|x| x.assessment.as_ref()) {
+        s += &format!(" · {}{:+.0} % {} ({})", if a.approximate { "≈ " } else { "" }, a.deviation_pct, crate::i18n::tr("к медиане"), crate::i18n::trf("аналогов: {0}", &[&a.n]));
+    }
+    Some(s)
+}
+
+/// `57` or `57.5` (an area written without a pointless `.0`).
+fn plain_number(x: f64) -> String {
+    if x.fract() == 0.0 { format!("{x:.0}") } else { format!("{x:.1}") }
+}
+
+fn gap_text(g: crate::realty::Gap) -> String {
+    use crate::realty::Gap;
+    match g {
+        Gap::NoPrice => crate::i18n::tr("у объявления нет цены"),
+        Gap::NoArea => crate::i18n::tr("у объявления не указана площадь"),
+        Gap::NoRooms => crate::i18n::tr("у объявления не указано число комнат"),
+        Gap::NoCity => crate::i18n::tr("у объявления не указан город"),
+        Gap::Special(s) => crate::i18n::tr(match s {
+            crate::realty::assess::Special::Share => "это комната или подселение, с целыми квартирами не сравнивается",
+            crate::realty::assess::Special::Daily => "это посуточная аренда, с долгой не сравнивается",
+            crate::realty::assess::Special::Hourly => "это почасовая аренда, ни с суточной, ни с долгой не сравнивается",
+            crate::realty::assess::Special::Basement => "это цокольный или подвальный этаж, с обычными квартирами не сравнивается",
+        }),
+        Gap::Varied => crate::i18n::tr("цены помещений указаны по-разному (за м² и за всё), сравнивать их нельзя"),
+        Gap::TooFew(n) => crate::i18n::trf("аналогов слишком мало: {0}, нужно не меньше {1}", &[&n, &crate::realty::assess::MIN_COMPS]),
+    }
+}
+
+fn step_text(s: crate::realty::Step, p: crate::realty::Property) -> String {
+    use crate::realty::Step;
+    if p != crate::realty::Property::Flat {
+        return crate::i18n::tr(match s {
+            Step::District => "Подбор: тот же район и вид недвижимости, площадь ±20 %",
+            Step::City => "Подбор: весь город, тот же вид недвижимости, площадь ±20 %",
+            Step::CityWide => "Подбор: весь город, тот же вид недвижимости, площадь ±30 %",
+        });
+    }
+    crate::i18n::tr(match s {
+        Step::District => "Подбор: тот же район, то же число комнат, площадь ±20 %",
+        Step::City => "Подбор: весь город, то же число комнат, площадь ±20 %",
+        Step::CityWide => "Подбор: весь город, то же число комнат, площадь ±30 %",
+    })
+}
+
+/// The columns of a flat: facts, price per m² and the place among comparables. Other ads show a dash.
+fn realty_cell(r: &Row, col: &str, c: &mut CellData) {
+    c.display = "—".into();
+    if col == "views" {
+        if let Some(v) = r.views {
+            c.display = group_thousands(v);
+            c.tooltip = crate::i18n::tr("Просмотры — это не продажи и не спрос");
+        }
+        return;
+    }
+    let Some(x) = r.realty.as_ref() else { return };
+    match col {
+        "rooms" => {
+            if let Some(n) = x.rooms {
+                c.display = n.to_string();
+            }
+        }
+        "area" => {
+            if let Some(a) = x.area_m2 {
+                c.display = format!("{} {}", plain_number(a), crate::i18n::tr("м²"));
+            }
+        }
+        "floor" => match (x.floor, x.floors) {
+            (Some(f), Some(n)) => c.display = format!("{f}/{n}"),
+            (Some(f), None) => c.display = f.to_string(),
+            _ => {}
+        },
+        "price_m2" => {
+            if let Some(m2) = r.price_per_m2() {
+                c.display = format!("{}/{}", fmt_price(Some(m2.round()), r.currency.as_deref()), crate::i18n::tr("м²"));
+                match x.deal.as_str() {
+                    "rent_long" => c.tooltip = crate::i18n::tr("Аренда: цена за месяц"),
+                    "rent_daily" => c.tooltip = crate::i18n::tr("Аренда: цена за сутки"),
+                    _ => {}
+                }
+            }
+        }
+        _ => match &x.assessment {
+            Some(Ok(a)) => {
+                c.display = format!("{}{:+.0} %", if a.approximate { "≈ " } else { "" }, a.deviation_pct);
+                c.tone = match a.position {
+                    crate::realty::Position::BelowTypical => "info",
+                    crate::realty::Position::AboveTypical => "warn",
+                    crate::realty::Position::Typical => "",
+                }
+                .into();
+                let money = |v: f64| fmt_price(Some(v.round()), r.currency.as_deref());
+                let mut t = vec![
+                    crate::i18n::trf("Медиана цены за м² у аналогов: {0}", &[&money(a.median)]),
+                    crate::i18n::trf("Типичный диапазон (четверти): {0} — {1}", &[&money(a.q1), &money(a.q3)]),
+                    crate::i18n::trf("Аналогов: {0}; отложено как выбросы: {1}", &[&a.n, &a.outliers]),
+                    step_text(a.step, crate::realty::Property::from_key(&x.property).unwrap_or_default()),
+                ];
+                if a.approximate {
+                    t.push(crate::i18n::trf("Приблизительно: аналогов меньше {0}", &[&crate::realty::assess::ENOUGH_COMPS]));
+                }
+                if x.probable_copy {
+                    t.push(crate::i18n::tr("Похоже на копию более дешёвого объявления: в аналоги не входит"));
+                }
+                t.push(crate::i18n::tr("Это цены объявлений, а не сделок; учтены только объявления, собранные программой"));
+                c.tooltip = t.join("\n");
+            }
+            Some(Err(g)) => {
+                c.tooltip = crate::i18n::trf("Оценки нет: {0}", &[&gap_text(*g)]);
+                if x.probable_copy {
+                    c.tooltip += &format!("\n{}", crate::i18n::tr("Похоже на копию более дешёвого объявления: в аналоги не входит"));
+                }
+            }
+            None => {}
+        },
+    }
+}
+
 pub fn cell(r: &Row, col: &str) -> CellData {
     let mut c = CellData { key: r.key(), ..Default::default() };
     match col {
         "title" => {
-            c.display = if r.favorite { format!("⭐ {}", r.title) } else { r.title.clone() };
-            c.tooltip = r.title.clone();
+            let copy = r.realty.as_ref().is_some_and(|x| x.probable_copy);
+            c.display = format!("{}{}{}", if r.favorite { "⭐ " } else { "" }, if copy { "⧉ " } else { "" }, r.title);
+            c.tooltip = if copy { format!("{}\n{}", r.title, crate::i18n::tr("Похоже на копию более дешёвого объявления: в аналоги не входит")) } else { r.title.clone() };
         }
         "price" => {
             c.display = fmt_price(r.price, r.currency.as_deref());
@@ -683,6 +1105,7 @@ pub fn cell(r: &Row, col: &str) -> CellData {
             _ => c.display = "—".into(),
         },
         "source" => c.display = r.domain.clone(),
+        "price_m2" | "vs_median" | "rooms" | "area" | "floor" | "views" => realty_cell(r, col, &mut c),
         "status" => {
             c.display = status_label(&r.status);
             c.tone = match r.status.as_str() {
@@ -841,6 +1264,195 @@ mod tests {
         assert!(st.listing_details("olx.pl", 999).unwrap().is_none());
     }
 
+    fn flat_ad(id: i64, per_m2: f64, area: Option<f64>) -> crate::olx::Listing {
+        let facts = crate::realty::Facts { deal: Some(crate::realty::Deal::Sale), property: Some(crate::realty::Property::Flat), rooms: Some(2), area_m2: area, floor: Some(3), floors: Some(9), district: Some("Бостандыкский".into()), ..Default::default() };
+        crate::olx::Listing {
+            id,
+            title: format!("Квартира {id}"),
+            url: "u".into(),
+            price: Some(per_m2 * area.unwrap_or(50.0)),
+            currency: Some("KZT".into()),
+            price_local: Some(per_m2 * area.unwrap_or(50.0)),
+            city: Some("Алматы".into()),
+            photo: Some(format!("https://x/{id}.jpg")),
+            created: Some("2030-01-01T00:00:00+00:00".into()),
+            realty: Some(facts),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn flats_are_compared_sorted_and_shown_in_the_table_and_export() {
+        let st = Store::memory().unwrap();
+        let id = st.add_search(&Search { name: "s".into(), domain: "olx.kz".into(), query: "q".into(), sort: "newest".into(), interval_s: 300, active: true, ..Default::default() }).unwrap();
+        let mut items: Vec<_> = (1..=20).map(|i| flat_ad(i, 800_000.0 + 1_000.0 * i as f64, Some(50.0))).collect();
+        items.push(flat_ad(100, 1_200_000.0, Some(50.0))); // dear
+        items.push(flat_ad(101, 900_000.0, None)); // no area
+        items.push(crate::olx::Listing { id: 102, title: "Велосипед".into(), url: "u".into(), price: Some(5.0), created: Some("2030-01-01T00:00:00+00:00".into()), ..Default::default() });
+        st.seed(id, &items).unwrap();
+        let get = |sort: &str, desc: bool| st.query_listings(&ListingFilter { sort: sort.into(), desc, ..Default::default() }).unwrap().0;
+        let ids = |rows: &[Row]| rows.iter().map(|r| r.listing_id).collect::<Vec<_>>();
+
+        let rows = get("date", true);
+        let dear = rows.iter().find(|r| r.listing_id == 100).unwrap();
+        let a = dear.realty.as_ref().unwrap().assessment.clone().unwrap().expect("20 comparables are enough");
+        assert_eq!((a.n, a.step, a.approximate, a.position), (20, crate::realty::Step::District, false, crate::realty::Position::AboveTypical));
+        assert!(a.deviation_pct > 40.0, "{a:?}");
+        assert!(matches!(rows.iter().find(|r| r.listing_id == 101).unwrap().realty.as_ref().unwrap().assessment, Some(Err(crate::realty::Gap::NoArea))));
+        assert!(rows.iter().find(|r| r.listing_id == 102).unwrap().realty.is_none(), "not a flat: no facts, no estimate");
+
+        // sorting by price per m²; flats without an area and other ads stay last in both directions
+        assert_eq!(ids(&get("price_m2", true))[0], 100);
+        assert_eq!(ids(&get("price_m2", false))[0], 1);
+        for desc in [true, false] {
+            let r = ids(&get("price_m2", desc));
+            assert_eq!(&r[r.len() - 2..].iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(), &[101, 102], "desc={desc}");
+        }
+        // sorting by the place among comparables, which needs all of them: same rules
+        assert_eq!(ids(&get("vs_median", true))[0], 100);
+        assert_eq!(ids(&get("vs_median", false))[0], 1);
+        let tail = ids(&get("vs_median", false));
+        assert_eq!(tail.len(), 23);
+        assert!(tail[21..].contains(&101) && tail[21..].contains(&102));
+        assert_eq!(ids(&get("area", false)).len(), 23);
+
+        // cells
+        let d = cell(dear, "vs_median");
+        assert!(d.display.starts_with('+') && !d.display.starts_with("≈"), "{}", d.display);
+        assert_eq!(d.tone, "warn");
+        assert!(d.tooltip.contains("20") && d.tooltip.contains("район"), "{}", d.tooltip);
+        let no_area = rows.iter().find(|r| r.listing_id == 101).unwrap();
+        assert_eq!(cell(no_area, "vs_median").display, "—");
+        assert!(cell(no_area, "vs_median").tooltip.contains("площадь"), "{}", cell(no_area, "vs_median").tooltip);
+        assert_eq!((cell(dear, "rooms").display.as_str(), cell(dear, "floor").display.as_str()), ("2", "3/9"));
+        assert_eq!(cell(dear, "area").display, "50 м²");
+        assert!(cell(dear, "price_m2").display.contains("1\u{a0}200\u{a0}000"), "{}", cell(dear, "price_m2").display);
+        let bike = rows.iter().find(|r| r.listing_id == 102).unwrap();
+        for col in ["price_m2", "vs_median", "rooms", "area", "floor", "views"] {
+            assert_eq!(cell(bike, col).display, "—", "{col}");
+        }
+        // export: numbers stay numbers, nothing is invented
+        use crate::export::{value, Val};
+        assert_eq!(value(dear, "rooms"), Val::Num(2.0));
+        assert_eq!(value(dear, "price_m2"), Val::Num(1_200_000.0));
+        assert!(matches!(value(dear, "vs_median"), Val::Num(x) if x > 40.0));
+        assert_eq!((value(no_area, "price_m2"), value(no_area, "vs_median"), value(bike, "area")), (Val::Empty, Val::Empty, Val::Empty));
+    }
+
+    #[test]
+    fn flat_filters_copy_marks_and_the_telegram_line() {
+        let st = Store::memory().unwrap();
+        let id = st.add_search(&Search { name: "s".into(), domain: "olx.kz".into(), query: "q".into(), sort: "newest".into(), interval_s: 300, active: true, ..Default::default() }).unwrap();
+        let mut items: Vec<_> = (1..=20).map(|i| flat_ad(i, 800_000.0 + 1_000.0 * i as f64, Some(40.0 + i as f64))).collect();
+        // a flat of 3 rooms; and a copy of ad 5 (same photo, figures within the limits, 0.4 % dearer)
+        let three = crate::olx::Listing { realty: Some(crate::realty::Facts { rooms: Some(3), area_m2: Some(80.0), ..items[0].realty.clone().unwrap() }), ..flat_ad(50, 900_000.0, Some(80.0)) };
+        let five = items[4].clone();
+        let copy = crate::olx::Listing { id: 200, title: "Другое название".into(), price: five.price.map(|p| p * 1.004), photo: five.photo.clone(), ..five.clone() };
+        items.extend([three, copy]);
+        st.seed(id, &items).unwrap();
+        let ids = |f: ListingFilter| {
+            let mut v: Vec<i64> = st.query_listings(&f).unwrap().0.iter().map(|r| r.listing_id).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(ListingFilter { rooms: vec![3], ..Default::default() }), [50]);
+        assert_eq!(ids(ListingFilter { rooms: vec![1, 3], ..Default::default() }), [50]);
+        assert_eq!(ids(ListingFilter { min_area: Some(75.0), ..Default::default() }), [50]);
+        assert_eq!(ids(ListingFilter { max_area: Some(42.0), ..Default::default() }), [1, 2]);
+        assert_eq!(ids(ListingFilter { min_price_m2: Some(819_000.0), ..Default::default() }), [19, 20, 50]);
+        assert_eq!(ids(ListingFilter { max_price_m2: Some(802_500.0), ..Default::default() }), [1, 2]);
+        assert_eq!(ids(ListingFilter { deal: Some("sale".into()), ..Default::default() }).len(), 22);
+        assert!(ids(ListingFilter { deal: Some("rent_long".into()), ..Default::default() }).is_empty());
+        assert_eq!(ids(ListingFilter { deal: Some("nonsense".into()), ..Default::default() }).len(), 22, "an unknown deal is ignored, not a reason to hide everything");
+
+        let rows = st.query_listings(&ListingFilter::default()).unwrap().0;
+        let find = |id: i64| rows.iter().find(|r| r.listing_id == id).unwrap();
+        assert!(find(200).realty.as_ref().unwrap().probable_copy && !find(5).realty.as_ref().unwrap().probable_copy);
+        assert!(cell(find(200), "title").display.starts_with("⧉ ") && !cell(find(5), "title").display.contains('⧉'));
+        assert!(cell(find(200), "title").tooltip.contains("копию"), "{}", cell(find(200), "title").tooltip);
+
+        // the line of a message: price of an m², deviation, number of comparables
+        assert!(st.listing_row("olx.kz", 5).unwrap().unwrap().realty.unwrap().assessment.is_none(), "a plain row does not read all the flats");
+        let row = st.assessed_row("olx.kz", 5).unwrap().unwrap();
+        let line = realty_line(&row).expect("a flat with an estimate");
+        assert!(line.contains("/м²") && line.contains("к медиане") && line.contains("аналогов: "), "{line}");
+        let html = crate::notify::Note::from_row(&row, &[]).html(&crate::notify::NotifySettings::default(), &[], false, 3500);
+        assert!(html.contains("📐") && html.contains("к медиане"), "{html}");
+        // not a flat: no line at all
+        st.seed(id, &[crate::olx::Listing { id: 300, title: "Стол".into(), url: "u".into(), price: Some(5.0), ..Default::default() }]).unwrap();
+        let table = st.listing_row("olx.kz", 300).unwrap().unwrap();
+        assert!(realty_line(&table).is_none() && !crate::notify::Note::from_row(&table, &[]).html(&crate::notify::NotifySettings::default(), &[], false, 3500).contains("📐"));
+    }
+
+    #[test]
+    fn the_card_of_a_flat_explains_the_estimate_and_lists_the_nearest_comparables() {
+        let st = Store::memory().unwrap();
+        let id = st.add_search(&Search { name: "s".into(), domain: "olx.kz".into(), query: "q".into(), sort: "newest".into(), interval_s: 300, active: true, ..Default::default() }).unwrap();
+        let mut items: Vec<_> = (1..=20).map(|i| flat_ad(i, 800_000.0 + 1_000.0 * i as f64, Some(44.0 + i as f64 * 0.6))).collect();
+        items.push(flat_ad(60, 5_000_000.0, Some(50.0))); // an outlier next to it in area must not be listed
+        let ground = |l: crate::olx::Listing| crate::olx::Listing { realty: l.realty.map(|f| crate::realty::Facts { floor: Some(1), year_built: Some(1975), ..f }), ..l };
+        items.push(ground(flat_ad(100, 900_000.0, Some(50.0))));
+        items.push(flat_ad(101, 900_000.0, None));
+        items.push(crate::olx::Listing { id: 102, title: "Стол".into(), url: "u".into(), price: Some(5.0), ..Default::default() });
+        st.seed(id, &items).unwrap();
+        let f = st.listing_details("olx.kz", 100).unwrap().unwrap().flat.expect("a flat has the block");
+        let e = f.estimate.as_ref().unwrap();
+        assert_eq!((e.n, e.outliers, f.comps.len(), f.price_m2), (20, 1, CARD_COMPS, Some(900_000.0)));
+        assert_eq!(f.comps[0].key, "olx.kz:10", "50 m² is the nearest");
+        let far: Vec<f64> = f.comps.iter().map(|c| (c.area_m2.unwrap() - 50.0).abs()).collect();
+        assert!(far.windows(2).all(|w| w[0] <= w[1]) && f.comps.iter().all(|c| c.key != "olx.kz:60" && c.key != "olx.kz:100"), "{far:?}");
+        assert_eq!(f.notes, ["первый этаж", "год постройки: 1975"]);
+        assert!(f.basis.contains("тот же район"));
+        // no area: the reason instead of numbers; not a flat: no block
+        let none = st.listing_details("olx.kz", 101).unwrap().unwrap().flat.unwrap();
+        assert!(none.estimate.is_none() && none.comps.is_empty() && none.basis.contains("площадь"), "{}", none.basis);
+        assert!(st.listing_details("olx.kz", 102).unwrap().unwrap().flat.is_none());
+    }
+
+    #[test]
+    fn ads_of_a_silent_search_stay_out_of_the_common_lists() {
+        let st = Store::memory().unwrap();
+        let add = |name: &str| st.add_search(&Search { name: name.into(), domain: "olx.kz".into(), query: "q".into(), sort: "newest".into(), interval_s: 300, active: true, ..Default::default() }).unwrap();
+        let (mine, city) = (add("mine"), add("city"));
+        st.set_search_silent(city).unwrap();
+        st.seed(mine, &[flat_ad(1, 800_000.0, Some(50.0))]).unwrap();
+        st.seed(city, &(1..=9).map(|i| flat_ad(i, 800_000.0 + i as f64, Some(50.0))).collect::<Vec<_>>()).unwrap();
+        let ids = |f: ListingFilter| {
+            let mut v: Vec<i64> = st.query_listings(&f).unwrap().0.iter().map(|r| r.listing_id).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(ListingFilter::default()), [1], "found by the user's own search too");
+        assert_eq!(ids(ListingFilter { search_id: Some(city), ..Default::default() }).len(), 9, "its own tab shows everything");
+        st.fav_set("olx.kz", 7, true).unwrap();
+        assert_eq!(ids(ListingFilter { favorites_only: true, ..Default::default() }), [7]);
+        assert_eq!(st.newest_listings(50).unwrap().len(), 1);
+        assert_eq!(st.realty_pool().unwrap().len(), 9, "the statistics use all of them");
+        // the later row of the silent search must not take the ad away from the search that has a chat
+        assert_eq!(st.listing_row("olx.kz", 1).unwrap().unwrap().search_id, mine);
+        assert_eq!(st.listing_row("olx.kz", 7).unwrap().unwrap().search_id, city);
+    }
+
+    #[test]
+    fn a_deleted_flat_is_not_a_comparable_and_other_cities_do_not_mix() {
+        let st = Store::memory().unwrap();
+        let id = st.add_search(&Search { name: "s".into(), domain: "olx.kz".into(), query: "q".into(), sort: "newest".into(), interval_s: 300, active: true, ..Default::default() }).unwrap();
+        let mut items: Vec<_> = (1..=6).map(|i| flat_ad(i, 800_000.0 + 1_000.0 * i as f64, Some(50.0))).collect();
+        items.extend((10..=30).map(|i| crate::olx::Listing { city: Some("Астана".into()), ..flat_ad(i, 300_000.0, Some(50.0)) }));
+        items.push(flat_ad(100, 810_000.0, Some(50.0)));
+        st.seed(id, &items).unwrap();
+        let est = |st: &Store| st.listing_row("olx.kz", 100).unwrap().map(|r| r.key()).and_then(|_| {
+            st.query_listings(&ListingFilter::default()).unwrap().0.into_iter().find(|r| r.listing_id == 100).unwrap().realty.unwrap().assessment
+        });
+        let a = est(&st).unwrap().expect("6 flats of the same city: approximate");
+        assert_eq!((a.n, a.approximate), (6, true), "21 cheaper flats of another city are not counted");
+        // deleting one comparable leaves 5, deleting another leaves 4: no estimate any more
+        st.set_excluded("olx.kz", 1, true).unwrap();
+        assert_eq!(est(&st).unwrap().unwrap().n, 5);
+        st.set_excluded("olx.kz", 2, true).unwrap();
+        assert_eq!(est(&st).unwrap(), Err(crate::realty::Gap::TooFew(4)));
+    }
+
     #[test]
     fn settings_roundtrip_and_html_stripping() {
         let st = Store::memory().unwrap();
@@ -862,6 +1474,33 @@ mod tests {
         assert_eq!(fmt_date(None), "—");
         assert_eq!(fmt_date(Some("garbage")), "—");
         assert_eq!(strip_html(""), "");
+    }
+
+    /// A city read by a reference search: the table, a card and the overview must stay interactive.
+    #[test]
+    fn twenty_thousand_flats_stay_fast() {
+        let st = Store::memory().unwrap();
+        let id = st.add_search(&Search { name: "s".into(), domain: "olx.kz".into(), query: "q".into(), sort: "newest".into(), interval_s: 300, active: true, ..Default::default() }).unwrap();
+        let items: Vec<_> = (0..20_000i64)
+            .map(|i| {
+                let l = flat_ad(i, 700_000.0 + (i % 997) as f64 * 500.0, Some(30.0 + (i % 60) as f64));
+                let f = crate::realty::Facts { rooms: Some(1 + (i % 4) as u8), floor: Some(1 + (i % 9) as u16), district: Some(format!("район {}", i % 8)), ..l.realty.clone().unwrap() };
+                crate::olx::Listing { realty: Some(f), ..l }
+            })
+            .collect();
+        st.seed(id, &items).unwrap();
+        let time = |what: &str, f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            f();
+            eprintln!("20k flats, {what}: {:?}", t.elapsed());
+            t.elapsed()
+        };
+        let table = time("table", &|| assert_eq!(st.query_listings(&ListingFilter::default()).unwrap().0.len(), MAX_ROWS));
+        let sorted = time("sorted by median", &|| assert_eq!(st.query_listings(&ListingFilter { sort: "vs_median".into(), ..Default::default() }).unwrap().0.len(), MAX_ROWS));
+        let card = time("card", &|| assert!(st.listing_details("olx.kz", 77).unwrap().unwrap().flat.unwrap().estimate.is_some()));
+        let view = time("overview", &|| assert!(crate::realty::overview::overview(&st.realty_pool().unwrap(), &Default::default()).stats.is_some()));
+        let limit = std::time::Duration::from_secs(30); // a debug build; guards against a quadratic step, not a benchmark
+        assert!(table < limit && sorted < limit && card < limit && view < limit);
     }
 
     /// The window re-queries after every poll: with the maximum number of rows it must stay interactive.

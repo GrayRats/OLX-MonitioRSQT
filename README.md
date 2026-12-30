@@ -67,7 +67,7 @@ Handy Telegram commands (from an approved chat):
 
 - **Your token and keys** are never written into logs or screens; they are masked as `***`.
 - **Your data stays on your machine:** a local database, file mode `0600`, backups before every upgrade.
-- **AI sees the ad, not the person.** Seller, seller type, publication date, delivery, bonuses, discounts and photos are never sent.
+- **AI sees the ad, not the person.** Seller, seller type, publication date, delivery, bonuses and discounts are never sent. Photos are never sent to online services; if you switch it on, a model on your own computer can rate the condition of a flat from its photos.
 - **Polite to websites:** read-only requests, pauses between them (Kaspi Shop: 10 s, as `robots.txt` asks), retries with growing waits.
 
 ## Configuration

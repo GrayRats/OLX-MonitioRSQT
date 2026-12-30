@@ -662,6 +662,57 @@ impl Backend {
             Ok(c.market(r.searches, r.keys).await?.to_string())
         });
     }
+    /// The real estate window: `refs_result("realty")` with [`crate::realty::overview::Overview`].
+    #[qslot]
+    fn realty_overview(&self, request_json: String) {
+        let c = self.core.clone();
+        self.spawn_refs("realty", async move {
+            let req: crate::realty::overview::Request = if request_json.trim().is_empty() { Default::default() } else { serde_json::from_str(&request_json)? };
+            // thousands of estimates: not on the async threads
+            Ok(serde_json::to_string(&tokio::task::spawn_blocking(move || c.realty_overview(&req)).await??)?)
+        });
+    }
+    /// The local photo model: on/off, address, model. Only an address of this computer is accepted.
+    #[qslot]
+    fn save_photo_settings(&mut self, json: String) {
+        let r = serde_json::from_str::<crate::realty::photos::PhotoSettings>(&json).map_err(anyhow::Error::from).and_then(|s| s.save(&self.core.store));
+        self.sync_op("image_settings", r);
+    }
+    /// The condition of a flat from its photos: `refs_result("photo_rating")` with `{key, rating}` or `{key, error}`.
+    #[qslot]
+    fn rate_photos(&self, key: String) {
+        let c = self.core.clone();
+        self.spawn_refs("photo_rating", async move {
+            Ok(match c.rate_photos(&key).await {
+                Ok(r) => serde_json::json!({"key": key, "rating": r}),
+                Err(e) => serde_json::json!({"key": key, "error": e.to_string()}),
+            }
+            .to_string())
+        });
+    }
+    /// A question about one listing: `refs_result("ask")` with `{key, question, answer}` or `{key, question, error}`.
+    /// `earlier` = JSON list of `{question, answer}` already in the card.
+    #[qslot]
+    fn ask_ai(&self, key: String, question: String, earlier: String) {
+        let c = self.core.clone();
+        self.spawn_refs("ask", async move {
+            let earlier: Vec<crate::ai::ask::Earlier> = serde_json::from_str(&earlier).unwrap_or_default();
+            Ok(match crate::ai::ask::ask(&c.store, &key, &question, &earlier).await {
+                Ok(a) => serde_json::json!({"key": key, "question": question, "answer": a}),
+                Err(e) => serde_json::json!({"key": key, "question": question, "error": e.to_string()}),
+            }
+            .to_string())
+        });
+    }
+    /// Creates the reference search of a city: `refs_result("realty_reference")` with `{id}`.
+    #[qslot]
+    fn realty_reference(&self, property: String, deal: String, city: String) {
+        let c = self.core.clone();
+        self.spawn_refs("realty_reference", async move {
+            let id = c.create_reference_search(&property, &deal, &city).await?;
+            Ok(serde_json::json!({"id": id}).to_string())
+        });
+    }
     /// Filters without what the marketplace or the chosen categories do not have:
     /// `refs_result("fit_filters")` with `{filters, removed: [names]}`.
     #[qslot]

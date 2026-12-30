@@ -1,6 +1,7 @@
 //! AI analysis of listings found by the monitor (never searches by itself).
 //! Optional: with AI disabled nothing here runs and monitoring is unaffected.
 pub mod analyzer;
+pub mod ask;
 pub mod batch;
 pub mod compare;
 pub mod history;
@@ -321,7 +322,21 @@ pub fn with_language(prompt: &str, lang: &str) -> String {
 }
 
 /// Is a text of some length written in another script than the interface language needs? (Small models drift into English.)
+/// A text with words that mix scripts («комнаtа») or with characters of a language nobody asked for: what a small
+/// quantised model writes when it loses the thread.
+fn garbled(text: &str) -> bool {
+    let foreign = text.chars().filter(|c| matches!(*c, '\u{2E80}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}')).count();
+    let mixed = text
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| w.chars().any(|c| ('\u{400}'..='\u{4FF}').contains(&c)) && w.chars().any(|c| c.is_ascii_alphabetic()))
+        .count();
+    foreign > 0 || mixed >= 3
+}
+
 pub(crate) fn wrong_language(text: &str, lang: &str) -> bool {
+    if garbled(text) {
+        return true;
+    }
     let cyrillic = text.chars().filter(|c| ('\u{400}'..='\u{4FF}').contains(c)).count();
     let latin = text.chars().filter(|c| c.is_alphabetic() && *c < '\u{250}').count();
     let all = cyrillic + latin;
@@ -468,11 +483,24 @@ mod tests {
             seller_since: Some("СЕКРЕТ".into()),
             views: Some(777_777),
             refreshed: Some("СЕКРЕТ".into()),
-            attrs: vec![a("Доставка"), a("Цена с бонусами"), a("Тип продавца"), a("Доставка по городу"), ("Память".into(), "16 ГБ".into())],
+            attrs: vec![a("Доставка"), a("Цена с бонусами"), a("Тип продавца"), a("Тип собственности"), a("Доставка по городу"), ("Память".into(), "16 ГБ".into())],
             ..Default::default()
         };
         let sent = listing_payload(&r, &[]).to_string();
         assert!(sent.contains("16 ГБ") && !sent.contains("СЕКРЕТ") && !sent.contains("777777"), "{sent}");
+        // «Тип собственности»: от хозяина / от агентства is the type of the seller; every request to a model is built from this payload
+        let owner = Row { attrs: vec![("Тип собственности".into(), "От хозяина".into()), ("Комнат".into(), "2".into())], ..Default::default() };
+        let sent = [listing_payload(&owner, &[]).to_string(), super::compare::build_request(&[(owner.clone(), vec![]), (owner, vec![])], "ru").unwrap().user].join("\n");
+        assert!(sent.contains("Комнат") && !sent.contains("хозяина") && !sent.contains("Тип собственности"), "{sent}");
+    }
+
+    #[test]
+    fn garbled_text_is_recognised_and_clean_text_is_not() {
+        // what a real quantised model wrote on 30.12.2026
+        assert!(wrong_language("Основной Concern: нет документов. Аналогичные-flat стоят дороже, gute维护 des дома, торгова margin.", "ru"));
+        assert!(wrong_language("Покупaкe-интерeсaнt долe попросиkе акtуальnо-техникоко-пасспорт", "ru"));
+        assert!(!wrong_language("Цена ниже медианы похожих квартир (iPhone, MacBook, 2-к). Стоит уточнить документы у продавца.", "ru"));
+        assert!(!wrong_language("Ціна нижча за медіану схожих квартир, варто уточнити документи.", "uk"));
     }
 
     #[test]

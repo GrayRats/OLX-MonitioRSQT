@@ -352,7 +352,10 @@ ApplicationWindow {
                 exchange_only: exchOnlyBox.checked,
                 high_cost_risk: riskBox.checked,
                 favorites_only: pane.favoritesOnly || favBox.checked,
-                min_price: num(minP.text), max_price: num(maxP.text)
+                min_price: num(minP.text), max_price: num(maxP.text),
+                rooms: roomsF.text.split(/[\s,;]+/).map(v => parseInt(v)).filter(n => n > 0 && n <= 20),
+                min_area: num(minA.text), max_area: num(maxA.text),
+                min_price_m2: num(minM2.text), max_price_m2: num(maxM2.text)
             }))
             firstPageTop()
             if (otherSearch) refreshFigures()
@@ -362,6 +365,7 @@ ApplicationWindow {
             textF.text = ""; searchBox.currentIndex = 0; minAiBox.currentIndex = 0; verdictBox.currentIndex = 0; statusBox.currentIndex = 0
             analyzedBox.checked = false; ratedBox.checked = false; stateBox.currentIndex = 0
             exchOnlyBox.checked = false; riskBox.checked = false; favBox.checked = false; minP.text = ""; maxP.text = ""
+            roomsF.text = ""; minA.text = ""; maxA.text = ""; minM2.text = ""; maxM2.text = ""
             applyNow()
         }
         Component.onCompleted: { if (searchId > 0 || favoritesOnly) applyNow(); recount(); if (visible) refreshFigures() }
@@ -399,10 +403,16 @@ ApplicationWindow {
             TCheck { id: favBox; visible: !pane.favoritesOnly; text: tx("Только избранные"); onToggled: pane.applyNow() }
             TextField { implicitHeight: 36; id: minP; implicitWidth: 100; placeholderText: tx("цена от"); onTextChanged: debounce.restart() }
             TextField { implicitHeight: 36; id: maxP; implicitWidth: 100; placeholderText: tx("цена до"); onTextChanged: debounce.restart() }
+            TextField { implicitHeight: 36; id: roomsF; implicitWidth: 120; placeholderText: tx("комнаты, напр. 2,3"); ToolTip.visible: hovered; ToolTip.text: tx("Только квартиры: числа комнат через запятую"); onTextChanged: debounce.restart() }
+            TextField { implicitHeight: 36; id: minA; implicitWidth: 100; placeholderText: tx("площадь от"); onTextChanged: debounce.restart() }
+            TextField { implicitHeight: 36; id: maxA; implicitWidth: 100; placeholderText: tx("площадь до"); onTextChanged: debounce.restart() }
+            TextField { implicitHeight: 36; id: minM2; implicitWidth: 110; placeholderText: tx("за м² от"); onTextChanged: debounce.restart() }
+            TextField { implicitHeight: 36; id: maxM2; implicitWidth: 110; placeholderText: tx("за м² до"); onTextChanged: debounce.restart() }
             IconButton { glyph: "undo"; text: ""; tip: tx("Сбросить все фильтры"); onClicked: pane.resetFilters() }
             IconButton { glyph: "columns"; text: ""; tip: tx("Выбрать столбцы таблицы и их порядок"); onClicked: colDlg.openIt(pane) }
             IconButton { glyph: "download"; text: ""; tip: tx("Экспортировать объявления в XLSX или CSV"); onClicked: exportDlg.openIt(pane, false) }
             IconButton { glyph: "chart"; text: ""; tip: tx("Цены по объявлениям"); Accessible.name: tip; onClicked: marketDlg.openFor(pane, searchBox.currentIndex > 0 ? root.appState.searches[searchBox.currentIndex - 1].id : pane.searchId) }
+            IconButton { glyph: "pin"; text: ""; tip: tx("Недвижимость: цена за м² по городу, районам и комнатам"); Accessible.name: tip; onClicked: realtyDlg.openIt(pane) }
         }
 
         // bulk action bar: appears as soon as anything is ticked
@@ -1042,6 +1052,10 @@ ApplicationWindow {
             } else if (kind === "similar") card.showSimilar(ok, json)
             else if (kind === "product" || kind === "reviews" || kind === "offers") card.showPart(kind, ok, json)
             else if (kind === "market") marketDlg.answer(ok, json)
+            else if (kind === "realty") realtyDlg.answer(ok, json)
+            else if (kind === "ask") card.showAnswer(ok, json)
+            else if (kind === "photo_rating") card.showRating(ok, json)
+            else if (kind === "realty_reference") realtyDlg.referenceAnswer(ok, json)
             else if (kind === "batch_started") batchDlg.started(ok, json)
             else if (kind === "batch") batchDlg.answer(ok, json)
         }
@@ -2290,6 +2304,10 @@ ApplicationWindow {
                     function load() {
                         var s = root.appState.images || ({})
                         imgCardCb.checked = s.card !== false
+                        var p = root.appState.photo_ai || ({})
+                        photoCb.checked = p.enabled === true
+                        photoUrl.text = p.endpoint || ""
+                        photoModel.text = p.model || ""
                     }
 
                     Component.onCompleted: load()
@@ -2320,6 +2338,26 @@ ApplicationWindow {
                         IconButton { glyph: "save";
                             text: tx("Сохранить")
                             onClicked: Backend.save_image_settings(JSON.stringify({ card: imgCardCb.checked, telegram: (root.appState.images || {}).telegram === true }))
+                        }
+
+                        Label { Layout.topMargin: 10; font.bold: true; text: tx("Состояние квартиры по фото (локальная модель)") }
+                        TCheck { id: photoCb; text: tx("Разрешить анализ фото моделью на этом компьютере") }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            TextField { id: photoUrl; Layout.fillWidth: true; Layout.preferredWidth: 3; placeholderText: "http://127.0.0.1:1234/v1"; Accessible.name: tx("Адрес локального сервера") }
+                            TextField { id: photoModel; Layout.fillWidth: true; Layout.preferredWidth: 2; placeholderText: tx("модель (пусто: та, что загружена)") }
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            opacity: 0.7
+                            text: tx("Нужен запущенный сервер с моделью, которая читает изображения: llama-server, LM Studio или Ollama. Принимается только адрес этого компьютера, в интернет-сервисы фото не отправляются. Анализ запускается только кнопкой в карточке квартиры, до четырёх фото; сами фото не сохраняются.")
+                        }
+                        IconButton {
+                            glyph: "save"
+                            text: tx("Сохранить")
+                            onClicked: Backend.save_photo_settings(JSON.stringify({ enabled: photoCb.checked, endpoint: photoUrl.text.trim(), model: photoModel.text.trim() }))
                         }
                     }
                 }
@@ -3555,6 +3593,12 @@ ApplicationWindow {
             descOpen = false
             specsOpen = false
             reviewsShown = 5
+            rating = false
+            ratingError = ""
+            talk = []
+            asking = false
+            askError = ""
+            askField.text = ""
             cardScroll.ScrollBar.vertical.position = 0
             open()
             Backend.mark_viewed(JSON.stringify([key]))
@@ -3600,6 +3644,33 @@ ApplicationWindow {
         function reread() {
             const j = pane.listingModel.details(listingKey)
             if (j !== "") d = JSON.parse(j)
+        }
+        property bool rating: false
+        property string ratingError: ""
+        property var talk: []             // questions and answers of the open card, not stored
+        property bool asking: false
+        property string askError: ""
+        function ask(text) {
+            const q = text.trim()
+            if (q === "" || asking) return
+            asking = true; askError = ""
+            Backend.ask_ai(listingKey, q, JSON.stringify(talk))
+        }
+        function showAnswer(ok, json) {
+            const o = ok ? JSON.parse(json) : { key: listingKey, error: json }
+            if (!visible || o.key !== listingKey) return
+            asking = false
+            if (o.error !== undefined) { askError = o.error; return }
+            talk = talk.concat([{ question: o.question, answer: o.answer }])
+            askField.text = ""
+        }
+        function askRating() { rating = true; ratingError = ""; Backend.rate_photos(listingKey) }
+        function showRating(ok, json) {
+            const o = ok ? JSON.parse(json) : { key: listingKey, error: json }
+            if (!visible || o.key !== listingKey) return
+            rating = false
+            if (o.error !== undefined) ratingError = o.error
+            else reread()
         }
         function showSimilar(ok, json) {
             if (!visible) return
@@ -3850,6 +3921,114 @@ ApplicationWindow {
                         }
                     }
                 }
+                // a flat: price of an m² against comparable ads (computed by the program, no AI)
+                ColumnLayout {
+                    id: flatPart
+                    readonly property var f: card.d && card.d.flat ? card.d.flat : null
+                    readonly property var e: f ? f.estimate : null
+                    readonly property string cur: card.d ? card.d.row.currency || "" : ""
+                    function money(v) { return root.priceText(Math.round(v), cur) }
+                    visible: f !== null
+                    Layout.fillWidth: true
+                    spacing: 4
+                    CardHead { text: tx("Оценка: цена за м²") }
+                    CardText {
+                        visible: text !== ""
+                        font.bold: true
+                        text: !flatPart.f || flatPart.f.price_m2 === null ? "" : flatPart.money(flatPart.f.price_m2) + "/" + tx("м²") + (flatPart.f.period === "month" ? " · " + tx("Аренда: цена за месяц") : flatPart.f.period === "day" ? " · " + tx("Аренда: цена за сутки") : "")
+                    }
+                    CardText {
+                        visible: flatPart.e !== null
+                        color: !flatPart.e ? root.th.text : flatPart.e.position === "BelowTypical" ? root.th.info : flatPart.e.position === "AboveTypical" ? root.th.warn : root.th.text
+                        text: !flatPart.e ? "" : (flatPart.e.approximate ? "≈ " : "") + (flatPart.e.deviation_pct > 0 ? "+" : "") + Math.round(flatPart.e.deviation_pct) + " % " + tx("к медиане") + " · "
+                            + (flatPart.e.position === "BelowTypical" ? tx("ниже типичного диапазона") : flatPart.e.position === "AboveTypical" ? tx("выше типичного диапазона") : tx("в типичном диапазоне"))
+                    }
+                    CardText {
+                        visible: flatPart.e !== null
+                        text: !flatPart.e ? "" : tx("Медиана") + ": " + flatPart.money(flatPart.e.median) + "/" + tx("м²") + "  ·  " + tx("Типичный диапазон") + ": " + flatPart.money(flatPart.e.q1) + " – " + flatPart.money(flatPart.e.q3) + "/" + tx("м²")
+                            + "  ·  " + card.fill("аналогов: {0}", flatPart.e.n)
+                    }
+                    CardText {
+                        visible: flatPart.e !== null
+                        text: !flatPart.e ? "" : card.fill("Дешевле за м²: {0} из {1} аналогов", flatPart.e.cheaper, flatPart.e.n)
+                    }
+                    CardText { opacity: 0.7; text: flatPart.f ? flatPart.f.basis : "" }
+                    // learned from every ad of the city, so it arrives a moment later
+                    readonly property var look: card.similar && card.similar.outlook ? card.similar.outlook : null
+                    readonly property var wanted: look ? look.expected : null
+                    function signed(v) { return (v > 0 ? "+" : "") + Math.round(v) + " %" }
+                    CardText {
+                        visible: flatPart.wanted !== null
+                        font.bold: true
+                        text: !flatPart.wanted ? "" : tx("Ожидаемая цена") + ": " + flatPart.money(flatPart.wanted.price) + "  ·  " + tx("эта цена") + ": " + flatPart.signed(flatPart.wanted.deviation_pct)
+                    }
+                    CardText {
+                        visible: flatPart.wanted !== null
+                        text: !flatPart.wanted ? "" : card.fill("Половина похожих объявлений стоит от {0} до {1}", flatPart.money(flatPart.wanted.from), flatPart.money(flatPart.wanted.to)) + "  ·  " + tx("обычная ошибка оценки") + ": ±" + Math.round(flatPart.wanted.typical_error) + " %"
+                    }
+                    CardText {
+                        visible: text !== ""
+                        text: flatPart.wanted && flatPart.wanted.corrections.length ? tx("Поправки по объявлениям города") + ": " + flatPart.wanted.corrections.map(c => c[1] + " " + flatPart.signed(c[2])).join(", ") : ""
+                    }
+                    CardText {
+                        visible: text !== ""
+                        text: {
+                            const l = flatPart.look, v = []
+                            if (l && l.days !== null) v.push(card.fill("Опубликовано дней назад: {0}", Math.round(l.days)) + (l.city_age ? " (" + card.fill("медиана по городу: {0}", Math.round(l.city_age.median)) + ")" : ""))
+                            if (l && l.was !== null) v.push(tx("раньше стоила") + " " + flatPart.money(l.was))
+                            return v.join("  ·  ")
+                        }
+                    }
+                    CardText { visible: text !== ""; text: flatPart.f && flatPart.f.notes.length ? tx("В сравнении с медианой не учтено") + ": " + flatPart.f.notes.join(", ") : "" }
+                    CardText { visible: !!flatPart.f && flatPart.f.probable_copy; color: root.th.warn; text: "⧉ " + tx("Похоже на копию более дешёвого объявления: в аналоги не входит") }
+                    CardText { visible: flatPart.e !== null; opacity: 0.6; font.pixelSize: 12; text: tx("Это цены объявлений, а не сделок; учтены только объявления, собранные программой") }
+                    // the condition from the photos: only on request, only by a model on this computer
+                    ColumnLayout {
+                        id: photoPart
+                        readonly property bool on: !!root.appState.photo_ai && root.appState.photo_ai.enabled === true
+                        readonly property var r: flatPart.f ? flatPart.f.photo : null
+                        visible: !!flatPart.f && flatPart.f.home && (on || r !== null)
+                        Layout.fillWidth: true
+                        spacing: 4
+                        Label { Layout.topMargin: 4; font.bold: true; text: tx("Состояние по фото") }
+                        CardText {
+                            visible: photoPart.r !== null
+                            text: !photoPart.r ? "" : photoPart.r.condition !== null ? card.fill("{0} из 10", photoPart.r.condition) + " · " + (photoPart.r.condition >= 9 ? tx("дизайнерская отделка") : photoPart.r.condition >= 7 ? tx("свежий ремонт") : photoPart.r.condition >= 5 ? tx("жилое, ремонт старый") : photoPart.r.condition >= 3 ? tx("нужен ремонт") : tx("жить нельзя"))
+                                : photoPart.r.kind === "render" ? tx("на фото рендеры, состояние не определить") : photoPart.r.kind === "plan" ? tx("на фото планировка, состояние не определить") : tx("по этим фото состояние не определить")
+                        }
+                        CardText { visible: text !== ""; text: photoPart.r && photoPart.r.issues.length ? tx("Замечено") + ": " + photoPart.r.issues.join("; ") : "" }
+                        CardText { visible: photoPart.r !== null; opacity: 0.6; font.pixelSize: 12; text: !photoPart.r ? "" : tx("Мнение модели, может ошибаться; на оценку цены не влияет") + " · " + card.fill("фото: {0}", photoPart.r.photos) + " · " + photoPart.r.model }
+                        CardText { visible: card.ratingError !== ""; color: root.th.bad; text: card.ratingError }
+                        RowLayout {
+                            visible: photoPart.on
+                            spacing: 8
+                            IconButton { enabled: !card.rating; glyph: "sparkle"; text: photoPart.r ? tx("Оценить фото заново") : tx("Оценить по фото"); onClicked: card.askRating() }
+                            BusyIndicator { visible: card.rating; running: visible; implicitWidth: 28; implicitHeight: 28 }
+                        }
+                    }
+                    Label { visible: !!flatPart.f && flatPart.f.comps.length > 0; Layout.topMargin: 4; font.bold: true; text: tx("Ближайшие по площади аналоги") }
+                    Repeater {
+                        model: flatPart.f ? flatPart.f.comps : []
+                        delegate: ItemDelegate {
+                            id: comp
+                            required property var modelData
+                            Layout.fillWidth: true
+                            padding: 6
+                            Accessible.name: modelData.title
+                            Keys.onReturnPressed: clicked()
+                            onClicked: card.openFor(card.pane, modelData.key)
+                            background: Rectangle { color: comp.hovered ? Qt.alpha(root.th.highlight, 0.14) : root.th.base; border.color: comp.visualFocus ? root.th.highlight : root.th.mid; radius: 3 }
+                            contentItem: RowLayout {
+                                spacing: 10
+                                Label { Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight; textFormat: Text.PlainText; text: comp.modelData.title }
+                                Label { Layout.preferredWidth: 150; elide: Text.ElideRight; textFormat: Text.PlainText; opacity: 0.7; text: comp.modelData.district || "" }
+                                Label { Layout.preferredWidth: 60; horizontalAlignment: Text.AlignRight; text: comp.modelData.area_m2 + " " + tx("м²") }
+                                Label { Layout.preferredWidth: 130; horizontalAlignment: Text.AlignRight; text: flatPart.money(comp.modelData.price) }
+                                Label { Layout.preferredWidth: 130; horizontalAlignment: Text.AlignRight; font.bold: true; text: flatPart.money(comp.modelData.price / comp.modelData.area_m2) + "/" + tx("м²") }
+                            }
+                        }
+                    }
+                }
                 // sellers of a Kaspi Shop product: the first one is the best price
                 CardPart {
                     visible: card.source === "shop"
@@ -4019,6 +4198,32 @@ ApplicationWindow {
                     }
                 }
 
+                ColumnLayout {
+                    visible: !!root.appState.ai && !!root.appState.ai.settings && root.appState.ai.settings.enabled === true
+                    Layout.fillWidth: true
+                    spacing: 6
+                    CardHead { text: tx("Вопрос по объявлению") }
+                    Repeater {
+                        model: card.talk
+                        delegate: ColumnLayout {
+                            id: talkRow
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 2
+                            CardText { font.bold: true; text: talkRow.modelData.question }
+                            CardText { text: talkRow.modelData.answer }
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        TextField { id: askField; Layout.fillWidth: true; maximumLength: 500; placeholderText: tx("например: стоит ли торговаться?"); onAccepted: card.ask(text) }
+                        IconButton { enabled: !card.asking && askField.text.trim() !== ""; glyph: "send"; text: tx("Спросить AI"); onClicked: card.ask(askField.text) }
+                        BusyIndicator { visible: card.asking; running: visible; implicitWidth: 28; implicitHeight: 28 }
+                    }
+                    CardText { visible: card.askError !== ""; color: root.th.bad; text: card.askError }
+                    CardText { opacity: 0.6; font.pixelSize: 12; text: tx("Модель отвечает по данным объявления и может ошибаться. Вопросы и ответы не сохраняются") }
+                }
                 CardHead { text: tx("AI-анализ") }
                 Label { visible: card.d && card.d.row.ai === null; opacity: 0.6; text: tx("Объявление ещё не анализировалось") }
                 Frame {
@@ -4658,6 +4863,426 @@ ApplicationWindow {
 
                     Deals { Layout.fillWidth: true; heading: root.tx("Выгодные"); list: marketDlg.best; shown: marketDlg.bestShown; onMore: marketDlg.bestShown += 20 }
                     Deals { Layout.fillWidth: true; heading: root.tx("Подозрительные"); withReason: true; list: marketDlg.odd; shown: marketDlg.oddShown; onMore: marketDlg.oddShown += 20 }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------ flats: price per m² by city, district and rooms (asking prices of the collected ads)
+    Dialog {
+        id: realtyDlg
+        title: tx("Недвижимость")
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(1040, root.width - 40)
+        height: Math.min(760, root.height - 40)
+        property var pane: null           // whose table opened the window: cards are opened through it
+        property var o: null              // answer of Backend.realty_overview
+        property bool busy: false
+        property int pending: 0
+        property string error: ""
+        property string note: ""
+        property string kind: ""          // flat, house…; "" = the one with most ads
+        property string deal: ""          // "" = the one with more ads
+        property string city: ""          // "" = the city with most ads
+        readonly property var deals: o ? o.deals : []
+        readonly property var cities: o ? o.cities : []
+        readonly property bool empty: o !== null && o.cities.length === 0
+        function parseRooms() { return roomsFilter.text.split(/[\s,;]+/).map(v => parseInt(v)).filter(n => n > 0 && n <= 20) }
+        function load() {
+            busy = true; pending += 1; error = ""
+            Backend.realty_overview(JSON.stringify({ property: kind === "" ? null : kind, deal: deal === "" ? null : deal, city: city === "" ? null : city, rooms: parseRooms() }))
+        }
+        function openIt(p) { pane = p; o = null; note = ""; kind = ""; deal = ""; city = ""; roomsFilter.text = ""; open(); load() }
+        function answer(ok, json) {
+            pending = Math.max(0, pending - 1)
+            if (pending > 0) return          // an older request: the newest answer is still on its way
+            busy = false
+            if (!ok) { error = json; return }
+            o = JSON.parse(json)
+            kind = o.property; deal = o.deal; city = o.city
+        }
+        function referenceAnswer(ok, json) {
+            if (!ok) { error = json; return }
+            note = tx("Опорный поиск создан: он начнёт работу в ближайшие минуты, цифры станут полнее по мере загрузки")
+            load()
+        }
+        function money(v) { return o ? root.priceText(Math.round(v), o.currency) : "" }
+        /// How much of the city the reference search has read: an unfinished or cut-off list is never called complete.
+        function loadText(r) {
+            const n = tx("загружено") + " " + r.total_listings + (r.found !== null ? " " + tx("из") + " " + (r.found_is_minimum ? "≥ " : "") + r.found : "")
+            const s = r.state
+            return n + " · " + (s === "complete" ? tx("загружено полностью") : s === "site_limited" ? tx("Площадка показывает не все результаты запроса")
+                : s === "failed" ? tx("загрузка остановлена ошибкой") : s === "waiting_retry" ? tx("ожидание повтора") : s === "partial" ? tx("загружено не всё") : tx("загрузка идёт, цифры предварительные"))
+        }
+        function dealName(k) { return k === "rent_long" ? tx("Аренда") : k === "rent_daily" ? tx("Посуточно") : tx("Продажа") }
+        function kindName(k) { return k === "house" ? tx("Дома") : k === "room" ? tx("Комнаты") : k === "commercial" ? tx("Коммерция") : k === "land" ? tx("Участки") : tx("Квартиры") }
+        function percent(n, of) { return of > 0 ? Math.round(100 * n / of) + " %" : "—" }
+
+        function signed(v, digits) { return (v > 0 ? "+" : "") + v.toFixed(digits || 0) + " %" }
+        function factorName(f) { return f === "floor" ? tx("Этаж") : f === "year" ? tx("Год постройки") : f === "building" ? (kind === "house" ? tx("Стены") : tx("Тип дома")) : f === "renovation" ? tx("Ремонт") : f === "plot" ? tx("Участок") : kind === "house" ? tx("Вид дома") : tx("Класс жилья") }
+        // plain sentences: [heading, text]
+        readonly property var facts: {
+            const v = [], x = o
+            if (!x) return v
+            if (x.property === "commercial" && x.ads > 0) v.push([tx("Внимание"), tx("Часть цен указана за м², часть за всё помещение, поэтому медианы здесь приблизительные, а оценок по отдельным объявлениям нет.")])
+            const f = (s, ...a) => a.reduce((t, y, i) => t.replace("{" + i + "}", () => y), tx(s))
+            if (x.accuracy) {
+                const a = x.accuracy
+                v.push([tx("Точность оценки"), f("Каждое объявление оценено по остальным: половина оценок ошибается меньше чем на {0} %, в пределах 20 % попадает {1} %. Проверено: {2} из {3}.", Math.round(a.corrections_help ? a.corrected_error : a.typical_error), Math.round(a.within_20), a.estimated, a.ads)
+                    + " " + (a.corrected_error === null ? tx("Для проверки поправок объявлений мало.") : a.corrections_help ? f("Поправки на этаж, год, дом и ремонт снижают ошибку с {0} % до {1} % и применяются.", a.typical_error.toFixed(1), a.corrected_error.toFixed(1)) : tx("Поправки на этаж, год, дом и ремонт ошибку не снижают и не применяются."))])
+            }
+            if (x.trend) v.push([tx("Тренд за 28 дней"), x.trend.clear ? f("{0} к предыдущим 28 дням (скорее всего от {1} до {2}); объявлений: {3} и {4}.", signed(x.trend.pct, 1), signed(x.trend.low, 1), signed(x.trend.high, 1), x.trend.recent, x.trend.earlier)
+                : f("Заметного изменения нет: разница в пределах случайной; объявлений: {0} и {1}.", x.trend.recent, x.trend.earlier)])
+            if (x.age) v.push([tx("Срок размещения"), f("Половина объявлений опубликована не раньше {0} дн. назад, четверть раньше {1} дн.; старше 60 дней: {2} %. Снятых объявлений программа не видит, поэтому это не срок продажи.", Math.round(x.age.median), Math.round(x.age.q3), Math.round(x.age.over_60))])
+            if (x.cuts) v.push([tx("Снижения цены"), f("Цену снизили {0} из {1}, повысили {2}.", x.cuts.lowered, x.cuts.n, x.cuts.raised) + (x.cuts.median_pct !== null ? " " + f("Обычное снижение: {0}.", signed(x.cuts.median_pct, 1)) : "") + " " + tx("Учтено то, что показала площадка или заметила программа.")])
+            return v
+        }
+
+        component PickList: ColumnLayout {
+            id: pl
+            property var list: []
+            property string heading: ""
+            property string hint: ""
+            visible: list.length > 0
+            spacing: 2
+            Label { Layout.topMargin: 8; font.bold: true; font.pixelSize: 16; text: pl.heading }
+            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 12; color: root.th.muted; text: pl.hint }
+            Repeater {
+                model: pl.list
+                delegate: ItemDelegate {
+                    id: pick
+                    required property var modelData
+                    Layout.fillWidth: true
+                    padding: 6
+                    Accessible.name: modelData.title
+                    Keys.onReturnPressed: clicked()
+                    onClicked: card.openFor(realtyDlg.pane, modelData.key)
+                    background: Rectangle { color: pick.hovered ? Qt.alpha(root.th.highlight, 0.14) : root.th.base; border.color: pick.visualFocus ? root.th.highlight : root.th.mid; radius: 3 }
+                    contentItem: RowLayout {
+                        spacing: 8
+                        RealtyCell { Layout.fillWidth: true; Layout.minimumWidth: 0; text: pick.modelData.title }
+                        RealtyCell { Layout.preferredWidth: 160; color: root.th.muted; text: pick.modelData.district || "" }
+                        RealtyCell { Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight; text: Math.round(pick.modelData.area_m2) + " " + root.tx("м²") }
+                        RealtyCell { Layout.preferredWidth: 130; horizontalAlignment: Text.AlignRight; text: realtyDlg.money(pick.modelData.price) }
+                        RealtyCell { Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight; font.bold: true; text: realtyDlg.signed(pick.modelData.pct) }
+                        RealtyCell { Layout.preferredWidth: 50; horizontalAlignment: Text.AlignRight; color: root.th.muted; text: "n=" + pick.modelData.n }
+                    }
+                }
+            }
+        }
+
+        component RealtyCell: Label { textFormat: Text.PlainText; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter }
+        component GroupTable: ColumnLayout {
+            id: gt
+            property var list: []
+            property string heading: ""
+            property string hint: ""
+            spacing: 2
+            visible: list.length > 0
+            Label { Layout.topMargin: 8; font.bold: true; font.pixelSize: 16; text: gt.heading }
+            Label { visible: gt.hint !== ""; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 12; color: root.th.muted; text: gt.hint }
+            RowLayout {
+                Layout.leftMargin: 6; Layout.rightMargin: 6; spacing: 8
+                Label { Layout.fillWidth: true; font.bold: true; text: "" }
+                Label { Layout.preferredWidth: 90; font.bold: true; horizontalAlignment: Text.AlignRight; text: root.tx("Объявлений") }
+                Label { Layout.preferredWidth: 150; font.bold: true; horizontalAlignment: Text.AlignRight; text: root.tx("Медиана за м²") }
+                Label { Layout.preferredWidth: 260; font.bold: true; horizontalAlignment: Text.AlignRight; text: root.tx("Типичный диапазон") }
+            }
+            Repeater {
+                model: gt.list
+                delegate: Rectangle {
+                    id: grow
+                    required property var modelData
+                    Layout.fillWidth: true
+                    implicitHeight: 32
+                    color: root.th.base; border.color: root.th.mid; radius: 3
+                    RowLayout {
+                        anchors.fill: parent; anchors.leftMargin: 6; anchors.rightMargin: 6; spacing: 8
+                        RealtyCell { Layout.fillWidth: true; Layout.minimumWidth: 0; text: grow.modelData.label }
+                        RealtyCell { Layout.preferredWidth: 90; horizontalAlignment: Text.AlignRight; text: grow.modelData.n }
+                        RealtyCell { Layout.preferredWidth: 150; horizontalAlignment: Text.AlignRight; font.bold: true; color: grow.modelData.stats ? root.th.text : root.th.muted; text: grow.modelData.stats ? realtyDlg.money(grow.modelData.stats.median) : root.tx("мало данных") }
+                        RealtyCell { Layout.preferredWidth: 260; horizontalAlignment: Text.AlignRight; text: grow.modelData.stats ? Math.round(grow.modelData.stats.q1).toLocaleString(Qt.locale("ru_RU"), "f", 0) + " – " + realtyDlg.money(grow.modelData.stats.q3) : "—" }
+                    }
+                }
+            }
+        }
+
+        footer: DialogButtonBox {
+            IconButton { glyph: "check"; highlighted: true; text: tx("Закрыть"); DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole; onClicked: realtyDlg.close() }
+        }
+        contentItem: ColumnLayout {
+            spacing: 8
+            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; font.bold: true; color: root.th.info; text: tx("По объявлениям, а не по сделкам") }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                ComboBox {
+                    implicitHeight: 36; implicitWidth: 190
+                    Accessible.name: tx("Вид недвижимости")
+                    model: realtyDlg.o ? realtyDlg.o.properties.map(p => realtyDlg.kindName(p.key) + " · " + p.n) : []
+                    currentIndex: realtyDlg.o ? Math.max(0, realtyDlg.o.properties.findIndex(p => p.key === realtyDlg.kind)) : 0
+                    onActivated: function (i) { realtyDlg.kind = realtyDlg.o.properties[i].key; realtyDlg.deal = ""; realtyDlg.city = ""; realtyDlg.note = ""; realtyDlg.load() }
+                }
+                ComboBox {
+                    implicitHeight: 36; implicitWidth: 190
+                    Accessible.name: tx("Тип сделки")
+                    model: realtyDlg.deals.map(d => realtyDlg.dealName(d.key) + " · " + d.n)
+                    currentIndex: Math.max(0, realtyDlg.deals.findIndex(d => d.key === realtyDlg.deal))
+                    onActivated: function (i) { realtyDlg.deal = realtyDlg.deals[i].key; realtyDlg.city = ""; realtyDlg.load() }
+                }
+                ComboBox {
+                    visible: !realtyDlg.empty
+                    implicitHeight: 36; implicitWidth: 260
+                    Accessible.name: tx("Город")
+                    model: realtyDlg.cities.map(c => c.key + " · " + c.n)
+                    currentIndex: Math.max(0, realtyDlg.cities.findIndex(c => c.key === realtyDlg.city))
+                    onActivated: function (i) { realtyDlg.city = realtyDlg.cities[i].key; realtyDlg.load() }
+                }
+                TextField { id: roomsFilter; visible: realtyDlg.kind === "flat" && !realtyDlg.empty; implicitHeight: 36; implicitWidth: 150; placeholderText: tx("комнаты, напр. 2,3"); onTextChanged: roomsDebounce.restart() }
+                Timer { id: roomsDebounce; interval: 400; onTriggered: realtyDlg.load() }
+            }
+            RowLayout {
+                visible: realtyDlg.busy
+                BusyIndicator { running: realtyDlg.busy; implicitWidth: 22; implicitHeight: 22 }
+                Label { text: tx("Считаем цены…") }
+            }
+            Label { visible: realtyDlg.error !== ""; Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: root.th.bad; text: "⚠ " + realtyDlg.error }
+            Label { visible: realtyDlg.note !== ""; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.good; text: realtyDlg.note }
+            ColumnLayout {
+                visible: realtyDlg.empty
+                Layout.fillWidth: true
+                spacing: 8
+                Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: tx("Таких объявлений пока нет. Укажите город: программа прочитает всю его категорию на OLX.kz, без уведомлений") }
+                RowLayout {
+                    spacing: 8
+                    TextField { id: newCity; implicitHeight: 36; implicitWidth: 260; placeholderText: tx("Город"); onAccepted: if (text.trim() !== "") Backend.realty_reference(realtyDlg.kind, realtyDlg.deal, text) }
+                    IconButton { enabled: newCity.text.trim() !== ""; glyph: "plus"; text: tx("Создать опорный поиск"); onClicked: Backend.realty_reference(realtyDlg.kind, realtyDlg.deal, newCity.text) }
+                }
+            }
+            ScrollView {
+                id: realtyScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: availableWidth
+                clip: true
+                ColumnLayout {
+                    width: realtyScroll.availableWidth - 14
+                    visible: realtyDlg.o !== null && !realtyDlg.empty
+                    spacing: 6
+                    Label {
+                        Layout.fillWidth: true; wrapMode: Text.Wrap
+                        text: realtyDlg.o ? tx("Объявлений") + ": " + realtyDlg.o.ads + "  ·  " + tx("с ценой за м²") + ": " + realtyDlg.o.priced + "  ·  "
+                            + tx("копий убрано") + ": " + realtyDlg.o.copies + "  ·  " + tx("слишком далёких цен") + ": " + realtyDlg.o.outliers
+                            + (realtyDlg.o.special > 0 ? "  ·  " + tx("подселение, посуточно, подвалы") + ": " + realtyDlg.o.special : "")
+                            + (realtyDlg.o.other_currency > 0 ? "  ·  " + tx("в другой валюте") + ": " + realtyDlg.o.other_currency : "") : ""
+                    }
+                    // what the numbers describe
+                    Frame {
+                        Layout.fillWidth: true
+                        background: Rectangle { color: "transparent"; border.color: realtyDlg.o && realtyDlg.o.reference && (realtyDlg.o.reference.state === "complete" || realtyDlg.o.reference.state === "site_limited") ? root.th.good : root.th.warn; radius: 4 }
+                        ColumnLayout {
+                            width: parent.width
+                            spacing: 6
+                            Label {
+                                Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                                text: realtyDlg.o && realtyDlg.o.reference
+                                    ? "#" + realtyDlg.o.reference.search_id + " " + realtyDlg.o.reference.name + " · " + realtyDlg.loadText(realtyDlg.o.reference)
+                                    : tx("Опорного поиска нет: цифры описывают только ваши поиски и их фильтры, а не весь город")
+                            }
+                            IconButton {
+                                visible: realtyDlg.o !== null && !realtyDlg.o.reference
+                                glyph: "plus"; text: tx("Создать опорный поиск")
+                                onClicked: Backend.realty_reference(realtyDlg.o.property, realtyDlg.o.deal, realtyDlg.o.city)
+                            }
+                        }
+                    }
+                    Label {
+                        visible: realtyDlg.o !== null && realtyDlg.o.stats === null && realtyDlg.o.ads > 0
+                        Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.th.warn
+                        text: tx("Мало данных: для выводов нужно не меньше 5 объявлений с ценой за м²")
+                    }
+                    Flow {
+                        visible: realtyDlg.o !== null && realtyDlg.o.stats !== null
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Repeater {
+                            model: {
+                                const s = realtyDlg.o ? realtyDlg.o.stats : null
+                                if (!s) return []
+                                const m = v => realtyDlg.money(v)
+                                return [[tx("Медиана за м²"), m(s.median)], [tx("Средняя"), m(s.mean)], [tx("Нижняя четверть"), m(s.q1)], [tx("Верхняя четверть"), m(s.q3)], [tx("Минимум"), m(s.min)], [tx("Максимум"), m(s.max)]]
+                            }
+                            delegate: Rectangle {
+                                required property var modelData
+                                width: rfigure.implicitWidth + 24
+                                height: rfigure.implicitHeight + 12
+                                radius: 4
+                                color: root.th.alt
+                                Column {
+                                    id: rfigure
+                                    anchors.centerIn: parent
+                                    Label { text: modelData[0]; font.pixelSize: 12; color: root.th.muted }
+                                    Label { text: modelData[1]; font.bold: true; font.pixelSize: 16 }
+                                }
+                            }
+                        }
+                    }
+                    // distribution of the price per m²
+                    Item {
+                        id: rhist
+                        readonly property var bins: realtyDlg.o ? realtyDlg.o.bins : []
+                        readonly property int peak: bins.reduce((a, b) => Math.max(a, b.count), 1)
+                        visible: bins.length > 0
+                        Layout.fillWidth: true
+                        implicitHeight: 150
+                        Row {
+                            anchors.fill: parent
+                            spacing: 4
+                            Repeater {
+                                model: rhist.bins
+                                delegate: Item {
+                                    id: rbin
+                                    required property var modelData
+                                    readonly property string range: Math.round(modelData.from).toLocaleString(Qt.locale("ru_RU"), "f", 0) + " – " + realtyDlg.money(modelData.to)
+                                    width: (rhist.width - 4 * (rhist.bins.length - 1)) / rhist.bins.length
+                                    height: rhist.height
+                                    Accessible.role: Accessible.StaticText
+                                    Accessible.name: range + ": " + modelData.count
+                                    Rectangle {
+                                        id: rbar
+                                        anchors.bottom: parent.bottom
+                                        width: parent.width
+                                        height: rbin.modelData.count === 0 ? 1 : Math.max(3, (parent.height - 20) * rbin.modelData.count / rhist.peak)
+                                        radius: 2
+                                        color: Qt.alpha(root.th.highlight, 0.6)
+                                    }
+                                    Label { anchors.bottom: rbar.top; anchors.horizontalCenter: parent.horizontalCenter; text: rbin.modelData.count; font.pixelSize: 12 }
+                                    HoverHandler { id: rbinHover }
+                                    ToolTip { visible: rbinHover.hovered; delay: 300; text: rbin.range }
+                                }
+                            }
+                        }
+                    }
+                    RowLayout {
+                        visible: rhist.visible
+                        Label { font.pixelSize: 12; color: root.th.muted; text: rhist.bins.length > 0 ? realtyDlg.money(rhist.bins[0].from) : "" }
+                        Item { Layout.fillWidth: true }
+                        Label { font.pixelSize: 12; color: root.th.muted; text: rhist.bins.length > 0 ? realtyDlg.money(rhist.bins[rhist.bins.length - 1].to) : "" }
+                    }
+
+                    Repeater {
+                        model: realtyDlg.facts
+                        delegate: ColumnLayout {
+                            id: factRow
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 1
+                            Label { Layout.topMargin: 4; font.bold: true; text: factRow.modelData[0] }
+                            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: factRow.modelData[1] }
+                        }
+                    }
+
+                    // yearly rent against the price
+                    ColumnLayout {
+                        visible: realtyDlg.o !== null && realtyDlg.o.yields.length > 0
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Label { Layout.topMargin: 8; font.bold: true; font.pixelSize: 16; text: tx("Доходность аренды") }
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 12; color: root.th.muted; text: tx("Годовая аренда к цене продажи по медианам за м², до налогов, ремонта и простоя. Точнее строки по числу комнат: состав квартир в продаже и в аренде разный") }
+                        Repeater {
+                            model: realtyDlg.o ? realtyDlg.o.yields : []
+                            delegate: RowLayout {
+                                id: yrow
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: 8
+                                RealtyCell { Layout.preferredWidth: 130; text: yrow.modelData.rooms === "" ? tx("Весь город") : tx("Комнаты") + ": " + yrow.modelData.rooms }
+                                RealtyCell { Layout.preferredWidth: 130; font.bold: true; text: yrow.modelData.pct.toFixed(1) + " % " + tx("в год") }
+                                RealtyCell { Layout.preferredWidth: 170; text: tx("окупаемость, лет") + ": " + Math.round(yrow.modelData.years) }
+                                RealtyCell { Layout.fillWidth: true; color: root.th.muted; text: tx("продажа") + " " + realtyDlg.money(yrow.modelData.sale_m2) + " (" + yrow.modelData.sale_n + ")  ·  " + tx("аренда") + " " + realtyDlg.money(yrow.modelData.rent_m2) + " (" + yrow.modelData.rent_n + ")" }
+                            }
+                        }
+                    }
+
+                    // what moves the price, measured on these ads
+                    ColumnLayout {
+                        visible: realtyDlg.o !== null && realtyDlg.o.effects.length > 0
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Label { Layout.topMargin: 8; font.bold: true; font.pixelSize: 16; text: tx("Что влияет на цену за м²") }
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 12; color: root.th.muted; text: tx("Относительно аналогов, при прочих равных; посчитано по этим объявлениям. Серым: влияние не отличить от случайного") }
+                        Repeater {
+                            model: realtyDlg.o ? realtyDlg.o.effects : []
+                            delegate: RowLayout {
+                                id: erow
+                                required property var modelData
+                                readonly property color ink: modelData.clear ? root.th.text : root.th.muted
+                                Layout.fillWidth: true
+                                spacing: 8
+                                RealtyCell { Layout.preferredWidth: 130; color: root.th.muted; text: realtyDlg.factorName(erow.modelData.factor) }
+                                RealtyCell { Layout.preferredWidth: 210; color: erow.ink; text: erow.modelData.level }
+                                RealtyCell { Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight; font.bold: erow.modelData.clear; color: erow.ink; text: realtyDlg.signed(erow.modelData.pct) }
+                                RealtyCell { Layout.preferredWidth: 190; color: root.th.muted; text: tx("от") + " " + realtyDlg.signed(erow.modelData.low) + " " + tx("до") + " " + realtyDlg.signed(erow.modelData.high) }
+                                RealtyCell { Layout.fillWidth: true; color: root.th.muted; text: "n=" + erow.modelData.n }
+                            }
+                        }
+                    }
+
+                    PickList { Layout.fillWidth: true; heading: root.tx("Дешевле аналогов"); hint: root.tx("Цена за м² ниже типичного диапазона. Почему, решать вам: состояние и документы программа не знает"); list: realtyDlg.o ? realtyDlg.o.below : [] }
+                    PickList { Layout.fillWidth: true; heading: root.tx("Подозрительно дёшево"); hint: root.tx("Ниже медианы аналогов на 40 % и больше: чаще всего это ошибка в цене или площади, рассрочка, доля или приманка"); list: realtyDlg.o ? realtyDlg.o.suspicious : [] }
+
+                    GroupTable { Layout.fillWidth: true; heading: root.tx("По числу комнат"); list: realtyDlg.o ? realtyDlg.o.by_rooms : [] }
+                    GroupTable { Layout.fillWidth: true; heading: root.tx("По площади"); list: realtyDlg.o ? realtyDlg.o.by_area : [] }
+                    GroupTable { Layout.fillWidth: true; heading: root.tx("По году постройки"); list: realtyDlg.o ? realtyDlg.o.by_year : [] }
+                    GroupTable { Layout.fillWidth: true; heading: realtyDlg.kind === "house" ? root.tx("По материалу стен") : root.tx("По типу дома"); list: realtyDlg.o ? realtyDlg.o.by_building : [] }
+                    GroupTable { Layout.fillWidth: true; heading: root.tx("По ремонту"); list: realtyDlg.o ? realtyDlg.o.by_renovation : [] }
+                    GroupTable { Layout.fillWidth: true; heading: realtyDlg.kind === "flat" ? root.tx("По рынку") : root.tx("По назначению"); list: realtyDlg.o ? realtyDlg.o.by_market : [] }
+                    GroupTable { Layout.fillWidth: true; heading: realtyDlg.kind === "house" ? root.tx("По виду дома") : root.tx("По классу жилья"); list: realtyDlg.o ? realtyDlg.o.by_class : [] }
+                    GroupTable {
+                        Layout.fillWidth: true
+                        heading: root.tx("По районам")
+                        hint: realtyDlg.o && realtyDlg.o.no_district > 0 ? root.tx("Районы с пятью и более объявлениями. Без района") + ": " + realtyDlg.o.no_district : root.tx("Районы с пятью и более объявлениями")
+                        list: realtyDlg.o ? realtyDlg.o.by_district : []
+                    }
+
+                    // weekly median of the ads published that week
+                    ColumnLayout {
+                        visible: realtyDlg.o !== null && realtyDlg.o.weekly.length > 0
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Label { Layout.topMargin: 8; font.bold: true; font.pixelSize: 16; text: tx("Медиана цены за м² по неделям публикации") }
+                        Label { Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 12; color: root.th.muted; text: tx("Только объявления, которые видела программа; неделя с менее чем пятью объявлениями не показана") }
+                        Repeater {
+                            model: realtyDlg.o ? realtyDlg.o.weekly : []
+                            delegate: RowLayout {
+                                id: wrow
+                                required property var modelData
+                                readonly property real peak: realtyDlg.o.weekly.reduce((a, w) => Math.max(a, w.median), 1)
+                                Layout.fillWidth: true
+                                spacing: 8
+                                RealtyCell { Layout.preferredWidth: 100; text: wrow.modelData.from }
+                                Item { Layout.preferredWidth: 380; Layout.preferredHeight: 14; Rectangle { width: Math.max(2, parent.width * wrow.modelData.median / wrow.peak); height: parent.height; radius: 2; color: Qt.alpha(root.th.highlight, 0.6) } }
+                                RealtyCell { Layout.preferredWidth: 150; font.bold: true; text: realtyDlg.money(wrow.modelData.median) }
+                                RealtyCell { Layout.fillWidth: true; color: root.th.muted; text: tx("объявлений") + ": " + wrow.modelData.n }
+                            }
+                        }
+                    }
+
+                    // how complete the data are: a fall tells that the site changed its pages
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Label { Layout.topMargin: 8; font.bold: true; font.pixelSize: 16; text: tx("Полнота данных") }
+                        Label {
+                            Layout.fillWidth: true; wrapMode: Text.Wrap
+                            text: realtyDlg.o ? tx("Площадь указана") + ": " + realtyDlg.percent(realtyDlg.o.quality.area, realtyDlg.o.quality.ads)
+                                + "  ·  " + tx("комнаты") + ": " + realtyDlg.percent(realtyDlg.o.quality.rooms, realtyDlg.o.quality.ads)
+                                + "  ·  " + tx("район") + ": " + realtyDlg.percent(realtyDlg.o.quality.district, realtyDlg.o.quality.ads)
+                                + "  ·  " + tx("этаж") + ": " + realtyDlg.percent(realtyDlg.o.quality.floor, realtyDlg.o.quality.ads) : ""
+                        }
+                    }
                 }
             }
         }

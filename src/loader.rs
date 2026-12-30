@@ -301,7 +301,8 @@ impl Core {
 
     /// How many listings a search should gather without being asked.
     pub(crate) fn wanted(s: &Search) -> i64 {
-        if filters::period_start(&s.filters, chrono::Utc::now()).is_some() { PERIOD_LOAD } else { FIRST_LOAD }
+        // statistics of a city need the city, not its newest ads
+        if s.is_silent() || filters::period_start(&s.filters, chrono::Utc::now()).is_some() { PERIOD_LOAD } else { FIRST_LOAD }
     }
 
     /// One more page for this search, if one is wanted and due. `false` = nothing to do now.
