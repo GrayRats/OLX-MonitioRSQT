@@ -19,6 +19,7 @@ pub mod netinfo;
 pub mod notify;
 pub mod verdict;
 pub mod olx;
+pub mod realty;
 pub mod retry;
 pub mod secrets;
 

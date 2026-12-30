@@ -22,6 +22,9 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("010_listing_attrs", include_str!("../migrations/010_listing_attrs.sql")),
     ("011_history_paging", include_str!("../migrations/011_history_paging.sql")),
     ("012_loading", include_str!("../migrations/012_loading.sql")),
+    ("013_realty", include_str!("../migrations/013_realty.sql")),
+    ("014_silent_searches", include_str!("../migrations/014_silent_searches.sql")),
+    ("015_photo_ratings", include_str!("../migrations/015_photo_ratings.sql")),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,7 +71,20 @@ pub struct Search {
     pub load_target: i64,
     /// Last check without an error.
     pub last_ok: Option<String>,
+    /// Marked as collecting for the statistics only; see [`Search::is_silent`].
+    pub silent: bool,
 }
+
+impl Search {
+    /// Collects ads for the statistics: no messages, no AI, not in the common lists. Choosing a chat ends that.
+    pub fn is_silent(&self) -> bool {
+        self.silent && self.target_id.is_none()
+    }
+}
+
+/// Ids of the silent searches, as a subquery (see [`Search::is_silent`]).
+pub(crate) const SILENT_IDS: &str = "(SELECT id FROM searches WHERE silent=1 AND target_id IS NULL)";
+
 /// `(listing_id, title, price, currency, url)`
 pub type RecentListing = (i64, String, Option<f64>, Option<String>, String);
 /// A new-listing / price-drop event awaiting delivery.
@@ -129,7 +145,7 @@ fn now() -> String {
 }
 
 const SEARCH_COLS: &str = "id,name,domain,query,min_price,max_price,city_id,city_name,distance,category_id,sort,exclude,interval_s,notify_drops,active,target_id,seeded_at,last_run,last_error,filters,(SELECT COUNT(*) FROM listings l WHERE l.search_id=searches.id),
-    (NOT EXISTS(SELECT 1 FROM search_loads x WHERE x.search_id=searches.id) OR EXISTS(SELECT 1 FROM search_loads x WHERE x.search_id=searches.id AND (x.status IN ('open','waiting','failed') OR (x.status='limited' AND x.split=0)))),load_target,last_ok";
+    (NOT EXISTS(SELECT 1 FROM search_loads x WHERE x.search_id=searches.id) OR EXISTS(SELECT 1 FROM search_loads x WHERE x.search_id=searches.id AND (x.status IN ('open','waiting','failed') OR (x.status='limited' AND x.split=0)))),load_target,last_ok,silent";
 
 fn row_search(r: &rusqlite::Row) -> rusqlite::Result<Search> {
     Ok(Search {
@@ -158,6 +174,7 @@ fn row_search(r: &rusqlite::Row) -> rusqlite::Result<Search> {
         has_more: r.get::<_, Option<String>>(16)?.is_some() && r.get(21)?,
         load_target: r.get(22)?,
         last_ok: r.get(23)?,
+        silent: r.get(24)?,
     })
 }
 
@@ -382,6 +399,10 @@ impl Store {
         self.c().execute("UPDATE searches SET active=?2 WHERE id=?1", params![id, on as i64])?;
         Ok(())
     }
+    pub fn set_search_silent(&self, id: i64) -> Result<()> {
+        self.c().execute("UPDATE searches SET silent=1 WHERE id=?1", [id])?;
+        Ok(())
+    }
     pub fn delete_search(&self, id: i64) -> Result<()> {
         let c = self.c();
         // price_history has no foreign key: clean it explicitly, otherwise it grows forever
@@ -550,6 +571,7 @@ impl Store {
                         .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                         .is_some_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() >= REAPPEAR_AFTER_HOURS);
                     tx.execute("UPDATE listings SET last_seen=?3, attrs=COALESCE(?4, attrs), refreshed=COALESCE(?5, refreshed) WHERE search_id=?1 AND listing_id=?2", params![search.id, l.id, now(), attrs_json(&merge_attrs(attrs.as_deref(), &l.attrs)), l.refreshed])?;
+                    save_realty(&tx, search.id, l)?;
                     let dropped = matches!((old, l.price), (Some(o), Some(n)) if n < o) && search.notify_drops;
                     if notified == 0 {
                         pending.push(Pending { listing: l.clone(), old_price: None, reappeared: false });
@@ -649,6 +671,18 @@ fn merge_attrs(stored: Option<&str>, fresh: &[(String, String)]) -> Vec<(String,
     out
 }
 
+/// Stores the typed facts of a real estate ad (one row per site and ad, whatever the number of searches that found it).
+fn save_realty(tx: &rusqlite::Transaction, search_id: i64, l: &Listing) -> Result<()> {
+    let Some(f) = &l.realty else { return Ok(()) };
+    let (Some(deal), Some(property)) = (f.deal, f.property) else { return Ok(()) };
+    tx.execute(
+        "INSERT OR REPLACE INTO realty_facts(domain,listing_id,deal,property,rooms,area_m2,floor,floors,year_built,building,market,renovation,housing_class,district,lat,lon,previous_price,plot,parser_version)
+         VALUES((SELECT domain FROM searches WHERE id=?1),?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        params![search_id, l.id, deal.key(), property.key(), f.rooms, f.area_m2, f.floor, f.floors, f.year_built, f.building, f.market, f.renovation, f.housing_class, f.district, f.lat, f.lon, f.previous_price, f.plot, crate::realty::PARSER_VERSION],
+    )?;
+    Ok(())
+}
+
 fn insert_listing(tx: &rusqlite::Transaction, search_id: i64, l: &Listing, notified: bool) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO listings(search_id,listing_id,title,url,price,currency,city,created,first_seen,notified,
@@ -658,7 +692,7 @@ fn insert_listing(tx: &rusqlite::Transaction, search_id: i64, l: &Listing, notif
                 l.state, l.exchange, l.business, l.seller, l.description, l.photo, l.price_local, serde_json::to_string(&l.photos)?, attrs_json(&l.attrs), l.address, l.refreshed],
     )?;
     tx.execute("INSERT INTO price_history VALUES(?1,?2,?3,?4)", params![search_id, l.id, l.price, now()])?;
-    Ok(())
+    save_realty(tx, search_id, l)
 }
 
 #[cfg(test)]
@@ -671,6 +705,50 @@ mod tests {
     fn mk(st: &Store, name: &str) -> Search {
         let id = st.add_search(&Search { name: name.into(), domain: "olx.pl".into(), query: "q".into(), sort: "newest".into(), interval_s: 300, notify_drops: true, active: true, ..Default::default() }).unwrap();
         st.search(id).unwrap().unwrap()
+    }
+
+    fn flat(id: i64, area: f64) -> Listing {
+        let facts = crate::realty::Facts { deal: Some(crate::realty::Deal::Sale), property: Some(crate::realty::Property::Flat), rooms: Some(2), area_m2: Some(area), floor: Some(3), ..Default::default() };
+        Listing { realty: Some(facts), ..l(id, 30_000_000.0, "2030-01-01T00:00:00+00:00") }
+    }
+    type FactsRow = (String, i64, String, Option<f64>, Option<i64>, i64);
+    fn facts_rows(st: &Store) -> Vec<FactsRow> {
+        let c = st.c();
+        let mut q = c.prepare("SELECT domain,listing_id,deal,area_m2,floors,parser_version FROM realty_facts ORDER BY listing_id").unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn real_estate_facts_are_stored_once_per_ad_and_follow_the_newest_reading() {
+        let st = Store::memory().unwrap();
+        let (a, b) = (mk(&st, "a"), mk(&st, "b"));
+        st.seed(a.id, &[l(5, 1.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        st.diff(&a, &[flat(1, 57.0), l(2, 5.0, "2030-01-01T00:00:00+00:00")]).unwrap();
+        assert_eq!(facts_rows(&st), [("olx.pl".to_string(), 1, "sale".to_string(), Some(57.0), None, crate::realty::PARSER_VERSION)], "only the flat has a row; unknown stays NULL");
+        // the same ad found by another search, then read again with a corrected area: still one row, newest values
+        st.seed(b.id, &[l(6, 1.0, "2020-01-01T00:00:00+00:00")]).unwrap();
+        st.diff(&b, &[flat(1, 58.5)]).unwrap();
+        st.diff(&a, &[flat(1, 58.5)]).unwrap();
+        let rows = facts_rows(&st);
+        assert_eq!((rows.len(), rows[0].3), (1, Some(58.5)));
+    }
+
+    #[test]
+    fn a_database_from_before_realty_facts_gets_the_table_and_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            for (_, sql) in &MIGRATIONS[..12] {
+                c.execute_batch(sql).unwrap();
+            }
+            c.pragma_update(None, "user_version", 12i64).unwrap();
+            c.execute_batch("INSERT INTO searches(name,domain,query) VALUES('s','olx.kz','q'); INSERT INTO listings(search_id,listing_id,title,url,price,first_seen,notified,domain) VALUES(1,9,'t','u',10,'2020-01-01T00:00:00+00:00',1,'olx.kz');").unwrap();
+        }
+        let st = Store::open(&path).unwrap();
+        assert!(facts_rows(&st).is_empty());
+        assert_eq!(st.recent_listings(1, 5).unwrap()[0].0, 9);
+        assert!(st.c().execute("INSERT INTO realty_facts(domain,listing_id,deal,property,parser_version) VALUES('x',1,'barter','flat',1)", []).is_err(), "an unknown deal is refused");
     }
 
     #[test]

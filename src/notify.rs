@@ -179,6 +179,8 @@ pub struct Note {
     pub ai: Option<Ai>,
     /// Why the message is sent (ready HTML): a price drop, a comeback, a good or risky find.
     pub headline: String,
+    /// Price of one m² of a flat (and its place among comparables), already worded; plain text.
+    pub realty_line: Option<String>,
 }
 
 impl Note {
@@ -199,6 +201,7 @@ impl Note {
             favorite: r.favorite,
             ai: r.ai.clone(),
             headline: String::new(),
+            realty_line: crate::listings::realty_line(r),
         }
     }
 
@@ -222,6 +225,12 @@ impl Note {
             favorite: row.is_some_and(|r| r.favorite),
             ai: row.and_then(|r| r.ai.clone()),
             headline: event_headline(p),
+            // the stored row knows the comparison; without it the ad's own price and area still give the price of an m²
+            realty_line: row.and_then(crate::listings::realty_line).or_else(|| {
+                let f = l.realty.as_ref().filter(|f| f.property.is_none_or(|p| p.shows_price_m2()))?;
+                let (area, price) = (f.area_m2?, l.price?);
+                Some(format!("{}/{}", fmt_price(Some((price / area).round()), l.currency.as_deref()), tr("м²")))
+            }),
         }
     }
 
@@ -258,6 +267,9 @@ impl Note {
             lines.push(format!("<b>{}</b>", link(&self.url, &short(&self.title, title))));
             if self.price.is_some() {
                 lines.push(format!("💰 <b>{}</b>", escape_html(&fmt_price(self.price, self.currency.as_deref()))));
+            }
+            if let Some(line) = &self.realty_line {
+                lines.push(format!("📐 {}", escape_html(line)));
             }
             if let Some(a) = &self.ai {
                 let v = Verdict::from_score(a.score);

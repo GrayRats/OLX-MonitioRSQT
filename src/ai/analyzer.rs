@@ -69,7 +69,10 @@ impl Engine {
         payload["local_analysis"] = {
             let (store, row) = (self.store.clone(), row.clone());
             // thousands of comparisons: not on the async threads
-            tokio::task::spawn_blocking(move || crate::sml::similar(&store, &row).map(|r| crate::sml::for_ai(&row, &r))).await??
+            tokio::task::spawn_blocking(move || {
+                let row = store.assessed(Some(row.clone()))?.unwrap_or(row);
+                crate::sml::similar(&store, &row).map(|r| crate::sml::for_ai(&row, &r))
+            }).await??
         };
         let req = super::build_request_for(&settings, payload);
         let started = Instant::now();

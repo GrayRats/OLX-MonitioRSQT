@@ -30,7 +30,7 @@ pub const PAGE_ROWS: usize = crate::loader::PAGE as usize;
 pub const SELECT_COLUMN: &str = "select";
 
 fn default_columns() -> Vec<String> {
-    listings::COLUMNS.iter().map(|c| c.0.to_string()).collect()
+    listings::COLUMNS.iter().map(|c| c.0).filter(|k| !listings::OPTIONAL_COLUMNS.contains(k)).map(str::to_string).collect()
 }
 
 /// Keep only known keys, drop duplicates, never end up with zero columns.
@@ -428,8 +428,9 @@ mod tests {
     #[test]
     fn columns_are_sanitized() {
         assert_eq!(sanitize_columns(vec!["price".into(), "nope".into(), "price".into(), "ai".into()]), vec!["price", "ai"]);
-        assert_eq!(sanitize_columns(vec![]).len(), listings::COLUMNS.len());
-        assert_eq!(sanitize_columns(vec!["x".into()]).len(), listings::COLUMNS.len());
+        assert_eq!(sanitize_columns(vec![]).len(), listings::COLUMNS.len() - listings::OPTIONAL_COLUMNS.len());
+        assert_eq!(sanitize_columns(vec!["x".into()]), default_columns());
+        assert_eq!(sanitize_columns(vec!["price_m2".into(), "vs_median".into()]), vec!["price_m2", "vs_median"], "the optional columns can be chosen");
     }
 
     #[test]
@@ -440,7 +441,7 @@ mod tests {
             photos: vec!["file:///etc/passwd".into(), "https://a.example.com/1.jpg".into(), "https://a.example.com/2.jpg".into(), "https://a.example.com/3.jpg".into()],
             history: vec![],
             description_text: String::new(),
-            ai_history: vec![],
+            ai_history: vec![], flat: None,
         };
         let on: serde_json::Value = serde_json::from_str(&card_json(&d, &crate::images::ImageSettings { card: true, telegram: false })).unwrap();
         assert_eq!(on["images_enabled"], true);

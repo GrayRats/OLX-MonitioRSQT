@@ -366,8 +366,8 @@ impl Core {
         let (domain, id) = crate::bulk::parse_key(key)?;
         let Some(row) = self.store.listing_row(domain, id)? else { bail!("{}", crate::i18n::tr("Объявление не найдено")) };
         let store = self.store.clone();
-        let report = tokio::task::spawn_blocking(move || crate::sml::similar(&store, &row)).await??;
-        Ok(json!({"key": key, "items": report.items, "market": report.market, "details": details, "details_error": details_error}))
+        let (report, outlook) = tokio::task::spawn_blocking(move || anyhow::Ok((crate::sml::similar(&store, &row)?, store.flat_outlook(&row)?))).await??;
+        Ok(json!({"key": key, "outlook": outlook, "items": report.items, "market": report.market, "details": details, "details_error": details_error}))
     }
 
     fn set_checking(&self, id: i64, on: bool) {
@@ -380,6 +380,9 @@ impl Core {
 
     /// New listings (and price drops, if enabled) go to the analysis queue. Never blocks or fails monitoring.
     fn enqueue_ai(&self, s: &Search, pending: &[Pending]) {
+        if s.is_silent() {
+            return; // a whole city of flats must not be sent to a (paid) model
+        }
         let settings = crate::ai::AiSettings::load(&self.store);
         if !settings.enabled {
             return;
@@ -398,6 +401,13 @@ impl Core {
 
     async fn deliver(&self, s: &Search, pending: Vec<Pending>) -> Result<usize> {
         if pending.is_empty() {
+            return Ok(0);
+        }
+        if s.is_silent() {
+            // nobody is to be told: remember them as handled instead of waiting for a chat
+            for p in &pending {
+                self.store.mark_delivered(s.id, p)?;
+            }
             return Ok(0);
         }
         let Some(tid) = s.target_id else {
@@ -419,7 +429,7 @@ impl Core {
                 self.store.mark_delivered(s.id, &p)?;
                 continue;
             }
-            let row = self.store.listing_row(&s.domain, p.listing.id)?;
+            let row = self.store.assessed_row(&s.domain, p.listing.id)?;
             let note = Note::from_event(&s.domain, &p, row.as_ref());
             match self.post_note(&token, t.chat_id, &note, s.id, notify.ai_expanded).await {
                 Ok(_) => {
@@ -593,7 +603,7 @@ impl Core {
             }
             return;
         }
-        let Ok(Some(row)) = self.store.listing_row(&ev.job.domain, ev.job.listing_id) else { return };
+        let Ok(Some(row)) = self.store.assessed_row(&ev.job.domain, ev.job.listing_id) else { return };
         let Some(ai) = row.ai.clone() else { return };
         let cfg = NotifySettings::load(&self.store);
         let mut answered = false;
@@ -1263,6 +1273,7 @@ impl Core {
             "checking": self.checking.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect::<Vec<_>>(),
             "notify": NotifySettings::load(&self.store),
             "images": crate::images::ImageSettings::load(&self.store),
+            "photo_ai": crate::realty::photos::PhotoSettings::load(&self.store),
         })
     }
 }

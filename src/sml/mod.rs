@@ -480,13 +480,31 @@ pub fn for_ai(row: &Row, report: &Report) -> serde_json::Value {
         "possible_duplicates": count(Kind::SameItem),
         "same_model_listings": count(Kind::SameModel),
         "market": report.market,
+        "flat": flat_for_ai(row),
     })
+}
+
+/// The price of an m² of a flat among its comparables. How they were chosen is not said: it would tell about the district.
+fn flat_for_ai(row: &Row) -> Option<serde_json::Value> {
+    let r = row.realty.as_ref()?;
+    let a = r.assessment.as_ref()?.as_ref().ok()?;
+    Some(serde_json::json!({
+        "property": r.property,
+        "deal": r.deal,
+        "price_per_m2": a.price_m2.round(),
+        "median_per_m2": a.median.round(),
+        "typical_from": a.q1.round(),
+        "typical_to": a.q3.round(),
+        "percent_vs_median": a.deviation_pct.round(),
+        "comparables": a.n,
+        "approximate": a.approximate,
+    }))
 }
 
 /// Explains `local_analysis` and `pairwise` to the model.
 pub const HINT: &str = "local_analysis (and pairwise, when listings are compared) was computed by the program from the collected listings, it is not the seller's text. \
 market is the price statistics of matching listings in the same currency (percent: this price against the median); it is a small sample, so call it an estimate. \
-If market is null there is no price reference: say so instead of guessing. Photos are never passed to you: do not mention missing photos. Items in not_stated are unknown, not negative: do not treat them as defects, suggest asking the seller. \
+If flat is present it compares the price per square metre with asking prices (not deals) of similar property of the same kind and deal (rent_long is per month, rent_daily per day) and is more precise than market: base the price judgement on it, and call it rough when approximate is true. Quote only the numbers given: do not calculate ranges or other figures of your own. If market and flat are both null there is no price reference: say so instead of guessing. Photos are never passed to you: do not mention missing photos. Items in not_stated are unknown, not negative: do not treat them as defects, suggest asking the seller. \
 Differences listed in pairwise mean the listings are not the same product: take them into account before comparing prices.";
 
 #[cfg(test)]
@@ -611,6 +629,7 @@ mod tests {
         let m = report(&me, &others).market.unwrap();
         assert_eq!(m, Market { count: 3, median: 200.0, min: 190.0, max: 220.0, percent: Some(-10) });
         let v = for_ai(&me, &report(&me, &others));
+        assert!(v["flat"].is_null(), "not a flat");
         assert!(v["market"]["count"] == 3 && v["brand"] == "apple" && v["not_stated"][0] == "condition", "{v}");
     }
 
@@ -620,5 +639,17 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(!report(&ad(1, "Samsung A52 128GB", 100.0), &others).items.is_empty());
         assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_flat_gets_its_price_per_m2_for_the_ai_without_the_place() {
+        let est = crate::realty::Assessment { price_m2: 900_000.4, step: crate::realty::Step::District, n: 20, outliers: 1, median: 800_000.0, q1: 780_000.0, q3: 820_000.0, deviation_pct: 12.5, position: crate::realty::Position::AboveTypical, approximate: false, cheaper: 18 };
+        let info = crate::listings::RealtyInfo { deal: "sale".into(), district: Some("Медеуский".into()), assessment: Some(Ok(est)), ..Default::default() };
+        let row = Row { realty: Some(info.clone()), ..ad(1, "Квартира", 45_000_000.0) };
+        let v = for_ai(&row, &report(&row, &[]));
+        assert_eq!((v["flat"]["price_per_m2"].as_f64(), v["flat"]["median_per_m2"].as_f64(), v["flat"]["comparables"].as_i64()), (Some(900_000.0), Some(800_000.0), Some(20)));
+        assert!(!v.to_string().contains("Медеуский") && !v.to_string().to_lowercase().contains("district"), "{v}");
+        let row = Row { realty: Some(crate::listings::RealtyInfo { assessment: Some(Err(crate::realty::Gap::NoArea)), ..info }), ..row };
+        assert!(for_ai(&row, &report(&row, &[]))["flat"].is_null(), "no estimate: nothing is made up");
     }
 }

@@ -200,6 +200,8 @@ pub fn parse_adverts(state: &Value, base: &str, category: Option<&str>) -> Vec<L
                         seller: None,
                         description: x["text"].as_str().map(str::to_string),
                         attrs,
+                        // the real estate section of Kaspi Объявления is not checked yet: no typed facts
+                        realty: None,
                     })
                 })
                 .collect()
